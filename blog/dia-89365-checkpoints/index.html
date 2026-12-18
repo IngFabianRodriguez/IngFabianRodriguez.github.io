@@ -125,7 +125,7 @@ nav {
 <h2>Introduccion: las 11:47pm y un .pth corrupto</h2>
 <p>Mira, te voy a contar algo que me paso. Un modelo llevaba corriendo 14 horas en un A100, finetuning de un LLM de 7B con LoRA. Eran las 11:47pm de un viernes, ya estaba embalado para salir, y de un momento a otro el job crashea con un <code>RuntimeError: CUDA out of memory</code> por un leak chiquito en el dataloader que nadie vio. Cuando intente reanudar desde el ultimo checkpoint... el archivo pesaba 0 bytes. Cero. Vacio.</p>
 <p>Eso no es un caso extremo, eso es lo que pasa cada dos semanas en cualquier equipo que entrena modelos serios. El checkpointing no es "guardar un numerito por ahi y ya": es el unico seguro que tenes contra ese universo de formas en las que tu entrenamiento puede morir. Y si no entendes que estas serializando exactamente y en que formato, te va a morder cuando menos lo espere.</p>
-<p>La pregunta del junior esta semana fue la tipica: <em>"profe, por que mi modelo cargado predice puro ruido si guarde los pesos?"</em>. La respuesta corta: porque guardo el <code>state_dict</code> del modelo pero no el <code>state_dict</code> del optimizador, y Adam sin sus momentos es basicamente Adam con momentum puesto en cero. O peor, guardo en FP32 y cargo en FP16, y la mitad de los gradientes se te van a NaN en los primeros 200 steps.</p>
+<p>La pregunta del junior esta semana fue la tipica: <em>"profe, por que mi modelo cargado predice puro ruido si guarde los pesos?"</em>. La respuesta corta tiene dos caras. Para inferencia, los pesos alcanzan: si predice ruido, revisa que cargaste en la misma arquitectura, que llamas <code>model.eval()</code> y que el preprocesamiento es el mismo. Para reanudar el entrenamiento si necesitas el <code>state_dict</code> del optimizador: Adam sin sus momentos arranca con la historia en cero y la loss pega un salto. Y si guardas en FP32 y cargas en FP16, puedes tener overflow o underflow en los primeros steps.</p>
 <p>Hoy vamos a fondo en esto. Parce, esto te salva el pellejo cuando el job se cae a las 3am.</p>
 <h2>1. Que es un Checkpoint? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana: el cultivo bacteriano en el laboratorio</h3>
@@ -185,15 +185,15 @@ $$m_t = \beta_1 m_{t-1} + (1 - \beta_1) \nabla L(\theta_{t-1})$$
 $$v_t = \beta_2 v_{t-1} + (1 - \beta_2) \left[\nabla L(\theta_{t-1})\right]^{2}$$
 $$\hat{m}_t = \frac{m_t}{1 - \beta_1^{t}}, \quad \hat{v}_t = \frac{v_t}{1 - \beta_2^{t}}$$
 $$\theta_t = \theta_{t-1} - \alpha \frac{\hat{m}_t}{\sqrt{\hat{v}_t} + \epsilon}$$
-<p>Aqui $\beta_1 \approx 0.9$, $\beta_2 \approx 0.999$, $\epsilon \approx 10^{-8}$ son los hiperparametros de Adam. Si guardas $\theta_t$ pero no $(m_t, v_t)$, el optimizador arranca como si fuera el step 0, con $m_0 = 0$ y $v_0 = 0$, lo cual <strong>rompe el bias correction</strong> y dispara los pesos a regiones del espacio de parametros donde la loss explota.</p>
+<p>Aqui $\beta_1 \approx 0.9$, $\beta_2 \approx 0.999$, $\epsilon \approx 10^{-8}$ son los hiperparametros de Adam. Si guardas $\theta_t$ pero no $(m_t, v_t)$, el optimizador arranca como si fuera el step 0, con $m_0 = 0$ y $v_0 = 0$, lo cual <strong>borra la historia de gradientes</strong>: en los primeros steps la actualizacion es $\approx \alpha \cdot \text{sign}(g)$ en cada parametro (un paso de tamano completo, sin el suavizado acumulado) y la loss suele dar un salto.</p>
 <ul>
   <li>$s_t$ es el estado del learning rate scheduler: el step counter interno que dice "estoy en el step 5000 de un cosine schedule que decae a 0 en 10000".</li>
   <li>$r_t \in \{0, 1\}^{k}$ es el RNG state (un vector de bits). Sirve para reproducibilidad de augmentations, dropout y muestreo. Sin $r_t$, dos "reanudaciones" del mismo checkpoint producen dos trayectorias diferentes.</li>
   <li>$\mu_t, \sigma_t$ son la metadata que el humano necesita: epoch, step global, mejor loss hasta el momento, hiperparametros del experimento, git SHA del commit que produjo el run.</li>
 </ul>
 <p>El tamano en disco de un checkpoint completo, para un modelo de $n$ parametros entrenado con Adam en FP32, es:</p>
-$$\text{size}(C_t) = \underbrace{4n}_{\theta_t \text{ FP32}} + \underbrace{8n}_{\omega_t \text{ (m, v) FP32}} + \underbrace{4n}_{s_t, r_t, \mu_t, \sigma_t, \text{overhead pickle}} \approx 16n \text{ bytes}$$
-<p>Para un modelo de 7B parametros eso son <strong>112 GB por checkpoint</strong>. Si guardas cada epoch durante 10 epochs y no limpias, te comes 1.1 TB. Por eso la gestion de checkpoints no es solo "guardar", es tambien <strong>borrar estrategicamente</strong>.</p>
+$$\text{size}(C_t) = \underbrace{4n}_{\theta_t \text{ FP32}} + \underbrace{8n}_{\omega_t \text{ (m, v) FP32}} + \underbrace{\epsilon}_{s_t, r_t, \mu_t, \sigma_t, \text{overhead pickle (despreciable)}} \approx 12n \text{ bytes}$$
+<p>Para un modelo de 7B parametros eso son <strong>84 GB por checkpoint</strong>. Si guardas cada epoch durante 10 epochs y no limpias, te comes 840 GB. Por eso la gestion de checkpoints no es solo "guardar", es tambien <strong>borrar estrategicamente</strong>.</p>
 <h2>2. Como torch.save resuelve esto por vos</h2>
 <p><code>torch.save</code> es esencialmente un wrapper sobre <code>pickle</code> de Python con dos particularidades: maneja correctamente los handles a archivos (cierra el archivo aun si falla la serializacion) y, desde PyTorch 1.6, usa el formato ZIP por defecto en vez del pickle legacy. El flujo interno cuando llamas <code>torch.save(obj, path)</code> es:</p>
 <pre><code class="language-text">torch.save(checkpoint, path)
@@ -210,13 +210,13 @@ $$\text{size}(C_t) = \underbrace{4n}_{\theta_t \text{ FP32}} + \underbrace{8n}_{
    |
    v
 +----------------------------------+
-| Serializar binariamente          |  -&gt; pickle.dump(obj, file, protocol=HIGHEST)
+| Serializar binariamente          |  -&gt; pickle.dump(obj, file, protocol=2 por default)
 | + escribir headers magic numbers |     -&gt; "PK\x03\x04" si es ZIP
 +----------------------------------+
    |
    v
 +------------------------+
-| fsync / flush a disco  |  -&gt; para que el archivo sobreviva crashes
+| flush y cierre         |  -&gt; OJO: torch.save NO hace fsync
 +------------------------+</code></pre>
 <p>El "ZIP format" no significa que tu checkpoint sea un <code>.zip</code> que puedas abrir con WinRAR. Es una estructura interna donde cada tensor del state_dict se almacena como una entrada separada del ZIP, con metadata adicional (nombre, dtype, shape). Esto permite <strong>carga parcial con <code>mmap</code></strong> (memory-mapped loading) en checkpoints enormes, donde no necesitas cargar todos los pesos a RAM para inspeccionar uno especifico.</p>
 <p><code>torch.load</code> hace el camino inverso: deserializa con pickle, valida que el magic number sea consistente, y opcionalmente mapea los tensores a un dispositivo especifico (<code>map_location</code>). El parametro <code>map_location</code> es tu mejor amigo cuando pasas un modelo de un GPU a otro, o de GPU a CPU, o de una maquina a otra con distinto hardware.</p>
@@ -248,7 +248,7 @@ epoch = checkpoint['epoch']</code></pre>
 <ul>
   <li><strong>Cuando <code>trainer.save_checkpoint()</code> de HuggingFace / Trainer no te alcanza</strong>: cuando haces LoRA custom, modelos destilados con arquitectura rara, o cualquier setup donde el trainer no entiende la estructura de tu modelo. Terminas escribiendo el loop a mano.</li>
   <li><strong>Cuando necesitas reproducibilidad bit-exact</strong>: el RNG state es obligatorio. Sin el, dos re-runs del mismo checkpoint producen metricas ligeramente distintas, lo cual te revienta cualquier test de regresion.</li>
-  <li><strong>Cuando guardas en storage barato (S3, GCS) y queres solo el state_dict sin overhead</strong>: <code>torch.save(model.state_dict(), ...)</code> pesa ~30% menos que serializar el modelo completo porque omite la definicion de la clase.</li>
+  <li><strong>Cuando guardas en storage barato (S3, GCS) y queres solo el state_dict sin overhead</strong>: <code>torch.save(model.state_dict(), ...)</code> pesa casi lo mismo que serializar el modelo completo, pero es portable: no ata el archivo a la ruta ni a la estructura de tu clase (el modelo completo se rompe si refactorizas).</li>
 </ul>
 <h2>4. Implementacion Production-Ready: CheckpointManager</h2>
 <h3>4.1 Tipos y protocolos</h3>
@@ -436,6 +436,8 @@ class CheckpointManager:
         device: str | torch.device = "cpu",
     ) -&gt; tuple[int, int, float]:
         try:
+            # weights_only=False porque el checkpoint trae un dataclass de metadata:
+            # pickle puede ejecutar codigo, carga solo archivos de confianza
             ckpt = torch.load(path, map_location=device, weights_only=False)
         except (RuntimeError, EOFError, pickle.UnpicklingError) as e:
             raise CheckpointCorruptedError(
@@ -503,7 +505,7 @@ class CheckpointManager:
             all_ckpts.sort(key=lambda p: p.stat().st_mtime, reverse=True)
             for p in all_ckpts[self.keep_last_k :]:
                 p.unlink()</code></pre>
-<p>La escritura atomica (<code>tmp_path.replace(path)</code>) es la pieza que me hubiera ahorrado el viernes negro: si el job muere a mitad de la serializacion, queda un <code>.tmp</code> que el proximo save sobrescribe, no un <code>.pt</code> corrupto de 0 bytes.</p>
+<p>La escritura atomica (<code>tmp_path.replace(path)</code>) es la pieza que me hubiera ahorrado el viernes negro: si el job muere a mitad de la serializacion, queda un <code>.tmp</code> huerfano (que puedes limpiar al arrancar), no un <code>.pt</code> corrupto de 0 bytes.</p>
 <h3>4.3 Utilidades de verificacion y salud</h3>
 <pre><code class="language-python">class CheckpointInspector:
     """Funciones estaticas para auditar la salud de un checkpoint sin cargar el modelo entero a GPU."""
@@ -586,9 +588,10 @@ for epoch in range(10):
         scaler.scale(loss).backward()
         scaler.step(optimizer)
         scaler.update()
-        scheduler.step()
 
-    # Validacion
+    scheduler.step()  # T_max=10 esta en epochs: un step por epoch
+
+    # Validacion (aqui con train_loader por brevedad; usa un val_loader real)
     model.eval()
     correct = sum((model(x).argmax(1) == y).sum().item() for x, y in train_loader)
     acc = correct / len(train_loader.dataset)
@@ -626,7 +629,7 @@ except CheckpointError as e:
 for epoch in range(start_epoch + 1, 10):
     # ... mismo loop de entrenamiento que en 5.1 ...
     pass</code></pre>
-<p>Verificacion numerica: si guardaste en epoch 5 con <code>acc=0.94</code>, al cargar deberias ver <code>last_metric=0.94</code> y el primer batch procesado deberia darte loss identica (bit-exact si el RNG state se cargo bien) a la del ultimo batch antes del crash.</p>
+<p>Verificacion numerica: si guardaste en epoch 5 con <code>acc=0.94</code>, al cargar deberias ver <code>last_metric=0.94</code> y el entrenamiento continua desde la epoch siguiente. Ojo: reproducir exactamente los mismos batches (bit-exact) requiere ademas guardar el RNG de CUDA, NumPy y Python y el estado del sampler del DataLoader; con solo <code>torch.get_rng_state()</code> no alcanza.</p>
 <h3>5.3 Auditoria de un checkpoint sospechoso</h3>
 <pre><code class="language-python">from pathlib import Path
 
@@ -665,12 +668,13 @@ model.load_state_dict(torch.load("model.pt"))
 sample = next(iter(ckpt.values()))
 print(f"max={sample.max():.4f} min={sample.min():.4f} mean={sample.mean():.4f}")
 # Si los pesos son normales (max~5, mean~0), el problema no es corrupcion.
-# El problema es que NO guardaste el optimizer state ni el RNG state.</code></pre>
+# Revisa arquitectura, preprocesamiento y model.eval(). El optimizer state y el RNG
+# solo importan para REANUDAR el entrenamiento, no para inferencia.</code></pre>
 <p><strong>Soluciones con justificacion tecnica:</strong></p>
 <ol>
-  <li><strong>Guarda siempre el dict completo, nunca <code>model.state_dict()</code> solo.</strong> Incluye optimizer, scheduler, scaler, RNG. Elimina el 80% de los bugs de reproducibilidad: sin optimizer state, Adam no puede hacer bias correction en los primeros steps post-load, y los pesos divergen.</li>
+  <li><strong>Guarda siempre el dict completo, nunca <code>model.state_dict()</code> solo.</strong> Incluye optimizer, scheduler, scaler, RNG. Elimina muchos bugs de reproducibilidad: sin optimizer state, Adam arranca con momentos en cero, los primeros steps son de tamano ~lr por parametro y la loss pega un salto al reanudar.</li>
   <li><strong>Verifica la arquitectura antes de cargar.</strong> Usa <code>CheckpointInspector.compare_shapes</code> contra un checkpoint conocido-bueno. Asi detectas cambios silenciosos de <code>nn.Linear(256, 10)</code> a <code>nn.Linear(256, 100)</code> antes de que el <code>load_state_dict</code> lance un error criptico de shapes.</li>
-  <li><strong>Documenta el <code>model.__class__.__module__</code> y version de torch en la metadata.</strong> Asi detectas cuando alguien carga un <code>nn.Linear</code> con un checkpoint viejo que tiene otra convencion de inicializacion.</li>
+  <li><strong>Documenta el <code>model.__class__.__module__</code> y version de torch en la metadata.</strong> Asi detectas cuando alguien carga un <code>nn.Linear</code> con un checkpoint viejo de otra version de la arquitectura.</li>
 </ol>
 <h3>6.2 Problema: <code>RuntimeError: Attempting to deserialize object on CUDA device 0 but torch.cuda.device_count() is 0</code></h3>
 <p><strong>Codigo que reproduce:</strong></p>
@@ -682,7 +686,7 @@ ckpt = torch.load("model.pt")  # trata de cargar todo a cuda:0
 <ol>
   <li><strong><code>map_location="cpu"</code> siempre al cargar, luego <code>.to(device)</code> explicito.</strong> Separa "donde deserializo" de "donde corre el modelo". Esto evita que el unpickling falle porque no hay device 0 disponible.</li>
   <li><strong>Usa <code>map_location=lambda storage, loc: storage.cuda(device_id)</code></strong> si queres mapear a un GPU especifico que no es 0. La lambda recibe <code>(storage_original, loc_original)</code> y decide donde poner cada tensor.</li>
-  <li><strong>Para inferencia sin reanudar entrenamiento:</strong> <code>torch.load(path, weights_only=True)</code>. Rechaza objetos pickle arbitrarios, solo carga tensores, y es 3x mas rapido. En produccion con checkpoints de terceros, <strong>siempre <code>weights_only=True</code> salvo que necesites lo contrario</strong> por seguridad contra pickle malicioso.</li>
+  <li><strong>Para inferencia sin reanudar entrenamiento:</strong> <code>torch.load(path, weights_only=True)</code>. Rechaza objetos pickle arbitrarios y solo carga tensores (desde PyTorch 2.6 es el default). En produccion con checkpoints de terceros, <strong>siempre <code>weights_only=True</code> salvo que necesites lo contrario</strong> por seguridad contra pickle malicioso.</li>
 </ol>
 <h3>6.3 Problema: "El archivo pesa 0 bytes o el job se quedo colgado"</h3>
 <p><strong>Deteccion:</strong></p>
@@ -693,23 +697,23 @@ if size == 0:
 <p><strong>Soluciones:</strong></p>
 <ol>
   <li><strong>Escritura atomica</strong> (la que puse en <code>CheckpointManager.save</code>): escribir a <code>.tmp</code> y luego <code>rename</code>. El rename es atomico en cualquier filesystem decente, asi nunca queda un <code>.pt</code> parcial.</li>
-  <li><strong><code>fsync</code> antes de cerrar:</strong> <code>torch.save</code> lo hace internamente en Linux, pero en NFS o storage compartido en la nube a veces hay que forzar <code>os.fsync(file.fileno())</code> despues de <code>torch.save</code> para que los datos lleguen al disco fisico.</li>
-  <li><strong>Validar despues de escribir:</strong> <code>torch.load(path, weights_only=True)</code> como smoke test inmediatamente despues de <code>save</code>. Si falla, borra el archivo y alarma, en vez de descubrir el problema tres horas despues cuando intentas reanudar.</li>
+  <li><strong><code>fsync</code> antes de renombrar:</strong> <code>torch.save</code> no lo hace por vos. Guarda en un file object (<code>with open(tmp, "wb") as f: torch.save(obj, f); f.flush(); os.fsync(f.fileno())</code>) y recien despues renombra; en NFS o storage compartido es todavia mas importante.</li>
+  <li><strong>Validar despues de escribir:</strong> <code>torch.load(path, map_location="cpu", weights_only=False)</code> como smoke test inmediatamente despues de <code>save</code> (con el dataclass de metadata no sirve <code>weights_only=True</code>; si guardas la metadata como dict simple, si). Si falla, borra el archivo y alarma, en vez de descubrir el problema tres horas despues cuando intentas reanudar.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>7.1 Compresion y zero-copy con safetensors en vez de pickle</h3>
-<p><code>torch.save</code> usa pickle, que tiene dos problemas: (1) superficie de ataque (un pickle malicioso puede ejecutar codigo arbitrario al cargar, es el vector #1 de supply-chain attacks en ML), (2) no permite carga zero-copy. Para inferencia en produccion, migra a <code>safetensors</code>:</p>
+<p><code>torch.save</code> usa pickle, que tiene dos problemas: (1) superficie de ataque (un pickle malicioso puede ejecutar codigo arbitrario al cargar, es uno de los vectores mas conocidos de supply-chain attacks en ML), (2) no permite carga zero-copy. Para inferencia en produccion, migra a <code>safetensors</code>:</p>
 <pre><code class="language-python">from safetensors.torch import save_file, load_file
 
 # Guardar solo el modelo (no el optimizer, safetensors no soporta objetos pickle)
 save_file(model.state_dict(), "model.safetensors")
 
-# Cargar con mmap, zero-copy
+# Cargar (load_file lee a memoria; safe_open permite lectura perezosa via mmap)
 state_dict = load_file("model.safetensors")
 model.load_state_dict(state_dict)</code></pre>
-<p><strong>Que ganas:</strong> carga ~5x mas rapida en modelos grandes (medido en Llama-2-70B: de 47s con pickle a 9s con safetensors), zero-copy via <code>mmap</code>, archivo inmutable en disco. <strong>Que sacrificas:</strong> no podes serializar el optimizer state (pickle si puede). Asi que safetensors es solo para inference o para checkpoints "frios" del modelo final.</p>
+<p><strong>Que ganas:</strong> carga notablemente mas rapida en modelos grandes (el factor depende del disco y del tamano: mide), lectura perezosa via <code>mmap</code> con <code>safe_open</code>, y un formato que no ejecuta codigo al cargar. <strong>Que sacrificas:</strong> no podes serializar el optimizer state (pickle si puede). Asi que safetensors es solo para inference o para checkpoints "frios" del modelo final.</p>
 <h3>7.2 Checkpoint sharding para modelos mayores a 50 GB</h3>
-<p>Un modelo de 70B en FP16 son 140 GB, no entra en un disco normal. La solucion es sharding: partir el state_dict en chunks de N GB y guardarlos como archivos separados. HuggingFace lo hace automatico con <code>accelerate</code>, pero si lo queres a mano:</p>
+<p>Un modelo de 70B en FP16 son 140 GB: un solo archivo de ese tamano es incomodo de copiar y de cargar. La solucion es sharding: partir el state_dict en chunks de N GB y guardarlos como archivos separados. HuggingFace lo hace automatico con <code>accelerate</code>, pero si lo queres a mano:</p>
 <pre><code class="language-python">from pathlib import Path
 from safetensors.torch import save_file
 
@@ -749,7 +753,7 @@ def shard_state_dict(state_dict: dict, shard_dir: Path, max_shard_gb: float = 5.
 <p>El codigo de arriba es el mismo que uso en produccion. No es un ejemplo de blog, es la clase <code>CheckpointManager</code> que corre en varios sistemas que mantienen modelos en produccion hace meses, con la unica diferencia de que en produccion tiene un <code>try/except</code> adicional que llama a PagerDuty si <code>save()</code> falla.</p>
 <p><strong>Mini-checklist de troubleshooting:</strong></p>
 <ul>
-  <li>Si al cargar el modelo las metricas explotan: revisa que estes cargando el <code>optimizer_state_dict</code>, no solo los pesos.</li>
+  <li>Si al reanudar el entrenamiento la loss da un salto: revisa que estes cargando el <code>optimizer_state_dict</code>, no solo los pesos.</li>
   <li>Si el archivo pesa 0 bytes o el load falla con <code>EOFError</code>: implementaste escritura atomica con <code>.tmp + rename</code>? Si no, ese es tu bug.</li>
   <li>Si un checkpoint "se ve bien" pero los gradientes son NaN: usa <code>CheckpointInspector.summarize</code> para detectar NaN/Inf silenciosos en los pesos serializados.</li>
 </ul>

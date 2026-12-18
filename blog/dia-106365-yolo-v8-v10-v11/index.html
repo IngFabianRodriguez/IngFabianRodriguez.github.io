@@ -133,17 +133,17 @@ nav {
 <p>YOLO es <strong>un solo tipo mirando todo el corral de un vistazo</strong>, y de un vistazo te dice: "12 novillos Angus negros, 5 vacas Brahman, 3 toros con cornadura completa, 7 becerros sin marca". Todos los atributos, todos los individuos, una sola pasada. Esa es la diferencia entre una arquitectura multi-stage (R-CNN, Faster R-CNN, que propone regiones y luego clasifica cada region por separado) y un detector single-shot como YOLO.</p>
 <p>La "Y" de "You Only Look Once" no es marketing: literalmente es la tesis arquitectonica.</p>
 <h3>1.2 La matematica formal</h3>
-<p>En su forma canonica (v1 a v3), YOLO divide la imagen en una grilla $S \times S$. Cada celda de la grilla es responsable de detectar objetos cuyo centro cae dentro de ella. Para cada celda la red emite un tensor:</p>
-$$T = S \times S \times (B \cdot 5 + C)$$
+<p>En su forma canonica (v1 a v3, con variaciones), YOLO divide la imagen en una grilla $S \times S$. Cada celda de la grilla es responsable de detectar objetos cuyo centro cae dentro de ella. Para cada celda la red emite un tensor:</p>
+$$T = S \times S \times B \cdot (5 + C)$$
 <p>Donde, simbolo por simbolo:</p>
 <ul>
   <li>$S \times S$: la grilla espacial. Para una entrada de $416 \times 416$ con stride 32, $S = 13$.</li>
   <li>$B$: numero de "bounding boxes" predictores por celda, parametrizados por anchor priors. En v3 tipicamente $B = 3$.</li>
   <li>$5$: cinco valores por box: $(x, y, w, h, \text{conf})$ donde $(x, y)$ son offsets al centro de la celda, $(w, h)$ son relativas a la imagen completa, y $\text{conf} = P(\text{objeto}) \cdot \text{IoU}_{\text{pred,GT}}$.</li>
-  <li>$C$: numero de clases, con distribucion softmax $p(c)$ condicionada a que haya objeto.</li>
+  <li>$C$: numero de clases, con distribucion $p(c)$ condicionada a que haya objeto, predicha por cada box (en v1 las clases se compartian por celda y el tensor era $S \times S \times (B \cdot 5 + C)$).</li>
 </ul>
-<p>Para COCO ($C = 80$) con $S = 13$, $B = 3$: $T = 13 \times 13 \times (3 \cdot 5 + 80) = 16055$ valores por imagen. Cada uno de esos $16055$ numeros se calcula en paralelo, en un solo forward pass. Ese es el origen del speedup.</p>
-<p>La funcion de perdida original (v3) es una suma ponderada con indicadores $\mathbb{1}_{ij}^{\text{obj}}$ que solo activan cuando hay objeto en la celda $i$, predictor $j$:</p>
+<p>Para COCO ($C = 80$) con $S = 13$, $B = 3$: $T = 13 \times 13 \times 3 \cdot (5 + 80) = 43095$ valores por imagen en esa escala (v3 emite ademas otras dos escalas). Cada uno de esos $43095$ numeros se calcula en paralelo, en un solo forward pass. Ese es el origen del speedup.</p>
+<p>La funcion de perdida original (v1) es una suma ponderada con indicadores $\mathbb{1}_{ij}^{\text{obj}}$ que solo activan cuando hay objeto en la celda $i$, predictor $j$:</p>
 $$
 \begin{aligned}
 L =\, & \lambda_{\text{coord}} \sum_{i,j} \mathbb{1}_{ij}^{\text{obj}} \left[(x_i - \hat{x}_i)^2 + (y_i - \hat{y}_i)^2\right] \\
@@ -154,13 +154,13 @@ L =\, & \lambda_{\text{coord}} \sum_{i,j} \mathbb{1}_{ij}^{\text{obj}} \left[(x_
 $$
 <p>Las raices cuadradas $\sqrt{w}, \sqrt{h}$ existen porque errores absolutos en cajas grandes pesan desproporcionadamente frente a cajas pequenas, y eso rompia el training en v1 sin esa transformacion.</p>
 <p><strong>Anchor-free en v8+.</strong> Desde YOLOv8 la formulacion cambia: en lugar de anchor priors fijos, cada celda predice directamente las distancias a los 4 lados de un "anchor point" candidato. Esto elimina el hyperparameter de elegir anchors (que era un punto sutil y fragil en v3 y v5) y deja el output:</p>
-$$T_{v8} = (H/32) \times (W/32) \times N_a \times (4 + 1 + C)$$
-<p>Donde $N_a$ es el numero de anchor points por celda (tipicamente $N_a = 1$ en v8 nano), $4 = (l, t, r, b)$ son las distancias a los 4 lados, $1$ es objectness, y $C$ las clases.</p>
+$$T_{v8} = \sum_{s \in \{8, 16, 32\}} (H/s) \times (W/s) \times (4 + C)$$
+<p>Donde cada celda de cada una de las 3 escalas (strides 8, 16 y 32) es un anchor point, $4 = (l, t, r, b)$ son las distancias a los 4 lados (en la practica, predichas como una distribucion con Distribution Focal Loss) y $C$ las clases. No hay una rama de objectness separada: el score de clase cumple ese rol.</p>
 <p><strong>Task-Aligned Assigner (v8+).</strong> Para decidir que predicciones se matchean contra que ground-truth, el score es:</p>
 $$t = s^{\alpha} \cdot u^{\beta}$$
-<p>Donde $s$ es la probabilidad de clase predicha, $u$ es el IoU entre la caja predicha y la GT, y tipicamente $\alpha = 1, \beta = 6$ (ponderan la geometria mas fuerte que la clasificacion). Esto mato de un plumazo el "classification vs localization misalignment" que YOLOv5 arrastraba.</p>
-<p><strong>NMS-free en v10.</strong> YOLOv10 (Wang et al., Tsinghua, 2024) introduce dual assignments durante el training: una rama con NMS (para supervisar localization) y otra rama NMS-free (para supervisar consistencia). En inference se descarta la rama NMS, eliminando ese cuello en despliegue edge. Es la primera vez que puedes servir deteccion YOLO sin NMS postproceso.</p>
-<p><strong>v11: bloques mas eficientes.</strong> v11 reemplaza parcialmente el bloque C2f (introducido en v8) por C3k2 (cross-stage partial con kernel 2) y agrega C2PSA (atencion espacial). Resultado: misma latencia, mejor mAP, mismas firmas de API.</p>
+<p>Donde $s$ es la probabilidad de clase predicha, $u$ es el IoU entre la caja predicha y la GT, y tipicamente $\beta = 6$ (con $\alpha = 1$ en el paper TOOD y $\alpha = 0.5$ en la implementacion de Ultralytics), asi que pondera la geometria mas fuerte que la clasificacion. Esto reduce el "classification vs localization misalignment" que YOLOv5 arrastraba.</p>
+<p><strong>NMS-free en v10.</strong> YOLOv10 (Wang et al., Tsinghua, 2024) introduce dual assignments durante el training: una rama one-to-many (que da supervision rica pero necesita NMS) y otra one-to-one (NMS-free). En inference se usa solo la rama one-to-one, eliminando ese cuello en despliegue edge. Es la primera vez que puedes servir deteccion YOLO sin NMS postproceso.</p>
+<p><strong>v11: bloques mas eficientes.</strong> v11 reemplaza parcialmente el bloque C2f (introducido en v8) por C3k2 (bloque cross-stage partial con dos convoluciones y kernel configurable) y agrega C2PSA (atencion espacial). Segun Ultralytics, el resultado es menos parametros con mAP igual o mejor, y las mismas firmas de API.</p>
 <h2>2. Como Ultralytics resuelve esto por vos</h2>
 <p><code>ultralytics</code> no es solo un wrapper, es un motor de produccion con cuatro componentes desacoplados:</p>
 <pre><code class="language-text">YOLO (model wrapper)
@@ -181,7 +181,7 @@ frame = cv2.imread("frame.jpg")  # shape (H, W, 3) en BGR
 results = model.predict(
     source=frame,
     conf=0.25,        # umbral de confianza por deteccion
-    iou=0.7,          # umbral IoU para DIoU-NMS interno
+    iou=0.7,          # umbral IoU para el NMS interno
     imgsz=640,        # multiplo de 32 (640 = 20 * 32)
     device="cuda:0",
     half=True,        # FP16 si la GPU lo soporta
@@ -210,7 +210,7 @@ model.train(
     workers=8,
     optimizer="AdamW",
     lr0=1e-3,           # learning rate inicial
-    lrf=1e-4,           # learning rate final (con cosine schedule)
+    lrf=0.01,           # fraccion final: lr_final = lr0 * lrf
     weight_decay=5e-4,
     cos_lr=True,        # cosine LR schedule
     patience=20,        # early stopping tras 20 epochs sin mejora
@@ -256,7 +256,7 @@ class InferenceResult:
     index: int
     frame: np.ndarray
     detections: list[Detection]</code></pre>
-<p><code>s slots=True</code> reduce el uso de memoria por deteccion (clave si manejas miles por frame); <code>frozen=True</code> garantiza inmutabilidad para evitar mutaciones accidentales a mitad de pipeline.</p>
+<p><code>slots=True</code> reduce el uso de memoria por deteccion (clave si manejas miles por frame); <code>frozen=True</code> garantiza inmutabilidad para evitar mutaciones accidentales a mitad de pipeline.</p>
 <h3>4.2 El motor principal</h3>
 <pre><code class="language-python">class ProductionDetector:
     """Wrapper production-grade de Ultralytics con tracking y batching opcional."""
@@ -488,14 +488,14 @@ print(dict(class_counts))
 <p><strong>Soluciones</strong>: (a) confirma que las rutas en <code>data/factory.yaml</code> son relativas a <code>path:</code>, no absolutas; (b) valida manualmente 10 imagenes abriendo el <code>.txt</code> correspondiente y verificando que las cajas caen donde deben; (c) balancea con oversampling de clases minoritarias o weighted loss.</p>
 <h3>Problema 2 — "Tengo 5 detecciones superpuestas para la misma persona"</h3>
 <p>Eso es NMS flojo, mal configurado, o el modelo emitiendo detecciones para clases distintas sobre el mismo objeto:</p>
-<pre><code class="language-python"># Diagnostico: si subes iou=0.9 y las 5 cajas siguen ahi, NO es NMS,
+<pre><code class="language-python"># Diagnostico: si bajas iou=0.3 (NMS mas agresivo) y las 5 cajas siguen ahi, NO es NMS,
 # es que el modelo esta emitiendo para clases distintas sobre el mismo objeto.
 results = model.predict(frame, conf=0.25, iou=0.7, verbose=False)
 for r in results:
     classes = [int(b.cls[0]) for b in r.boxes]
     print(f"clases detectadas: {classes}")
-    # Si ves ['person', 'person', 'person', 'tie', 'person'] con geometria casi identica,
-    # el problema es NMS no por-clase mal aplicado (agnostic_nms=True que no tocaba).</code></pre>
+    # Si ves clases distintas (por ejemplo person y tie) con geometria casi identica,
+    # el NMS por clase no suprime entre clases: agnostic_nms=True solo si son excluyentes.</code></pre>
 <p><strong>Soluciones</strong>: (a) baja <code>iou</code> a $0.5$ para NMS mas agresivo; (b) usa <code>agnostic_nms=True</code> solo si tus clases son mutuamente excluyentes (no es el caso de <code>person</code> + <code>tie</code> + <code>backpack</code>); (c) si las clases NO son excluyentes, asegura que <code>agnostic_nms=False</code> (el default).</p>
 <h3>Problema 3 — "La latencia se duplico al subir batch size"</h3>
 <p><code>batch > 1</code> solo ayuda si tu GPU esta subutilizada. Si ya estaba al 100% con <code>batch = 1</code>, subir a <code>4</code> NO mejora, empeora:</p>
@@ -517,9 +517,9 @@ for bs in [1, 2, 4, 8, 16]:
         _ = model.predict(batch, imgsz=640, verbose=False)
     ms = (time.perf_counter() - t0) * 1000.0 / n_iter
     print(f"batch={bs:&gt;3d}  {ms:6.1f} ms/batch  {ms/bs:5.2f} ms/img  fps={1000.0/(ms/bs):5.1f}")</code></pre>
-<p><strong>Soluciones</strong>: (a) ejecuta el benchmark y grafica <code>ms/img</code> vs <code>batch</code> para encontrar el sweet spot real; (b) si tu GPU es pequena (4-6 GB), <code>nano</code> o <code>small</code> rinden mas que <code>medium</code> independientemente del batch; (c) en GPU grande (A100, L4), <code>large</code> con <code>batch = 8</code> puede superar a <code>nano</code> con <code>batch = 32</code> por mejor utilizacion de Tensor Cores.</p>
+<p><strong>Soluciones</strong>: (a) ejecuta el benchmark y grafica <code>ms/img</code> vs <code>batch</code> para encontrar el sweet spot real; (b) si tu GPU es pequena (4-6 GB), <code>nano</code> o <code>small</code> rinden mas que <code>medium</code> independientemente del batch; (c) en GPU grande (A100, L4), un batch mayor mejora la utilizacion de Tensor Cores y baja el ms/img; mide el sweet spot para cada tamano de modelo.</p>
 <h2>7. Optimizaciones de Produccion</h2>
-<p><strong>Trade-off #1 — TensorRT vs ONNX vs PyTorch "tal cual".</strong> TensorRT para NVIDIA gana 2-4x en GPU server; ONNX es portable entre runtimes; PyTorch tal cual es el mas lento pero el mas flexible para debugging:</p>
+<p><strong>Trade-off #1 — TensorRT vs ONNX vs PyTorch "tal cual".</strong> TensorRT para NVIDIA suele ser lo mas rapido en GPU server (el factor depende del modelo y la GPU: mide); ONNX es portable entre runtimes; PyTorch tal cual es el mas lento pero el mas flexible para debugging:</p>
 <pre><code class="language-python">from ultralytics import YOLO
 
 model = YOLO("yolo11s.pt")
@@ -540,10 +540,12 @@ import onnxruntime as ort
 pt_model = YOLO("yolo11s.pt").to("cuda")
 ort_sess = ort.InferenceSession("yolo11s.onnx", providers=["CUDAExecutionProvider"])
 
-dummy = np.random.randn(1, 3, 640, 640).astype(np.float32)
 import torch
+# Antes: YOLO("yolo11s.pt").export(format="onnx") genera yolo11s.onnx
+dummy = np.random.randn(1, 3, 640, 640).astype(np.float32)
 with torch.no_grad():
-    pt_out = pt_model.model(dummy).cpu().numpy()
+    # en eval el head Detect devuelve (y, x): nos quedamos con y
+    pt_out = pt_model.model(torch.from_numpy(dummy).to("cuda"))[0].cpu().numpy()
 ort_out = ort_sess.run(None, {ort_sess.get_inputs()[0].name: dummy})[0]
 
 # Verificacion numerica con tolerancia razonable para FP16
@@ -551,7 +553,7 @@ max_diff = float(np.abs(pt_out - ort_out).max())
 print(f"max_abs_diff_pt_vs_onnx={max_diff:.3e}")
 assert max_diff &lt; 1e-2, "Paridad rota, NO despliegues este export"</code></pre>
 <p>Aplica el mismo principio entre <code>.pt</code> y <code>.engine</code>: corre un dataset de validacion pequeno (~200 imagenes) y compara mAP; si baja mas de 0.5 puntos, ajusta <code>workspace</code>, desactiva FP16, o cambia el <code>imgsz</code>.</p>
-<p><strong>Trade-off #2 — Saltar frames vs inferir siempre.</strong> En camaras de trafico, un vehiculo no cambia morfologicamente 30 veces por segundo. Saltar 1 de cada 3 frames (<code>skip_frames = 3</code>) te baja el costo computacional 3x sin perder eventos relevantes:</p>
+<p><strong>Trade-off #2 — Saltar frames vs inferir siempre.</strong> En camaras de trafico, un vehiculo no cambia morfologicamente 30 veces por segundo. Saltar 1 de cada 3 frames (<code>skip_frames = 3</code>) te baja el costo computacional ~3x y, en trafico normal, rara vez pierdes eventos relevantes (valida con la velocidad maxima de tus objetos; el tracker rinde peor con saltos grandes):</p>
 <pre><code class="language-python"># skip_frames=3 -&gt; 10 fps efectivos sobre stream de 30 fps, 67% de ahorro de GPU
 for res in detector.stream("rtsp://camara-01", skip_frames=3):
     process(res)  # tu handler de eventos downstream</code></pre>

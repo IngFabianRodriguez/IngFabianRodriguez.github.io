@@ -139,7 +139,7 @@ $$\mathbf{x}_p^i \in \mathbb{R}^{P^2 \cdot C}, \quad i = 1, \ldots, N$$
 $$N = \frac{H}{P} \cdot \frac{W}{P} = \frac{224}{16} \cdot \frac{224}{16} = 14 \cdot 14 = 196$$
 <p>Cada patch $\mathbf{x}_p^i$ es un vector plano de dimensión $P^2 \cdot C = 16^2 \cdot 3 = 768$.</p>
 <p><strong>Paso 2: Embedding lineal.</strong> Proyectamos cada patch a un espacio de dimensión $D$ (típicamente 768 en ViT-base) con una matriz aprendible $\mathbf{E} \in \mathbb{R}^{(P^2 \cdot C) \times D}$:</p>
-$$\mathbf{z}_0^i = \mathbf{E} \cdot \mathbf{x}_p^i + \mathbf{E}_{\text{pos}}^i \in \mathbb{R}^D$$
+$$\mathbf{z}_0^i = \mathbf{x}_p^i \, \mathbf{E} + \mathbf{E}_{\text{pos}}^i \in \mathbb{R}^D$$
 <p>El término $\mathbf{E}_{\text{pos}}^i$ es el <strong>positional embedding</strong>: un vector aprendible que codifica la posición del patch $i$ en la grilla. Sin esto, el modelo sería invariante a permutaciones y no podría distinguir el cuadrante superior izquierdo del inferior derecho.</p>
 <p><strong>Paso 3: Token [CLS].</strong> Anteponemos un token especial $\mathbf{z}_0^0 = \mathbf{x}_{\text{class}} + \mathbf{E}_{\text{pos}}^0$ a la secuencia. Este token no corresponde a ningún patch; es un parámetro aprendible que después de pasar por las capas del transformer resumirá la representación global de la imagen:</p>
 $$\mathbf{Z}_0 = [\mathbf{z}_0^0;\, \mathbf{z}_0^1;\, \mathbf{z}_0^2;\, \ldots;\, \mathbf{z}_0^N] \in \mathbb{R}^{(N+1) \times D}$$
@@ -158,17 +158,17 @@ $$\mathbf{y} = \text{MLP}_{\text{head}}(\mathbf{z}_L^0) \in \mathbb{R}^{K}$$
 <h2>2. Como <code>transformers.ViTModel</code> resuelve esto por vos</h2>
 <p>La librería <code>transformers</code> de HuggingFace expone dos clases principales:</p>
 <ul>
-  <li><code>ViTModel</code>: solo el encoder. Devuelve <code>last_hidden_state</code> (todos los tokens) y <code>pooler_output</code> (el [CLS]).</li>
+  <li><code>ViTModel</code>: solo el encoder. Devuelve <code>last_hidden_state</code> (todos los tokens) y <code>pooler_output</code> (el [CLS] pasado por una capa densa y una tanh).</li>
   <li><code>ViTForImageClassification</code>: encoder + cabeza de clasificación. Devuelve <code>logits</code>.</li>
 </ul>
 <p>El pipeline interno de <code>ViTModel.forward(pixel_values=...)</code>:</p>
 <pre><code class="language-text">pixel_values  -&gt;  ViTPatchEmbeddings  -&gt;  embeddings
                                           |
                                           v
-                                      + positional embedding
+                                      + [CLS] token (se antepone)
                                           |
                                           v
-                                      + [CLS] token
+                                      + positional embedding (se suma)
                                           |
                                           v
                               [ViTLayer x 12] (encoder)
@@ -178,7 +178,7 @@ $$\mathbf{y} = \text{MLP}_{\text{head}}(\mathbf{z}_L^0) \in \mathbb{R}^{K}$$
                                           |
                                           v
                               last_hidden_state, pooler_output</code></pre>
-<p>El <code>attn_implementation</code> por defecto es <code>"eager"</code> (atención estándar). Puedes pasarle <code>"sdpa"</code> (scaled dot-product attention de PyTorch 2.0+, hasta 2x más rápido en GPU) o <code>"flash_attention_2"</code> si tienes el paquete instalado. Esa decisión te la ahorra mucho dolor de cabeza en producción.</p>
+<p>El <code>attn_implementation</code> puede ser <code>"eager"</code> (atención estándar, necesaria para <code>output_attentions</code>) o <code>"sdpa"</code> (scaled dot-product attention de PyTorch 2.0+, que suele ser más rápida y gastar menos memoria en GPU; en versiones recientes de <code>transformers</code> es la opción por defecto cuando está disponible). También existe <code>"flash_attention_2"</code> en los modelos y versiones que lo soportan. Elegirlo explícitamente te ahorra mucho dolor de cabeza en producción.</p>
 <h2>3. <code>transformers.ViTModel</code>: Uso Directo y Casos de Control Fino</h2>
 <p><strong>Caso 1: Extracción de features sin cabeza.</strong> Solo quieres el vector de 768 dimensiones para hacer retrieval o clustering:</p>
 <pre><code class="language-python">from transformers import ViTModel, ViTImageProcessor
@@ -367,8 +367,8 @@ def attention_entropy(model: ViTModel, pixel_values: torch.Tensor,
                       head_idx: int = 0) -&gt; float:
     """Entropia de Shannon de los mapas de atencion en la ultima capa.
 
-    Valores sanos: 2.5 - 5.0 nats (maximo teorico log(197) = 5.28).
-    Por debajo de 1.0 = attention collapse (modelo degenerado).
+    Referencia orientativa (depende del modelo y la capa): maximo teorico
+    log(197) = 5.28 nats; por debajo de ~1.0 suele indicar attention collapse.
     """
     model.eval()
     with torch.inference_mode():
@@ -405,7 +405,7 @@ query_emb = engine.extract_features(query).reshape(1, -1)
 
 results = top_k(query_emb, catalog_emb, k=10)
 # Verificacion numerica: similitud coseno en [-1, 1].
-# Esperado para una buena query: top-1 &gt; 0.85, top-10 &gt; 0.60.
+# Los umbrales dependen del modelo y del catalogo: calibralos con tus datos.
 # [(423, 0.94), (88, 0.91), (671, 0.89), ...]</code></pre>
 <h3>5.2 Screening de imagenes medicas con fine-tuning</h3>
 <pre><code class="language-python">import torch
@@ -435,7 +435,8 @@ processor = ViTImageProcessor.from_pretrained("google/vit-base-patch16-224")
 # Cada salida es un logit independiente (multi-label sigmoid, no softmax).
 # Verificacion: torch.sigmoid(logits).shape == (B, 14), valores en (0, 1).</code></pre>
 <h3>5.3 Verificacion numerica de attention en el modelo preentrenado</h3>
-<pre><code class="language-python">import torch
+<pre><code class="language-python">import math
+import torch
 from transformers import ViTModel
 from vit_service.diagnostics import attention_entropy
 
@@ -445,15 +446,15 @@ model = ViTModel.from_pretrained(
 )
 dummy = torch.randn(1, 3, 224, 224)
 
-# Verificacion: en un modelo preentrenado sano, la entropia por cabeza
-# deberia estar entre 2.5 y 5.0 nats. Si tu modelo fine-tuneado da &lt;1.0,
-# esta colapsando a una sola prediccion.
+# Verificacion (orientativa): compara contra la entropia del modelo preentrenado
+# antes del fine-tuning. Si tu modelo fine-tuneado da &lt;1.0, esta colapsando
+# a un solo token.
 h = attention_entropy(model, dummy, head_idx=0)
 assert h &gt; 1.0, f"Atencion colapsada: entropia={h:.3f}"
-assert h &lt;= 5.28, f"Entropia imposible: {h:.3f} &gt; log(197) = 5.28"</code></pre>
+assert h &lt;= math.log(197) + 1e-4, f"Entropia imposible: {h:.3f} &gt; log(197)"</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
-<h3>6.1 Error: <code>RuntimeError: mat1 and mat2 shapes cannot be multiplied</code></h3>
-<p><strong>Causa real:</strong> Tu imagen no respeta el tamaño esperado por el positional embedding del modelo preentrenado. ViT-base/16 fue entrenado con $224 \times 224$ (196 patches). Si le metes $384 \times 384$, el embedding posicional no tiene los índices correctos y truena.</p>
+<h3>6.1 Error: <code>ValueError: Input image size (384*384) doesn't match model (224*224)</code></h3>
+<p><strong>Causa real:</strong> Tu imagen no respeta el tamaño esperado por el positional embedding del modelo preentrenado. ViT-base/16 fue entrenado con $224 \times 224$ (196 patches). Si le metes $384 \times 384$, el embedding posicional no tiene los índices correctos y truena (con un <code>ValueError</code> como el del título, o con un error de shapes según la versión).</p>
 <p><strong>Deteccion numerica:</strong></p>
 <pre><code class="language-python">from vit_service.diagnostics import verify_patch_grid
 
@@ -465,8 +466,8 @@ print(stats)  # {'shape': (3, 384, 384), 'num_patches': 576, 'patch_size': 16}
 <p><strong>Soluciones (en orden de preferencia):</strong></p>
 <ol>
   <li>Redimensiona la imagen a $224 \times 224$ antes de meterla al modelo.</li>
-  <li>Si necesitas resolución mayor, usa un checkpoint fine-tuneado a esa resolución, por ejemplo <code>google/vit-base-patch16-224-in21k</code> o un checkpoint de <code>timm</code>.</li>
-  <li>Interpola los positional embeddings a la nueva resolución llamando a <code>model.embeddings.interpolate_pos_encoding</code>.</li>
+  <li>Si necesitas resolución mayor, usa un checkpoint fine-tuneado a esa resolución, por ejemplo <code>google/vit-base-patch16-384</code> o un checkpoint de <code>timm</code>.</li>
+  <li>Interpola los positional embeddings a la nueva resolución pasando <code>interpolate_pos_encoding=True</code> al forward (disponible en versiones recientes de <code>transformers</code>).</li>
 </ol>
 <h3>6.2 Loss no baja y accuracy queda en chance level</h3>
 <p><strong>Causa real:</strong> El token [CLS] no se está propagando bien. Casi siempre es LR muy alto en la cabeza de clasificación, o la cabeza custom tiene inicialización que mata los gradientes del backbone.</p>
@@ -480,13 +481,13 @@ elif h &gt; 5.0:
     print("ATENCION DIFUSA: el modelo no esta discriminando nada.")</code></pre>
 <p><strong>Soluciones:</strong></p>
 <ol>
-  <li>Warmup de LR con <code>get_linear_schedule_with_warmup</code> por al menos 500 steps. Sin esto, ViT diverge rapidísimo.</li>
+  <li>Warmup de LR con <code>get_linear_schedule_with_warmup</code> (varios cientos de steps como punto de partida). Sin esto, ViT puede divergir muy rápido.</li>
   <li>Inicializa la cabeza custom con <code>nn.init.xavier_uniform_(self.head.weight)</code> y <code>nn.init.zeros_(self.head.bias)</code>.</li>
   <li>Usa learning rate $10\times$ menor para el backbone ViT y $1\times$ para la cabeza nueva (discriminative fine-tuning). PyTorch implementation: parámetros con menos lr en el optimizer.</li>
 </ol>
 <h3>6.3 Predicciones siempre iguales (attention collapse)</h3>
-<p><strong>Causa real:</strong> Las cabezas de atención colapsan a una distribución casi-uniforme, y todos los tokens reciben el mismo peso. Pasa mucho con datasets chicos o cuando el LR calienta demasiado rápido.</p>
-<p><strong>Deteccion numerica:</strong> la entropía de atención $< 1.0$ nats es señal clara. También puedes graficar <code>outputs.attentions.mean(dim=1)[0]</code> (promedio entre cabezas) y verificar que no salga una matriz con una sola fila brillante.</p>
+<p><strong>Causa real:</strong> Las cabezas de atención colapsan: o todas las queries atienden a un solo token (entropía muy baja), o la atención queda casi uniforme (entropía cercana a $\log 197$) y todos los tokens reciben el mismo peso. Pasa mucho con datasets chicos o cuando el LR calienta demasiado rápido.</p>
+<p><strong>Deteccion numerica:</strong> una entropía de atención $&lt; 1.0$ nats es una señal clara de colapso a un token. También puedes graficar <code>outputs.attentions[-1].mean(dim=1)[0]</code> (promedio entre cabezas de la última capa) y verificar que no salga una matriz con una sola fila brillante.</p>
 <p><strong>Soluciones:</strong></p>
 <ol>
   <li>Aumenta datos con augmentation agresiva (<code>torchvision.transforms.v2</code>).</li>
@@ -505,11 +506,11 @@ model = ViTModel.from_pretrained(
     attn_implementation="sdpa",
 ).to("cuda").eval()
 
-# Trade-off: torch.compile da 1.3-1.8x speedup en GPU pero
-# el primer batch es 5-10x mas lento por la compilacion JIT.
+# Trade-off: torch.compile puede acelerar la inferencia en GPU (mide cuanto),
+# pero el primer batch paga la compilacion JIT y es mucho mas lento.
 # Solo activalo si tu servidor recibe trafico continuo.
 compiled = torch.compile(model, mode="reduce-overhead", fullgraph=True)</code></pre>
-<p><strong>Benchmark esperado en A100 (orden de magnitud, no cifras exactas):</strong></p>
+<p><strong>Benchmark ilustrativo (cifras de ejemplo, no medidas aca: mide en tu hardware):</strong></p>
 <table>
 <thead>
 <tr>
@@ -536,7 +537,7 @@ compiled = torch.compile(model, mode="reduce-overhead", fullgraph=True)</code></
 </tr>
 </tbody>
 </table>
-<p>Si tus números están 3x por debajo de esto, algo está mal configurado (driver, versión de CUDA, o no estás usando <code>inference_mode</code>).</p>
+<p>Si fp16 + sdpa no mejora frente a fp32 + eager en tu GPU, algo está mal configurado (driver, versión de CUDA, o no estás usando <code>inference_mode</code>).</p>
 <h3>7.2 Export a ONNX para serving de baja latencia</h3>
 <pre><code class="language-python">import torch
 from transformers import ViTModel
@@ -549,26 +550,27 @@ torch.onnx.export(
     (dummy,),
     "vit_base.onnx",
     input_names=["pixel_values"],
-    output_names=["last_hidden_state"],
+    output_names=["last_hidden_state", "pooler_output"],
     dynamic_axes={
         "pixel_values": {0: "batch"},
         "last_hidden_state": {0: "batch"},
+        "pooler_output": {0: "batch"},
     },
     opset_version=17,
 )</code></pre>
-<p><strong>Trade-off:</strong> ONNX te baja latencia a 4-6 ms por imagen en CPU moderno, pero pierdes el grafo dinámico de PyTorch y debugging se vuelve más complejo. Mi regla: ONNX cuando el modelo está congelado y el SLA es estricto; PyTorch cuando sigues iterando. Y antes de mandar a producción, valida que <code>onnxruntime</code> y <code>transformers</code> arrojen embeddings con diferencia máxima $< 10^{-4}$.</p>
+<p><strong>Trade-off:</strong> ONNX Runtime suele bajar la latencia frente a PyTorch en CPU (mide: ViT-base es pesado en CPU y la cifra depende del hardware), pero pierdes el grafo dinámico de PyTorch y el debugging se vuelve más complejo. Mi regla: ONNX cuando el modelo está congelado y el SLA es estricto; PyTorch cuando sigues iterando. Y antes de mandar a producción, valida que <code>onnxruntime</code> y <code>transformers</code> arrojen embeddings con diferencia máxima $&lt; 10^{-4}$ (en fp32).</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>ViT no es magia. Es self-attention aplicado a patches en vez de palabras. Pero esa diferencia conceptual — pasar de vecindarios locales a relaciones globales — es lo que te permite resolver problemas que las CNN pelean, especialmente cuando la señal importante está distribuida en zonas no contiguas de la imagen.</p>
 <p>Mini-checklist antes de mandar ViT a producción:</p>
 <ul>
   <li>Verifica que <code>image_size % patch_size == 0</code> o vas a explotar el positional embedding.</li>
   <li>Usa <code>attn_implementation="sdpa"</code> por defecto; baja a <code>"eager"</code> solo si necesitas inspeccionar atenciones.</li>
-  <li>Warmup de LR obligatorio (500+ steps); sin esto ViT diverge.</li>
+  <li>Warmup de LR (varios cientos de steps como punto de partida); sin esto ViT puede divergir.</li>
   <li>Cabeza custom con inicialización Xavier; nunca heredes la cabeza de ImageNet-21k si tu tarea es muy distinta.</li>
   <li>Monitorea entropía de atención por capa; colapso = modelo muerto.</li>
   <li>fp16 + torch.compile si tienes GPU; ONNX export si sirves en CPU.</li>
 </ul>
-<p>Pilas con esto: el token [CLS] es el resumen ejecutivo del mural. Si esa pieza está mal calibrada, todo el modelo se va al piso, por más bonito que esté el encoder. Y la próxima vez que tu accuracy se quede pegado, antes de culpar al dataset, mira los mapas de atención. Ahí está la respuesta el 70% de las veces. 🎯</p>
+<p>Pilas con esto: el token [CLS] es el resumen ejecutivo del mural. Si esa pieza está mal calibrada, todo el modelo se va al piso, por más bonito que esté el encoder. Y la próxima vez que tu accuracy se quede pegado, antes de culpar al dataset, mira los mapas de atención. Muchas veces ahí está la respuesta. 🎯</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-118365-gaussian-splatting/">Anterior</a>

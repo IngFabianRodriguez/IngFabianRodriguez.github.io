@@ -181,7 +181,7 @@ classifier = Sequential(
     Linear(4096, 4096), ReLU, Dropout(0.5),
     Linear(4096, 1000),
 )</code></pre>
-<p>El truco que te ahorra <code>torchvision</code> es la carga de pesos. Sin esto tendrias que convertir los archivos <code>.pth</code> originales del paper (que vienen en formato Caffe via MatConvNet) y verificar capa por capa que coincidan. Es labor de tres dias que ya esta hecha.</p>
+<p>El truco que te ahorra <code>torchvision</code> es la carga de pesos. Sin esto tendrias que convertir los archivos <code>.pth</code> originales del paper (que vienen en formato Caffe) y verificar capa por capa que coincidan. Es labor de tres dias que ya esta hecha.</p>
 <h2>3. torchvision.models.vgg16: Uso Directo y Casos de Control Fino</h2>
 <p>Tres patrones de uso que vas a usar el 90% del tiempo:</p>
 <pre><code class="language-python"># Patron 1: Inferencia directa (clasificacion ImageNet)
@@ -196,7 +196,7 @@ with torch.no_grad():
     logits = model(x)
 print(logits.shape)  # torch.Size([1, 1000])</code></pre>
 <pre><code class="language-python"># Patron 2: Feature extractor (sin cabeza FC)
-from torchvision.models import vgg16
+from torchvision.models import vgg16, VGG16_Weights
 
 model = vgg16(weights=VGG16_Weights.IMAGENET1K_V1)
 feature_extractor = model.features  # Cortar la cabeza
@@ -207,7 +207,7 @@ with torch.no_grad():
     feats = feature_extractor(x)
 print(feats.shape)  # torch.Size([1, 512, 7, 7])</code></pre>
 <pre><code class="language-python"># Patron 3: Transfer learning con cabeza nueva
-from torchvision.models import vgg16
+from torchvision.models import vgg16, VGG16_Weights
 import torch.nn as nn
 
 NUM_CLASSES = 5  # tu problema real
@@ -364,9 +364,9 @@ with torch.no_grad():
 
 print(f"Activacion patron fino:   {f_fino:.4f}")
 print(f"Activacion patron grueso: {f_grueso:.4f}")
-# Verificacion numerica esperada: f_grueso &gt; f_fino
-# porque el campo receptivo grande captura bien el patron de bloques
-# pero promedia los pixeles del patron fino</code></pre>
+# Resultado exploratorio, sin garantia: la activacion media depende de los pesos y de
+# que aqui no hay normalizacion. Esta comparacion NO prueba el campo receptivo
+# (para eso usa el calculo analitico de la seccion 1.2).</code></pre>
 <p><strong>Caso 2: Transfer learning rapido para clasificacion binaria.</strong></p>
 <pre><code class="language-python">import torch
 import torch.nn as nn
@@ -402,8 +402,10 @@ for epoch in range(5):
         optimizer.step()
         epoch_loss += loss.item()
     print(f"Epoch {epoch+1}: loss={epoch_loss/len(loader):.4f}")
-# Verificacion: la loss debe bajar monotonicamente.
-# Si se queda en 0.69 (= log(2)) en todas las epocas, hay bug de learning rate.</code></pre>
+# Ojo: X es ruido sin relacion con y (ambas clases tienen la misma distribucion): no hay
+# senal generalizable. La loss oscilara cerca de 0.69 (= ln 2) o bajara solo por
+# memorizacion (la cabeza tiene 6.4M parametros para 200 muestras). Con datos reales
+# deberia bajar; si se queda en 0.69, revisa el learning rate y las etiquetas.</code></pre>
 <p><strong>Caso 3: Cuantizacion INT8 con PyTorch.</strong></p>
 <pre><code class="language-python">import torch
 from torchvision.models import vgg16, VGG16_Weights
@@ -431,12 +433,12 @@ with torch.no_grad():
 
 print(f"Logits stats: mean={logits.mean():.3f}, std={logits.std():.3f}")
 print(f"Argmax counts: {logits.argmax(1).bincount()}")
-# Esperado sano: std &gt; 1, distribucion de argmax dispersa entre 4 imagenes
+# Esperado sano: std de orden 1 o mayor (orientativo: con ruido gaussiano varia), argmax disperso
 # Rota: std ~ 0, casi todos los argmax iguales (clase 0)</code></pre>
 <p>Causas y arreglos:</p>
 <ol>
   <li>Preprocessing mal aplicado. Verifica con <code>verify_preprocess_invariants</code> que el input tenga mean cercano a 0 y std cercano a 1 (post-normalizacion ImageNet).</li>
-  <li>Pesos preentrenados no cargados. Verifica con <code>model.state_dict()['features.0.weight'].std()</code> — deberia dar ~0.1 para los pesos preentrenados; valores mayores (~0.5+) indican pesos aleatorios.</li>
+  <li>Pesos preentrenados no cargados. Compara <code>model.state_dict()['features.0.weight'].std()</code> contra el de una instancia sin pesos (<code>vgg16(weights=None)</code>): si coincide con la aleatoria, los pesos preentrenados no se cargaron.</li>
   <li><code>model.train()</code> en lugar de <code>model.eval()</code> cuando estas haciendo inferencia. El dropout del 50% del classifier distorsiona logits drasticamente.</li>
 </ol>
 <p><strong>Problema 2: Memoria GPU explotada en fine-tuning.</strong></p>
@@ -448,7 +450,7 @@ print(f"Memoria reservada: {torch.cuda.memory_reserved()/1e9:.2f} GB")</code></p
 <p>Soluciones:</p>
 <ol>
   <li>Bajar batch size a 4 y usar gradient accumulation para simular batch efectivo de 16 (acumular gradientes durante 4 micro-steps antes de aplicar optimizer.step()).</li>
-  <li>Usar mixed precision FP16 con <code>torch.cuda.amp.autocast</code> — VGG16 soporta AMP sin cambios funcionales.</li>
+  <li>Usar mixed precision FP16 con <code>torch.autocast("cuda")</code> — VGG16 soporta AMP sin cambios funcionales.</li>
   <li>Si necesitas descongelar algo, descongela SOLO las ultimas 2-3 capas convolucionales (las mas discriminativas), no las primeras.</li>
 </ol>
 <pre><code class="language-python"># Patron: solo descongelar el ultimo bloque de features (capas 24, 26, 28)
@@ -456,7 +458,7 @@ for name, param in model.features.named_parameters():
     param.requires_grad = ("24." in name or "26." in name or "28." in name)</code></pre>
 <p><strong>Problema 3: Diferencias de precision entre CPU y GPU.</strong></p>
 <p>Sintoma: mismo input, misma seed, outputs levemente distintos entre <code>model_cpu</code> y <code>model_gpu</code>.</p>
-<p>Causa: operaciones como <code>aten::max_pool2d</code> tienen orden distinto en GPU por warp scheduling. Es ruido numerico del orden de $10^{-5}$.</p>
+<p>Causa: operaciones como convoluciones y GEMM suman en distinto orden y usan algoritmos distintos en CPU y GPU (el max pooling es exacto, no acumula). Es ruido numerico, tipicamente del orden de $10^{-5}$ a $10^{-4}$ en logits de magnitud ~10.</p>
 <pre><code class="language-python">import torch
 from torchvision.models import vgg16, VGG16_Weights
 
@@ -472,7 +474,7 @@ print(f"Max diff CPU vs GPU: {diff:.2e}")
 # Esperado: &lt;1e-4. Si &gt;1e-3, hay bug real.</code></pre>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>Optimizacion 1: TorchScript para deployment.</strong></p>
-<p>VGG16 es totalmente compatible con <code>torch.jit.trace</code>. Trade-off: pierdes la flexibilidad de cambiar la cabeza en runtime, pero ganas 30-50% en latencia de inferencia por fusion operatoria en el grafo.</p>
+<p>VGG16 es totalmente compatible con <code>torch.jit.trace</code>. Trade-off: pierdes la flexibilidad de cambiar la cabeza en runtime, pero puedes ganar latencia de inferencia por fusion operatoria en el grafo (cuanto, depende del hardware: mide).</p>
 <pre><code class="language-python">import torch
 from torchvision.models import vgg16, VGG16_Weights
 
@@ -505,11 +507,11 @@ torch.onnx.export(
 )
 # Despues: usar onnxruntime con quantization INT8 en CPU
 # pip install onnxruntime onnxconverter-common</code></pre>
-<p>Trade-off: las operaciones Conv de VGG16 SON amigables con cuantizacion estatica (activaciones estables), a diferencia de arquitecturas con skip connections como ResNet. VGG16 cuantizado en INT8 pierde <1% de accuracy top-1 en ImageNet, mientras que ResNet50 puede perder 2-3%.</p>
+<p>Trade-off: VGG16 suele cuantizar bien en INT8 (activaciones estables), pero la caida de accuracy depende del dataset y de la calibracion: mide top-1 antes y despues.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong>VGG es aburrido a proposito.</strong> Su uniformidad 3x3 hace que el campo receptivo sea predecible, las features transferibles y la cuantizacion estable.</li>
-  <li><strong>138M parametros de los cuales solo ~14M son convolucionales.</strong> La cabeza FC es lo que pesa. Si podes reemplazarla, hacelo — fine-tuning con cabeza custom es 8x mas rapido y mucho menos propenso a overfitting.</li>
+  <li><strong>138M parametros de los cuales solo ~14.7M son convolucionales.</strong> La cabeza FC es lo que pesa. Si podes reemplazarla, hacelo — fine-tuning con una cabeza custom mas chica es mas rapido y menos propenso a overfitting.</li>
   <li><strong>Soporte universal.</strong> ONNX, TensorRT, OpenVINO, CoreML, TFLite — todos tienen operadores optimizados para VGG. No encontras runtime donde VGG16 no corra.</li>
   <li><strong>Checkpoint estable.</strong> El archivo <code>vgg16-397923af.pth</code> de torchvision es el mismo desde 2018. Tu modelo entrenado hace 5 anos sigue funcionando hoy con el mismo load.</li>
   <li><strong>Mini-checklist de deployment:</strong></li>

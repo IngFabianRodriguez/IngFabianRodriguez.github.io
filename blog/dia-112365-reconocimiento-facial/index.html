@@ -170,20 +170,20 @@ $$L = -\frac{1}{N} \sum_{i=1}^{N} \log \frac{e^{s(\cos(\theta_{y_i} + m))}}{e^{s
 <p>La idea no es solo que $\cos(\theta_{y_i}) > \cos(\theta_j)$ para todo $j \neq y_i$. Exigimos que $\cos(\theta_{y_i} + m) > \cos(\theta_j)$. Es decir, un margen geometrico explicito. Esto hace que el espacio de embeddings sea mas compacto intra-clase y mas disperso inter-clase. Por eso ArcFace es estado del arte desde 2019 y por eso los embeddings de <code>insightface</code> (que usa ArcFace) son notablemente mejores que los de VGG-Face a igualdad de tamano.</p>
 <h2>2. Como insightface y deepface resuelven esto por vos</h2>
 <p>Aqui viene la parte donde la mayoria de tutoriales te venden humo. Te cuento lo que cada uno hace por dentro.</p>
-<p><strong>insightface</strong>: es la implementacion de referencia de ArcFace de los autores originales (Deng et al., 2019). Detecta con RetinaFace (un detector multitarea que ademas predice landmarks en 5 puntos). Reconoce con un backbone tipo ResNet100 entrenado con ArcFace sobre MS-Celeb-1M y refinado en varios datasets mas. API minimal: <code>FaceAnalysis(name="buffalo_l")</code> carga detector + alineador + encoder en un solo paso. Output: <code>embedding</code> (numpy array de 512), <code>bbox</code>, <code>kps</code> (5 landmarks), <code>det_score</code>.</p>
+<p><strong>insightface</strong>: es la implementacion de referencia de ArcFace de los autores originales (Deng et al., 2019). Detecta con un detector de la familia RetinaFace/SCRFD (en <code>buffalo_l</code>, SCRFD), que ademas predice landmarks en 5 puntos. Reconoce con un backbone ResNet entrenado con ArcFace (en <code>buffalo_l</code>, un ResNet50 sobre WebFace600K; hay variantes ResNet100 entrenadas sobre otros datasets). API minimal: <code>FaceAnalysis(name="buffalo_l")</code> carga detector + alineador + encoder en un solo paso. Output: <code>embedding</code> (numpy array de 512), <code>bbox</code>, <code>kps</code> (5 landmarks), <code>det_score</code>.</p>
 <p><strong>deepface</strong>: es un wrapper multi-framework (TensorFlow, PyTorch, Keras). Soporta VGG-Face, Facenet, Facenet512, ArcFace, DeepID, SFace. API de alto nivel: <code>DeepFace.verify()</code>, <code>DeepFace.find()</code>, <code>DeepFace.represent()</code>, <code>DeepFace.analyze()</code>. Hace todo: deteccion, alineamiento, embedding, comparacion. La gracia: misma API independientemente del backend.</p>
 <p>Mi recomendacion: <code>insightface</code> para produccion (mas rapido, mas preciso, bien mantenido), <code>deepface</code> para prototipos y para experimentar con distintos modelos. No mezcles embeddings de un modelo con el threshold calibrado para otro.</p>
 <p>Diagrama del pipeline:</p>
 <pre><code class="language-text">[Imagen RGB HxWx3]
         |
         v
-[Detector: RetinaFace] --&gt; bbox, landmarks 5pt, det_score
+[Detector: RetinaFace/SCRFD] --&gt; bbox, landmarks 5pt, det_score
         |
         v
 [Alineador: affine transform a 112x112]
         |
         v
-[Backbone: ResNet100 + ArcFace head] --&gt; embedding 512-d
+[Backbone: ResNet + ArcFace head] --&gt; embedding 512-d
         |
         v
 [L2 normalize: emb = emb / ||emb||_2]
@@ -211,7 +211,7 @@ faces = app.get(img)
 for face in faces:
     print(f"bbox: {face.bbox}, score: {face.det_score:.3f}")
     print(f"embedding shape: {face.embedding.shape}")  # (512,)
-    print(f"norm: {np.linalg.norm(face.embedding):.3f}")  # ~32 si no esta normalizado</code></pre>
+    print(f"norm: {np.linalg.norm(face.embedding):.3f}")  # != 1: el crudo no viene normalizado (usa face.normed_embedding)</code></pre>
 <p><code>deepface</code> con su API de alto nivel:</p>
 <pre><code class="language-python">from deepface import DeepFace
 
@@ -228,7 +228,7 @@ matches = DeepFace.find(
     "query.jpg",
     db_path="./faces_db/",
     model_name="ArcFace",
-    enforce_detection=False,
+    enforce_detection=True,  # False embebe la imagen entera si no hay cara
 )
 
 # Solo el embedding (util para tu propio pipeline)
@@ -252,6 +252,8 @@ from numpy.typing import NDArray
 # Constantes operativas. NO magic numbers.
 EMBEDDING_DIM = 512
 ALIGN_SIZE = 112
+# Umbral sobre SIMILITUD coseno (mayor = mas parecido). No lo mezcles con el umbral
+# de DeepFace para ArcFace (0.68), que es sobre DISTANCIA coseno (= 1 - similitud).
 DEFAULT_COSINE_THRESHOLD = 0.68
 DEFAULT_EUCLIDEAN_THRESHOLD = 1.0
 
@@ -500,8 +502,9 @@ emb_pedro_2024 = np.load("pedro_2024.npy")  # misma persona, 1 ano despues
 emb_juan = np.load("juan.npy")                # persona diferente
 
 # Verificacion numerica manual:
-# - Misma persona, diferente epoca: similitud esperada ~ 0.78 - 0.92
-# - Personas diferentes: similitud esperada ~ 0.10 - 0.45
+# - Misma persona, diferente epoca: similitud claramente alta
+# - Personas diferentes: similitud claramente baja
+# (los valores de abajo son ilustrativos; calibra con tus datos)
 sim_same = float(np.dot(emb_pedro_2023, emb_pedro_2024))
 sim_diff = float(np.dot(emb_pedro_2023, emb_juan))
 
@@ -511,12 +514,16 @@ print(f"Pedro vs Juan:  {sim_diff:.4f}")  # esperado: ~0.30
 THRESHOLD = 0.68
 match = sim_same &gt;= THRESHOLD
 print(f"Match: {match}")  # True</code></pre>
-<p><strong>Caso 2: Indice FAISS para 10k+ individuos con busqueda sub-lineal.</strong></p>
+<p><strong>Caso 2: Indice FAISS para 10k+ individuos con busqueda exacta vectorizada.</strong></p>
 <pre><code class="language-python">import faiss
 
 
 class FaissIndex:
-    """Wrapper minimalista de FAISS con busqueda por inner product (=cosine)."""
+    """Wrapper minimalista de FAISS con busqueda por inner product (=cosine).
+
+    IndexFlatIP es exacto (fuerza bruta vectorizada, lineal en el numero de
+    embeddings). Para millones, usa un indice aproximado (IVF, HNSW).
+    """
 
     def __init__(self, dim: int = EMBEDDING_DIM) -&gt; None:
         self._index = faiss.IndexFlatIP(dim)
@@ -558,7 +565,7 @@ class FaissIndex:
 #           f"bbox={identity.detection.bbox}")</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: Falsos positivos con gemelos o personas muy parecidas</h3>
-<p><strong>Sintoma</strong>: el sistema deja pasar a alguien que se parece mucho al administrador. Distancia coseno de 0.72 cuando el threshold es 0.68. Tu modelo dice "match", pero NO es la misma persona.</p>
+<p><strong>Sintoma</strong>: el sistema deja pasar a alguien que se parece mucho al administrador. Similitud coseno de 0.72 cuando el threshold es 0.68. Tu modelo dice "match", pero NO es la misma persona.</p>
 <p><strong>Como reproducir</strong>:</p>
 <pre><code class="language-python"># service = FaceIDService(encoder=..., index=..., threshold=0.68)
 # match, score = service.verify(
@@ -566,7 +573,7 @@ class FaissIndex:
 #     load_image_rgb("gemelo_admin.jpg"),
 # )
 # print(match, score)  # True, 0.7214 -- INCORRECTO</code></pre>
-<p><strong>Deteccion numerica</strong>: corre <code>intra_vs_inter_stats</code> con datos etiquetados de tu dominio. Si <code>inter_mean + 2 * inter_std > threshold</code>, el threshold esta mal calibrado. En ArcFace con rostros frontales bien alineados, valores tipicos:</p>
+<p><strong>Deteccion numerica</strong>: corre <code>intra_vs_inter_stats</code> con datos etiquetados de tu dominio. Si <code>inter_mean + 2 * inter_std > threshold</code>, el threshold esta mal calibrado. Valores ilustrativos (no medidos aca; calibra con tus datos), para rostros frontales bien alineados:</p>
 <ul>
   <li><code>intra_mean</code> $\approx 0.82$, <code>intra_std</code> $\approx 0.08$</li>
   <li><code>inter_mean</code> $\approx 0.28$, <code>inter_std</code> $\approx 0.12$</li>
@@ -589,30 +596,30 @@ class FaissIndex:
 <p><strong>Soluciones</strong>:</p>
 <ol>
   <li>Registra multiples fotos por individuo (frente, perfil, con lentes, con sombrero, con tapabocas). Mínimo 5.</li>
-  <li>Usa <code>det_size=(320, 320)</code> en <code>app.prepare</code> para detectar caras mas pequenas o cuando la imagen viene de una camara lejana.</li>
+  <li>Sube <code>det_size</code> en <code>app.prepare</code> (por ejemplo <code>(1280, 1280)</code>) para detectar caras mas pequenas o cuando la imagen viene de una camara lejana, a costa de latencia.</li>
   <li>Cambia de modelo: <code>buffalo_l</code> (large) es notablemente mas robusto que <code>buffalo_s</code> (small). Vale la pena el costo en latencia.</li>
   <li>Considera pre-procesamiento: CLAHE para normalizar contraste, alineamiento de ojos manual si la camara tiene angulo fijo.</li>
 </ol>
 <h3>Problema 3: Latencia de 800ms por imagen en CPU</h3>
-<p><strong>Sintoma</strong>: ArcFace ResNet100 sobre CPU, una sola inferencia toma 300 - 700ms. Con 5 FPS de un stream RTSP, tu backend se cae.</p>
-<p><strong>Deteccion</strong>: mide con <code>time.perf_counter()</code>. Si el detector domina mas del 60% del tiempo, tu cuello de botella es RetinaFace, no el encoder.</p>
+<p><strong>Sintoma</strong>: ArcFace sobre CPU, una sola inferencia toma cientos de milisegundos (orden de magnitud ilustrativo, depende del CPU y del modelo). Con 5 FPS de un stream RTSP, tu backend se cae.</p>
+<p><strong>Deteccion</strong>: mide con <code>time.perf_counter()</code>. Si el detector domina mas del 60% del tiempo, tu cuello de botella es el detector, no el encoder.</p>
 <p><strong>Soluciones</strong>:</p>
 <ol>
-  <li>Compila <code>insightface</code> con ONNX runtime: <code>pip install onnxruntime</code> y usa <code>providers=["CPUExecutionProvider"]</code>. Speedup de 2x a 4x en CPU, con perdida de accuracy de 1 - 2%.</li>
+  <li><code>insightface</code> ya corre sobre ONNX Runtime: basta <code>pip install onnxruntime</code> y <code>providers=["CPUExecutionProvider"]</code>. Si vienes de PyTorch o TensorFlow, suele ser mas rapido en CPU (mide: depende del modelo y del CPU) y no deberia perder accuracy si el export es fiel (verifica paridad).</li>
   <li>Si tenes GPU disponible, usa <code>providers=["CUDAExecutionProvider"]</code>.</li>
   <li>Reduce <code>det_size</code> a <code>(320, 320)</code> si las caras son grandes en el frame.</li>
-  <li>Batching: procesa multiples caras en una sola llamada a <code>app.get(batch)</code>. ArcFace escala bien con batches grandes.</li>
+  <li>Batching: <code>app.get</code> procesa una imagen por llamada; para muchas caras alineadas de una vez, pasa el lote al modelo de reconocimiento (<code>get_feat</code>). ArcFace escala bien con batches grandes.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>Optimizacion 1: ONNX runtime sobre PyTorch</h3>
-<p><strong>Trade-off</strong>: 2x a 4x speedup en CPU, con perdida posible de 1 - 2% de accuracy. En CPU, vale la pena. En GPU, la diferencia es marginal porque CUDA ya esta optimizado.</p>
+<p><strong>Trade-off</strong>: en CPU suele valer la pena frente a PyTorch (mide el speedup en tu hardware); en GPU la diferencia es menor porque CUDA ya esta optimizado. Verifica paridad de embeddings antes de desplegar.</p>
 <pre><code class="language-python">app = insightface.app.FaceAnalysis(
     name="buffalo_l",
     providers=["CPUExecutionProvider"],  # usa ONNX automaticamente
 )
 app.prepare(ctx_id=-1, det_size=(320, 320))  # ctx_id=-1 = CPU</code></pre>
 <h3>Optimizacion 2: Cache de embeddings + FAISS en RAM</h3>
-<p>Si tu base es estable (empleados fijos, por ejemplo), cachea los embeddings en memoria y solo recalcula cuando el registro cambia. Con FAISS en RAM, <strong>1 millon de embeddings de 512 floats ocupan 2 GB</strong>, y la busqueda es sub-milisegundo.</p>
+<p>Si tu base es estable (empleados fijos, por ejemplo), cachea los embeddings en memoria y solo recalcula cuando el registro cambia. Con FAISS en RAM, <strong>1 millon de embeddings de 512 floats ocupan unos 2 GB</strong>; la busqueda exacta (<code>IndexFlatIP</code>) en CPU toma del orden de decenas de milisegundos por consulta, y con un indice aproximado (IVF, HNSW) baja bastante a costa de algo de recall.</p>
 <pre><code class="language-python">from functools import lru_cache
 import numpy as np
 from numpy.typing import NDArray
@@ -629,7 +636,7 @@ def get_embedding_cached(identity_id: str) -&gt; NDArray[np.float32]:
   <li>NO uses el threshold por defecto de la libreria. Calibralo con <code>intra_vs_inter_stats</code> sobre datos de tu dominio.</li>
   <li>NO registres una sola foto por individuo. Registra al menos 5 con variaciones (luz, angulo, accesorios).</li>
   <li>NO corras RetinaFace + ArcFace en CPU para 100 RPS. Usa ONNX runtime o GPU.</li>
-  <li>SI usa <code>enforce_detection=False</code> en produccion para no reventar cuando la camara no detecta nada.</li>
+  <li>NO uses <code>enforce_detection=False</code> en produccion para evitar excepciones: si no hay cara, DeepFace embebe la imagen entera y produce un embedding basura que puede dar falsos matches. Captura la excepcion y rechaza.</li>
   <li>SI mantene un log de scores (no solo del match) para re-calibrar el threshold cada trimestre.</li>
 </ul>
 <p><strong>Checklist pre-deploy:</strong></p>

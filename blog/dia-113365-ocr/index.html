@@ -124,11 +124,11 @@ nav {
   <article class="article-body">
 <h2>Introduccion: cuando la factura llega como foto y la gerencia la quiere en Excel</h2>
 <p>Parce, te lo resumo rapido porque a ti te toca ejecutarlo manana. Llega una factura al correo del area de contabilidad como un PDF escaneado a 72 DPI, con sombra en la esquina superior derecha, ligeramente torcida y con un sello redondo a medio camino entre magenta y morado. El contador te dice: "necesito el NIT, el numero de factura, la fecha y el subtotal en una tabla para el cierre del viernes". Vos pensas en una API magica que "lee" el documento como un humano, pero la realidad es muy distinta: lo que hay debajo es geometria computacional para localizar el texto, una red neuronal secuencia-a-secuencia para transcribirlo, y un monton de pre-procesamiento en pixeles para que esa red no se confunda.</p>
-<p>OCR en produccion no es <code>pytesseract.image_to_string(path)</code> y ya. Esa linea te da 60% de aciertos en imagenes limpias y cae a 20% en condiciones reales (foto de celular, baja luz, perspectiva). La diferencia entre un demo de notebook y un sistema que mueve 50.000 imagenes al dia la marcan tres cosas: pre-procesamiento adaptativo, eleccion correcta del backend segun el tipo de documento, y un umbral de confianza calibrado que te permita rechazar lo que el modelo no sabe.</p>
+<p>OCR en produccion no es <code>pytesseract.image_to_string(path)</code> y ya. Esa linea funciona bien en imagenes limpias y se degrada fuerte en condiciones reales (foto de celular, baja luz, perspectiva). La diferencia entre un demo de notebook y un sistema que mueve 50.000 imagenes al dia la marcan tres cosas: pre-procesamiento adaptativo, eleccion correcta del backend segun el tipo de documento, y un umbral de confianza calibrado que te permita rechazar lo que el modelo no sabe.</p>
 <p>Este articulo no es un tutorial de "instala Tesseract y lee tu primer PDF". Esto es como construir el motor de un sistema que ya esta en produccion en empresas de facturacion electronica, KYC bancario y digitalizacion de expedientes. Vas a ver la matematica del DB++ (el detector de PaddleOCR), la formulacion del CTC loss (el pegamento entre la imagen y el texto), la implementacion con tipos estrictos, batching, fallback entre motores, y los tres escenarios de debug que te van a explotar en la cara tarde o temprano.</p>
 <h2>1. Que es OCR? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
-<p>Imaginate un perito caligrafo trabajando en un caso de suplantacion de identidad. Tiene una firma en un pagaré, una fotocopia del documento de identidad y un sello notarial. Su trabajo no es "leer" en el sentido que vos y yo leemos: el no escanea de izquierda a derecha como un nino de primaria. Primero mira el documento completo, identifica las regiones de interes (la firma aca, el sello alla, el numero de identificacion en la esquina), valida que la proporcion, la alineacion y el tipo de letra sean consistentes con lo que espera, y solo ahi empieza a transcribir caracter por caracter, validando contra reglas contextuales (el NIT colombiano empieza con un digito especifico, una fecha de expedicion no puede ser del 2099, etc).</p>
+<p>Imaginate un perito caligrafo trabajando en un caso de suplantacion de identidad. Tiene una firma en un pagaré, una fotocopia del documento de identidad y un sello notarial. Su trabajo no es "leer" en el sentido que vos y yo leemos: el no escanea de izquierda a derecha como un nino de primaria. Primero mira el documento completo, identifica las regiones de interes (la firma aca, el sello alla, el numero de identificacion en la esquina), valida que la proporcion, la alineacion y el tipo de letra sean consistentes con lo que espera, y solo ahi empieza a transcribir caracter por caracter, validando contra reglas contextuales (el NIT colombiano tiene 9 digitos mas un digito de verificacion, una fecha de expedicion no puede ser del 2099, etc).</p>
 <p>Un sistema de OCR moderno replica exactamente ese flujo en dos etapas desacopladas: <strong>deteccion</strong> (donde esta el texto?) y <strong>reconocimiento</strong> (que caracteres hay ahi?). PaddleOCR y Tesseract resuelven estas etapas con arquitecturas distintas pero compatibles, y entender cuando usar cada uno es la diferencia entre 4 horas de procesamiento batch y 40 minutos.</p>
 <h3>1.2 La matematica formal con KaTeX</h3>
 <p><strong>Etapa 1: Deteccion con Differentiable Binarization (DB++)</strong>. PaddleOCR usa una red FPN (Feature Pyramid Network) que produce dos mapas: un mapa de probabilidad $P_{i,j} \in [0,1]$ que indica que tan seguro esta el modelo de que hay texto en el pixel $(i,j)$, y un mapa de umbral $T_{i,j} \in [0,1]$ que aprende el umbral optimo local. El mapa binarizado final se calcula como:</p>
@@ -136,7 +136,7 @@ $$\hat{B}_{i,j} = \sigma\left(k \cdot \left(P_{i,j} - T_{i,j}\right)\right)$$
 <p>Donde $\sigma$ es la funcion sigmoide y $k$ es un factor de amplificacion (tipicamente $k=50$). La intuicion: cuando $P_{i,j} \gg T_{i,j}$ (zona claramente de texto), $\hat{B} \to 1$; cuando $P_{i,j} \ll T_{i,j}$ (zona claramente de fondo), $\hat{B} \to 0$; en el borde entre texto y fondo, la diferencia es pequena y $\hat{B}$ queda cercano a $0.5$, separando las regiones. La funcion de perdida total del detector es:</p>
 $$L_{det} = L_{s} + \alpha \cdot L_{b} + \beta \cdot L_{t}$$
 <p>Donde $L_{s}$ es la perdida balanceada de entropia cruzada sobre el mapa de probabilidad (con sampling positivo/negativo 1:3 para manejar el desbalance de clases), $L_{b}$ es la perdida Dice sobre el mapa binarizado, $L_{t}$ es L1 sobre el mapa de umbral, $\alpha=1$ y $\beta=10$. Los hiperparametros no son arbitrarios: $\beta$ pesa mas el umbral porque si este se descalibra, todo el detector falla.</p>
-<p><strong>Etapa 2: Reconocimiento con CRNN + CTC</strong>. Una vez que tenemos el bounding box del texto, recortamos la region, la redimensionamos a una altura fija (tipicamente 32 pixeles) manteniendo aspect ratio, y la pasamos por una red convolucional que extrae un mapa de features $X \in \mathbb{R}^{T \times D}$ donde $T$ es el ancho reducido y $D$ la dimension del embedding. Luego una BiLSTM produce $H \in \mathbb{R}^{T \times C}$ donde $C$ es el numero de clases (caracteres + blank). La transcripcion se hace con CTC (Connectionist Temporal Classification), que permite entrenar sin alineamiento explico entre pixeles y caracteres:</p>
+<p><strong>Etapa 2: Reconocimiento con CRNN + CTC</strong>. Una vez que tenemos el bounding box del texto, recortamos la region, la redimensionamos a una altura fija (tipicamente 32 pixeles) manteniendo aspect ratio, y la pasamos por una red convolucional que extrae un mapa de features $X \in \mathbb{R}^{T \times D}$ donde $T$ es el ancho reducido y $D$ la dimension del embedding. Luego una BiLSTM produce $H \in \mathbb{R}^{T \times C}$ donde $C$ es el numero de clases (caracteres + blank). La transcripcion se hace con CTC (Connectionist Temporal Classification), que permite entrenar sin alineamiento explicito entre pixeles y caracteres:</p>
 $$P(y \mid x) = \sum_{\pi \in \mathcal{B}^{-1}(y)} \prod_{t=1}^{T} P(\pi_t \mid x_t)$$
 <p>Donde $\mathcal{B}^{-1}(y)$ es el conjunto de todas las secuencias $\pi$ que, al colapsar repetidos y remover blanks, producen $y$. La perdida es:</p>
 $$L_{CTC} = -\log P(y \mid x)$$
@@ -169,7 +169,7 @@ for line in raw[0]:
 <pre><code class="language-python">import pytesseract
 from PIL import Image
 
-# psm 6 = bloque uniforme de texto, oem 3 = LSTM por defecto
+# psm 6 = bloque uniforme de texto; oem 1 = solo LSTM (oem 3 = lo que haya disponible, por defecto)
 config = "--oem 3 --psm 6 -c tessedit_char_whitelist=0123456789-$.,"
 img = Image.open("recibo.png")
 text = pytesseract.image_to_string(img, lang="spa", config=config)</code></pre>
@@ -317,8 +317,9 @@ class OCREngine:
     def batch_extract(
         self, images: Iterable[np.ndarray], batch_size: int = 8,
     ) -&gt; list[OCRResult]:
-        """Procesa un lote. batch_size aplica a pre-procesamiento paralelo
-        con ThreadPoolExecutor (I/O bound), no a inferencia (eso es GPU)."""
+        """Procesa un lote. batch_size = hilos en paralelo; cada hilo corre
+        extract completo (pre-procesamiento + inferencia). Ojo: no todos los
+        backends son thread-safe; en GPU usa un pool de instancias."""
         from concurrent.futures import ThreadPoolExecutor
 
         imgs = list(images)
@@ -379,9 +380,10 @@ def levenshtein(a: str, b: str) -&gt; int:
 
 def normalized_edit_distance(a: str, b: str) -&gt; float:
     """NED en [0, 1]. 0 = match perfecto, 1 = nada coincide."""
-    if not a and not b:
+    na, nb = normalize_text(a), normalize_text(b)
+    if not na and not nb:
         return 0.0
-    return levenshtein(normalize_text(a), normalize_text(b)) / max(len(a), len(b))</code></pre>
+    return levenshtein(na, nb) / max(len(na), len(nb))</code></pre>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <p><strong>Caso 1: Backends concretos</strong> — instanciar PaddleOCR y Tesseract cumpliendo el <code>Protocol</code>:</p>
 <pre><code class="language-python"># ocr/backends.py
@@ -464,7 +466,7 @@ print("---")
 
 # Busqueda por regex sobre las regiones (no el texto concatenado)
 import re
-nit_pattern = re.compile(r"\b\d{9}-\d\b")
+nit_pattern = re.compile(r"\b\d{3}\.?\d{3}\.?\d{3}-\d\b")
 for r in result.regions:
     if nit_pattern.search(r.text):
         print(f"NIT detectado: {r.text} (conf={r.confidence:.2f})")
@@ -474,6 +476,9 @@ for r in result.regions:
 <pre><code class="language-python"># scripts/eval_ocr.py
 from pathlib import Path
 import json
+
+import cv2
+
 from ocr.engine import OCREngine
 from ocr.backends import PaddleBackend, TesseractBackend
 from ocr.metrics import normalized_edit_distance
@@ -519,6 +524,8 @@ def deskew(image: np.ndarray) -&gt; np.ndarray:
     coords = np.column_stack(np.where(thresh &gt; 0))
     if len(coords) &lt; 100:
         return image
+    # OJO: desde OpenCV 4.5.1 minAreaRect devuelve el angulo en (0, 90]; ajusta la
+    # conversion de abajo segun tu version y valida con una imagen torcida conocida.
     angle = cv2.minAreaRect(coords)[-1]
     if angle &lt; -45:
         angle = -(90 + angle)
@@ -528,7 +535,7 @@ def deskew(image: np.ndarray) -&gt; np.ndarray:
     M = cv2.getRotationMatrix2D((w // 2, h // 2), angle, 1.0)
     return cv2.warpAffine(image, M, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)</code></pre>
 <p>Si la imagen es un PDF de multiples paginas, rasteriza con <code>pdf2image</code> a 300 DPI minimo (no 150, no 72) antes de mandar al OCR.</p>
-<p><strong>Problema 3: Throughput bajo</strong> — <code>paddleocr</code> no libera memoria GPU entre llamadas en algunos entornos. <strong>Deteccion</strong>: el <code>elapsed_ms</code> crece monoticamente entre llamadas. <strong>Soluciones</strong>:</p>
+<p><strong>Problema 3: Throughput bajo</strong> — <code>paddleocr</code> no libera memoria GPU entre llamadas en algunos entornos. <strong>Deteccion</strong>: el <code>elapsed_ms</code> crece monotonicamente entre llamadas. <strong>Soluciones</strong>:</p>
 <pre><code class="language-python"># Re-instanciar el backend periodicamente o usar context manager
 import gc
 
@@ -541,13 +548,16 @@ class PaddleBackendPool:
         ]
         self._idx = 0
 
-    def acquire(self) -&gt; PaddleOCR:
+    def acquire(self) -&gt; "PaddleOCR":
         ocr = self._pool[self._idx]
         self._idx = (self._idx + 1) % len(self._pool)
         return ocr
 
-    def release(self, ocr: PaddleOCR) -&gt; None:
-        gc.collect()  # Libera cache CUDA residual</code></pre>
+    def release(self, ocr: "PaddleOCR") -&gt; None:
+        # gc.collect() libera objetos Python, no la memoria CUDA que Paddle deja en cache
+        # (para eso: paddle.device.cuda.empty_cache()). Lo robusto es reiniciar el
+        # worker periodicamente.
+        gc.collect()</code></pre>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>Optimizacion 1: Pre-procesamiento adaptativo por tipo de documento</strong>. No apliques CLAHE a un PDF escaneado limpio (introduces ruido); aplicalo a una foto de celular con sombra.</p>
 <pre><code class="language-python">def adaptive_preprocess(image: np.ndarray) -&gt; np.ndarray:
@@ -564,8 +574,8 @@ class PaddleBackendPool:
         return cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX)
     # Imagen limpia -&gt; solo denoising suave
     return cv2.GaussianBlur(gray, (3, 3), 0)</code></pre>
-<p><strong>Trade-off</strong>: agregar <code>cv2.bilateralFilter</code> (preserva bordes mejor que Gaussian) cuesta ~5x mas CPU. Solo vale la pena en texto manuscrito o facturas con sellos sobre el texto. En texto impreso limpio, Gaussian de 3x3 es suficiente.</p>
-<p><strong>Optimizacion 2: Batching de pre-procesamiento, no de inferencia</strong>. El cuello de botella en CPU suele ser el pre-procesamiento (resize, denoising, CLAHE), no la inferencia del modelo. Paraleliza con <code>ThreadPoolExecutor</code> (el GIL no aplica porque <code>cv2</code> libera el GIL en operaciones grandes). En GPU, el cuello de botella es el transfer CPU<->GPU, asi que usa <code>paddleocr.PaddleOCR(use_gpu=True, enable_mkldnn=False)</code> y mantén un pool de instancias.</p>
+<p><strong>Trade-off</strong>: agregar <code>cv2.bilateralFilter</code> (preserva bordes mejor que Gaussian) cuesta bastante mas CPU (mide). Solo vale la pena en texto manuscrito o facturas con sellos sobre el texto. En texto impreso limpio, Gaussian de 3x3 es suficiente.</p>
+<p><strong>Optimizacion 2: Batching de pre-procesamiento, no de inferencia</strong>. El cuello de botella en CPU suele ser el pre-procesamiento (resize, denoising, CLAHE), no la inferencia del modelo. Paraleliza con <code>ThreadPoolExecutor</code> (el GIL no aplica porque <code>cv2</code> libera el GIL en operaciones grandes). En GPU, el cuello de botella es el transfer CPU<->GPU, asi que mantén un pool de instancias en GPU y evita copias CPU<->GPU innecesarias.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>OCR no es "instalar Tesseract y ya". Es un sistema de dos etapas (deteccion + reconocimiento) con matematica real detras (DB++ y CTC), pre-procesamiento adaptativo, fallback entre motores, y metricas que te permitan saber cuando el sistema se degrada silenciosamente.</p>
 <p><strong>Mini-checklist antes de poner esto en produccion</strong>:</p>

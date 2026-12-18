@@ -137,7 +137,7 @@ nav {
 </ul>
 <p>Ahora, si te paras en cualquier punto del estadio y miras hacia el show congelado, ves una <strong>imagen 2D</strong>: la proyeccion de todas esas nubes 3D desde tu punto de vista. Las nubes que quedan adelante tapan a las de atras. Las que estan de canto se ven como elipses delgadas. Las que estan lejos se ven pequenas. Las que estan en angulos raros aparecen distorsionadas.</p>
 <p><strong>Eso es Gaussian Splatting.</strong> Cada "fogonazo congelado" es una gaussiana 3D: una distribucion normal multivariada con media $\mu$, covarianza $\Sigma$, color $c$ y opacidad $\alpha$. En vez de aprender pesos de una red neuronal como NeRF, <strong>aprendes directamente las propiedades de estos millones de gaussianas 3D</strong> que, al proyectarse a tu plano de imagen, reconstruyen la escena fotografiada.</p>
-<p>La diferencia brutal con NeRF: donde NeRF guarda una red neuronal (cientos de MB) y cada rayo requiere 200+ sampleos, 3DGS guarda una <strong>nube explicita de primitivas 3D</strong> y rasteriza en GPU como si fuera una nube de puntos gigante, a velocidades de graficos en tiempo real.</p>
+<p>La diferencia brutal con NeRF: donde NeRF guarda una red neuronal compacta (de pocos MB a decenas de MB) y cada rayo requiere cientos de sampleos, 3DGS guarda una <strong>nube explicita de primitivas 3D</strong> (cientos de MB por escena) y rasteriza en GPU como si fuera una nube de puntos gigante, a velocidades de graficos en tiempo real.</p>
 <h3>1.2 La matematica formal con KaTeX</h3>
 <p>Cada gaussiana 3D esta definida por cuatro objetos:</p>
 <ul>
@@ -176,7 +176,7 @@ C_{\text{final}} = \sum_{i=1}^{N} c_i \, \alpha_i' \prod_{j=1}^{i-1}(1 - \alpha_
 $$
 <p>donde $\alpha_i'$ es la contribucion de opacidad de la gaussiana $i$ en el pixel (calculada a partir de $\Sigma'$ y el radio de footprint en pixeles). El producto acumulativo $(1 - \alpha_1')(1 - \alpha_2') \cdots (1 - \alpha_{i-1}')$ modela cuanta luz ha sido bloqueada por las gaussianas anteriores a la $i$-esima.</p>
 <h2>2. Como gsplat Resuelve Esto por Vos</h2>
-<p><code>gsplat</code> (github.com/nerfstudio-project/gsplat) es la reimplementacion <strong>production-grade</strong> del paper de Kerbl et al., optimizada para CUDA con PyTorch bindings. A diferencia del codigo de referencia de INRIA (un modulo C++/CUDA opaco, dificil de extender y de mantener), <code>gsplat</code> expone una API Python limpia, soporta derivatives automaticas para entrenar tus propias escenas, y mantiene un backend WebGL/WebGPU para visualizacion en el browser.</p>
+<p><code>gsplat</code> (github.com/nerfstudio-project/gsplat) es la reimplementacion <strong>production-grade</strong> del paper de Kerbl et al., optimizada para CUDA con PyTorch bindings. A diferencia del codigo de referencia de INRIA (un modulo C++/CUDA opaco, dificil de extender y de mantener), <code>gsplat</code> expone una API Python limpia, y soporta gradientes para entrenar tus propias escenas.</p>
 <p><strong>Arquitectura interna del rasterizador</strong> (lo que pasa entre que llamas <code>rasterization(...)</code> y te devuelve la imagen):</p>
 <pre><code class="language-text">        means (N, 3)        quats (N, 4)        scales (N, 3)
             |                    |                    |
@@ -231,7 +231,8 @@ scales = torch.rand(N, 3, device="cuda") * 0.1             # (N, 3) en world uni
 opacities = torch.rand(N, device="cuda")                   # (N,) en [0, 1]
 colors = torch.rand(N, 3, device="cuda")                   # (N, 3) en [0, 1]
 
-# Una camara mirando al origen desde (0, 0, 5), sin rotacion
+# Una camara en (0, 0, -5) mirando al origen (viewmat world-to-camera: rotacion
+# identidad y traslacion +5 en z, con +z hacia adelante)
 viewmat = torch.eye(4, device="cuda").unsqueeze(0)        # (1, 4, 4)
 viewmat[0, :3, 3] = torch.tensor([0.0, 0.0, 5.0], device="cuda")
 
@@ -255,16 +256,16 @@ images, alphas, info = rasterization(
 )
 
 # images: (1, H, W, 3) en [0, 1]
-# alphas: (1, H, W) en [0, 1]
+# alphas: (1, H, W, 1) en [0, 1]
 # info: dict con 'means2d', 'radii', 'depths', 'conics', 'opacities'
 print(f"image shape: {images.shape}, alpha mean: {alphas.mean().item():.4f}")
 print(f"info keys: {list(info.keys())}")</code></pre>
 <p>El parametro <code>packed=False</code> le pide a <code>gsplat</code> que <strong>no compacte</strong> las gaussianas en un formato packed (mas rapido para entrenar, pero mas incomodo para inspeccionar). Para inference en produccion yo prefiero <code>packed=True</code> y reviso <code>info["means2d"].shape[0]</code> para validar que sobrevivio el numero esperado de primitivas.</p>
 <p><code>sh_degree=None</code> (default) le dice a <code>gsplat</code> que <code>colors</code> ya viene en RGB plano. Si tu escena fue entrenada con spherical harmonics (recomendado para view-dependent effects como speculars), tenes que pasar <code>colors</code> como un tensor <code>(N, K, 3)</code> con $K = (S+1)^2$ y <code>sh_degree=S</code>. Pasar un SH degree incorrecto es una de las trampas mas comunes (ver seccion 6).</p>
 <h2>4. Implementacion Production-Ready: <code>gsplat-render-service</code></h2>
-<p>Te voy a dar la arquitectura minima que yo uso cuando necesito servir un viewer 3DGS en produccion (por ejemplo, para que el equipo de real estate recorra un inmueble escaneado en tiempo real). Tres archivos: <code>types.py</code>, <code>engine.py</code>, <code>analysis.py</code>.</p>
+<p>Te voy a dar la arquitectura minima que yo uso cuando necesito servir un viewer 3DGS en produccion (por ejemplo, para que el equipo de real estate recorra un inmueble escaneado en tiempo real). Tres archivos: <code>scene_types.py</code> (no lo llames <code>types.py</code>: taparia el modulo <code>types</code> de la libreria estandar), <code>engine.py</code>, <code>analysis.py</code>.</p>
 <h3>4.1 Tipos y protocolos</h3>
-<pre><code class="language-python"># types.py
+<pre><code class="language-python"># scene_types.py
 from __future__ import annotations
 from dataclasses import dataclass
 import torch
@@ -333,12 +334,12 @@ from dataclasses import dataclass
 from typing import NamedTuple, Sequence
 import torch
 from gsplat import rasterization
-from types import GaussianScene, CameraView
+from scene_types import GaussianScene, CameraView
 
 
 class RenderBatch(NamedTuple):
     images: torch.Tensor          # (B, H, W, 3) en [0, 1]
-    alphas: torch.Tensor          # (B, H, W) en [0, 1]
+    alphas: torch.Tensor          # (B, H, W, 1) en [0, 1]
     visible_count: torch.Tensor   # (B,) gaussianas que sobrevivieron culling
     render_time_ms: float
 
@@ -422,17 +423,16 @@ def render_batch(
         torch.cuda.synchronize()
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-    # `radii`: en packed mode viene como (B, N) donde 0 = culled; en unpacked es (M,)
     radii = info.get("radii", None)
-    if radii is not None:
-        if radii.dim() == 2:
-            visible_count = (radii &gt; 0).sum(dim=-1)   # (B,)
-        else:
-            visible_count = torch.full(
-                (B,), radii.shape[0] // max(B, 1), device=scene.device
-            )
-    else:
+    if radii is None:
         visible_count = torch.full((B,), -1, device=scene.device)
+    elif cfg.packed:
+        # packed: solo sobreviven las gaussianas visibles; camera_ids dice a que camara pertenece cada una
+        visible_count = torch.bincount(info["camera_ids"], minlength=B)
+    else:
+        # no packed: radii es (B, N) o (B, N, 2) y 0 = culled
+        r = radii if radii.dim() == 2 else radii.amax(dim=-1)
+        visible_count = (r &gt; 0).sum(dim=-1)   # (B,)
 
     return RenderBatch(
         images=images,
@@ -446,7 +446,7 @@ from __future__ import annotations
 from pathlib import Path
 import numpy as np
 import torch
-from types import GaussianScene
+from scene_types import GaussianScene
 
 SH_C0 = 0.28209479177387814  # constante para el coeficiente DC de spherical harmonics
 
@@ -545,7 +545,7 @@ def scene_stats(scene: GaussianScene) -&gt; dict:
 import imageio.v2 as imageio
 import torch
 from engine import render_batch, RenderConfig
-from types import CameraView
+from scene_types import CameraView
 from analysis import load_inria_ply, scene_stats
 
 
@@ -609,7 +609,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 import torch
 from engine import render_batch, RenderConfig
-from types import CameraView
+from scene_types import CameraView, GaussianScene
 from analysis import load_inria_ply
 
 app = FastAPI()
@@ -689,8 +689,8 @@ batch_v2 = render_batch(scene_v2, [cam])
 
 score = psnr(batch_v1.images[0], batch_v2.images[0])
 print(f"PSNR(v1, v2) en vista fija: {score:.2f} dB")
-# PSNR &gt; 30 dB =&gt; cambio visualmente imperceptible
-# PSNR &lt; 25 dB =&gt; regresion grave, NO pushear el checkpoint</code></pre>
+# PSNR &gt; 30 dB =&gt; cambio visualmente imperceptible (umbral orientativo)
+# PSNR &lt; 25 dB =&gt; regresion grave, NO pushear el checkpoint (orientativo)</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: Imagen completamente negra con alpha = 0 en todos los pixeles</h3>
 <p><strong>Sintoma</strong>: <code>batch.images.min() == batch.images.max() == 0</code>, <code>batch.alphas.mean() < 1e-3</code>.</p>
@@ -706,6 +706,10 @@ print(f"PSNR(v1, v2) en vista fija: {score:.2f} dB")
     R = cam.viewmat[:3, :3]
     orth = (R @ R.T - torch.eye(3, device=R.device)).abs().max().item()
     out["checks"].append(("viewmat_R_orthogonal_err", orth))
+    # R @ R.T = I solo prueba que R es una rotacion valida (sirve igual para W2C y C2W).
+    # Para distinguirlas: el centro de la camara -R^T t debe quedar cerca de la escena.
+    t = cam.viewmat[:3, 3]
+    out["checks"].append(("camera_center_xyz", (-(R.T @ t)).tolist()))
 
     qn = scene.quats.norm(dim=-1)
     out["checks"].append(("quat_norm_min", qn.min().item()))
@@ -723,7 +727,7 @@ print(f"PSNR(v1, v2) en vista fija: {score:.2f} dB")
     return out</code></pre>
 <p><strong>Soluciones</strong> (de la mas comun a la menos):</p>
 <ul>
-  <li><code>R @ R.T</code> debe ser aproximadamente $I$. Si da una matriz no identidad, transpone la rotacion o computa <code>torch.linalg.inv(viewmat)</code> antes de pasarla a <code>gsplat</code>.</li>
+  <li><code>R @ R.T</code> debe ser aproximadamente $I$: eso solo confirma que <code>R</code> es una rotacion valida y no distingue world-to-camera de camera-to-world. Para distinguirlas, mira <code>camera_center_xyz</code> ($-R^{\top} t$): debe quedar cerca de la escena. Si queda a miles de unidades, probablemente pasaste camera-to-world: usa <code>torch.linalg.inv(viewmat)</code> antes de pasarla a <code>gsplat</code>.</li>
   <li><code>quat.norm(dim=-1)</code> debe estar en $[1 - 10^{-3}, 1 + 10^{-3}]$. Si no, renormaliza con <code>quats / quats.norm(dim=-1, keepdim=True)</code>.</li>
   <li><code>scales.min() < 1e-6</code> indica que tu <code>exp()</code> colapso una escala: revisa si el PLY guarda log-escala y la estas pasando directo.</li>
   <li>Si <code>alpha_mean</code> se mantiene en cero aun con todos los checks OK, no hay fiesta: probablemente tu <code>far_plane</code> es demasiado chico y todas las gaussianas caen fuera del frustum. Subi <code>far_plane</code> a 1000 o 10000 y volve a probar.</li>
@@ -735,8 +739,8 @@ print(f"PSNR(v1, v2) en vista fija: {score:.2f} dB")
 <ol>
   <li><strong>Renderizar en chunks</strong>: en vez de pasar 36 camaras de golpe, pasa 4. <code>gsplat</code> re-asigna los buffers intermedios por llamada.</li>
   <li><strong>Reducir H/W</strong>: renderiza a 720p y luego bicubicamente upscalea.</li>
-  <li><strong>Half precision</strong>: converti todos los tensores a <code>torch.float16</code> antes de llamar a <code>gsplat</code> (ver seccion 7.1 para la validacion).</li>
-  <li><strong>Spatial crop</strong>: descarta las gaussianas cuyo centro cae fuera de un AABB alrededor del sujeto de interes. En escenas de > 30M esto reduce memoria por 5x sin perder calidad visible.</li>
+  <li><strong>Half precision solo para almacenar</strong>: guarda los tensores en <code>torch.float16</code> y convertilos a float32 por chunks antes de llamar a <code>gsplat</code> (sus kernels trabajan en float32; ver seccion 7.1 para la validacion).</li>
+  <li><strong>Spatial crop</strong>: descarta las gaussianas cuyo centro cae fuera de un AABB alrededor del sujeto de interes. En escenas de decenas de millones de gaussianas esto puede reducir mucho la memoria sin perder calidad visible.</li>
 </ol>
 <pre><code class="language-python">def crop_scene_to_aabb(scene, aabb_min, aabb_max):
     """aabb_min, aabb_max: torch.Tensor (3,)"""
@@ -755,8 +759,8 @@ print(f"PSNR(v1, v2) en vista fija: {score:.2f} dB")
 <p><strong>Causa</strong>: olvidaste el offset $+0.5$ en el color DC. La formula es $\text{color} = \text{SH\_C0} \cdot f_{\text{dc}} + 0.5$, NO <code>color = SH_C0 * f_dc</code>.</p>
 <p><strong>Solucion</strong>: revisa la funcion <code>load_inria_ply()</code> de la seccion 4.3. Si copiaste el snippet de otro blog, casi seguro les falta el <code>+ 0.5</code>.</p>
 <h2>7. Optimizaciones de Produccion</h2>
-<h3>7.1 Half precision con validacion de fidelidad</h3>
-<p>La conversion a float16 te puede dar 1.5-1.7x speedup en <code>rasterization</code> y 50% de ahorro de memoria GPU. Pero hay que validar, no seas el junior que pushea fp16 sin verificar y rompe el render del cliente.</p>
+<h3>7.1 Half precision (almacenamiento) con validacion de fidelidad</h3>
+<p>Guardar la escena en float16 te da 50% de ahorro de memoria de almacenamiento. Los kernels de <code>gsplat</code> trabajan en float32, asi que convierte de vuelta antes de rasterizar (si tu version acepta fp16 directo, mide el speedup). Y hay que validar, no seas el junior que pushea fp16 sin verificar y rompe el render del cliente.</p>
 <pre><code class="language-python">def to_half(scene: GaussianScene) -&gt; GaussianScene:
     return GaussianScene(
         means=scene.means.half(),
@@ -768,22 +772,34 @@ print(f"PSNR(v1, v2) en vista fija: {score:.2f} dB")
     )
 
 
-# Validacion: renderiza la misma vista en fp32 y fp16, calcula PSNR
+def to_float(scene: GaussianScene) -&gt; GaussianScene:
+    return GaussianScene(
+        means=scene.means.float(),
+        quats=scene.quats.float(),
+        scales=scene.scales.float(),
+        opacities=scene.opacities.float(),
+        colors=scene.colors.float(),
+        sh_degree=scene.sh_degree,
+    )
+
+
+# Validacion: renderiza la misma vista con la escena original y con la escena
+# que paso por fp16 (error de cuantizacion), y calcula PSNR
 cam = cams[0]
 scene_fp32 = scene
 scene_fp16 = to_half(scene)
 
 r32 = render_batch(scene_fp32, [cam])
-r16 = render_batch(scene_fp16, [cam])
+r16 = render_batch(to_float(scene_fp16), [cam])
 
 score = psnr(r32.images[0].float(), r16.images[0].float())
 print(f"PSNR fp32 vs fp16: {score:.2f} dB")
 # &gt;= 35 dB =&gt; seguro de pushear
 # 30-35 dB =&gt; revisar caso por caso (depende del contenido de la escena)
 # &lt; 30 dB =&gt; fp16 rompe precision visible, NO usar</code></pre>
-<p><strong>Trade-off</strong>: fp16 reduce memoria a la mitad y acelera kernels CUDA con tensor cores, pero introduce errores de redondeo que se acumulan en <code>exp()</code> dentro del rasterizador. En escenas con escalas muy pequenas (< 1e-3) el error puede ser visible.</p>
+<p><strong>Trade-off</strong>: fp16 reduce a la mitad la memoria de almacenamiento, pero introduce errores de redondeo en posiciones, escalas y opacidades. En escenas con escalas muy pequenas (< 1e-3) el error puede ser visible: por eso se valida con PSNR.</p>
 <h3>7.2 Spatial culling por view frustum pre-camara</h3>
-<p><code>gsplat</code> ya hace culling interno, pero si filtras las gaussianas <strong>antes</strong> de la llamada, ahorras el costo de transferir <code>means</code>, <code>quats</code>, <code>scales</code>, etc. del CPU al GPU.</p>
+<p><code>gsplat</code> ya hace culling interno, pero si filtras las gaussianas <strong>antes</strong> de la llamada, ahorras memoria y trabajo de proyeccion para las que estan claramente fuera de vista.</p>
 <pre><code class="language-python">def frustum_cull_gaussians(scene, cam, margin: float = 0.1):
     """Filtro grueso antes de pasar a gsplat. NO es exacto, solo economiza transferencia."""
     means_w = scene.means
@@ -800,7 +816,7 @@ print(f"PSNR fp32 vs fp16: {score:.2f} dB")
         colors=scene.colors[mask],
         sh_degree=scene.sh_degree,
     )</code></pre>
-<p><strong>Trade-off</strong>: el culling pre-camara es aproximado (no chequea el bound completo del gaussiano, solo el centro), asi que algunas gaussianas en el borde se filtraran. <code>gsplat</code> las descarta correctamente con su culling interno, asi que no se pierde calidad. La ganancia neta esta en CPU->GPU bandwidth, no en computo CUDA; suele ser 10-20% de speedup en escenas grandes.</p>
+<p><strong>Trade-off</strong>: el culling pre-camara es aproximado (no chequea el bound completo del gaussiano, solo el centro), asi que algunas gaussianas en el borde se filtraran. <code>gsplat</code> las descarta correctamente con su culling interno, asi que no se pierde calidad. La ganancia depende de cuantas gaussianas quedan fuera de vista; mide, porque la mascara y el indexado tambien cuestan.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Gaussian Splatting con <code>gsplat</code> te lleva de "una demo que se ve bonita en mi maquina" a "un servicio que sirve 60 FPS de una escena reconstruida con 5M de primitivas en una sola A100". Pero solo si no te saltas las validaciones numericas que puse en cada <code>__post_init__</code>.</p>
 <p><strong>Mini-checklist antes de pushear cualquier pipeline 3DGS a produccion</strong>:</p>
@@ -808,8 +824,8 @@ print(f"PSNR fp32 vs fp16: {score:.2f} dB")
   <li>[ ] <code>load_inria_ply()</code> valida que <code>scale_*</code>, <code>opacity</code> y cuaterniones no tengan NaN/Inf antes de construir el <code>GaussianScene</code>.</li>
   <li>[ ] <code>GaussianScene.__post_init__</code> asserta que <code>quat.norm(dim=-1) == 1 ± 0.01</code> y que las shapes son consistentes con <code>sh_degree</code>.</li>
   <li>[ ] <code>render_batch()</code> verifica que todas las camaras tengan mismo <code>(H, W)</code> y mismo <code>device</code> que la escena antes de tocar <code>gsplat</code>.</li>
-  <li>[ ] <code>sh_degree</code> del render coincide con el <code>sh_degree</code> con el que se entreno la escena (un mismatch aqui es la causa #1 de imagenes con colores NaN).</li>
-  <li>[ ] <code>viewmat</code> es world-to-camera, no camera-to-world; verificado con <code>R @ R.T ≈ I</code>.</li>
+  <li>[ ] <code>sh_degree</code> del render coincide con el <code>sh_degree</code> con el que se entreno la escena (un mismatch aqui es una causa tipica de imagenes con colores raros o NaN).</li>
+  <li>[ ] <code>viewmat</code> es world-to-camera, no camera-to-world; verificado con el centro de camara $-R^{\top} t$ (<code>R @ R.T ≈ I</code> solo prueba que es una rotacion valida).</li>
   <li>[ ] PSNR de la misma vista entre fp32 y fp16 > 35 dB antes de habilitar half precision en produccion.</li>
   <li>[ ] Monitoreo en runtime: <code>alpha_mean > 0.5</code> en una vista de referencia conocida; si cae, alerta al servicio de inferencia.</li>
 </ul>

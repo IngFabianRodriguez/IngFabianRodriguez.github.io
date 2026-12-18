@@ -187,6 +187,9 @@ from torchvision import models
 model = models.resnet18(pretrained=True)
 
 # 1. Congelar TODO el backbone
+# OJO: requires_grad=False no frena los buffers de BatchNorm (running_mean/var):
+# con model.train() se siguen actualizando. Para congelar de verdad, pon los BN
+# del backbone en eval().
 for param in model.parameters():
     param.requires_grad = False
 
@@ -391,9 +394,9 @@ print(f"Ratio: {health.trainable_ratio:.4f}")
 # Verificacion manual:
 # Descongelamos layer3 + layer4 + fc.
 # En resnet18: layer3 ~= 2.10M, layer4 ~= 8.39M, fc(512*5+5)=2565.
-# Suma esperada ~= 10.49M sobre ~11.18M -&gt; ratio ~= 0.938
-# Output real -&gt; ratio 0.9385 (coincide con el calculo por bloque)</code></pre>
-<p>Fijate que descongelar solo 2 bloques ya te pone el 93% de los parametros en juego, porque en ResNet los bloques finales concentran la mayoria de los pesos. Por eso "descongelar los ultimos 2" no es tan conservador como suena.</p>
+# Suma esperada = 2,099,712 + 8,393,728 + 2,565 = 10,496,005 (~10.50M)
+# sobre 11,179,077 -&gt; ratio ~= 0.9389 (calculo a mano por bloque)</code></pre>
+<p>Fijate que descongelar solo 2 bloques ya te pone casi el 94% de los parametros en juego, porque en ResNet los bloques finales concentran la mayoria de los pesos. Por eso "descongelar los ultimos 2" no es tan conservador como suena.</p>
 <h3>5.3 Comparacion de estrategias en una tabla</h3>
 <pre><code class="language-python">strategies = [
     ("freeze",    TransferConfig("resnet18", 3, FreezeStrategy.FULL_FREEZE)),
@@ -408,7 +411,7 @@ for name, cfg in strategies:
 
 # Output esperado (orden creciente de params entrenables):
 # freeze     entrenables=     1,539 ratio=0.0001   (fc: 512*3+3=1539)
-# last-1     entrenables= 8,395,779 ratio=0.7508   (layer4 + fc)
+# last-1     entrenables= 8,395,267 ratio=0.7510   (layer4 8,393,728 + fc 1,539)
 # finetune   entrenables=11,178,051 ratio=1.0000   (todo)</code></pre>
 <p>El <code>fc</code> con 3 clases da $512 \times 3 + 3 = 1539$, calculable a mano. Que el output lo confirme es tu prueba de que el pipeline no tiene fugas.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
@@ -438,16 +441,16 @@ with torch.no_grad():
   <li>Loguea la media y std de tu primer batch en cada corrida; si cambian entre entrenamiento e inferencia, ahi esta la fuga.</li>
 </ol>
 <h3>Problema 2: el optimizador no recibe los parametros entrenables</h3>
-<p>Un clasico: congelas el backbone pero le pasas <code>model.parameters()</code> completo al optimizador, o al reves, reemplazas la cabeza <em>despues</em> de crear el optimizador y este apunta a la capa vieja.</p>
+<p>Un clasico: reemplazas la cabeza <em>despues</em> de crear el optimizador y este apunta a la capa vieja. (Pasarle <code>model.parameters()</code> completo con el backbone congelado no rompe nada, porque Adam salta los parametros sin gradiente, pero guarda estado inutil.)</p>
 <pre><code class="language-python">model = TransferModelBuilder(
     TransferConfig("resnet18", 4, FreezeStrategy.FULL_FREEZE)
 ).build()
 
-# MAL: crear el optimizador antes de tener claras las capas entrenables,
-# o pasar params que estan congelados -&gt; grad None, no aprende
+# Aceptable pero sucio: pasa tambien params congelados (Adam los salta). El bug real
+# es crear el optimizador ANTES de reemplazar la cabeza: apuntaria a la fc vieja.
 opt_bad = torch.optim.Adam(model.parameters(), lr=1e-3)
 
-# BIEN: filtrar por requires_grad
+# MEJOR: filtrar por requires_grad (y crearlo despues de armar el modelo completo)
 opt_good = torch.optim.Adam(
     (p for p in model.parameters() if p.requires_grad), lr=1e-3
 )</code></pre>
@@ -471,12 +474,12 @@ print("grad norm cabeza:", grad_norm)  # si es 0.0 -&gt; no fluye gradiente</cod
                 if p.requires_grad and not n.startswith("fc")),
      "lr": 1e-5},                                            # backbone lento
 ])</code></pre>
-<p>Trade-off: ganas convergencia estable sin catastrophic forgetting y sueles subir 2-4 puntos de accuracy en datasets chicos. Sacrificas simplicidad — ahora tenes dos hiperparametros que tunear en vez de uno, y un LR de backbone mal puesto degrada las features poco a poco.</p>
+<p>Trade-off: ganas convergencia estable sin catastrophic forgetting y, en datasets chicos, suele mejorar el accuracy (cuanto depende del caso: mide). Sacrificas simplicidad — ahora tenes dos hiperparametros que tunear en vez de uno, y un LR de backbone mal puesto degrada las features poco a poco.</p>
 <p><strong>Congelamiento progresivo (gradual unfreezing).</strong> Empezas con todo congelado menos la cabeza, entrenas unas epocas, y vas descongelando bloques de arriba hacia abajo. Ganas robustez: la cabeza se estabiliza antes de dejar que el gradiente toque el backbone, lo que reduce el riesgo de borrar features buenas al inicio. Sacrificas tiempo de ingenieria y un schedule mas complejo — tenes que orquestar en que epoca descongelar que bloque, y eso agrega estado a tu loop de entrenamiento.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Si dominas Transfer Learning de verdad, ganas cosas concretas:</p>
 <ul>
-  <li><strong>Ganas datos gratis</strong>: con 4.200 imagenes llegas a accuracy que desde cero necesitaria cientos de miles, porque reutilizas 1.28M imagenes de ImageNet ya destiladas en $\theta_0$.</li>
+  <li><strong>Ganas datos gratis</strong>: con 4.200 imagenes llegas a un accuracy que desde cero normalmente exigiria muchos mas datos, porque reutilizas 1.28M imagenes de ImageNet ya destiladas en $\theta_0$.</li>
   <li><strong>Ganas velocidad de entrenamiento</strong>: congelar el backbone convierte gradientes de 25M params en 5k; entrenas en minutos, no en horas.</li>
   <li><strong>Ganas control de overfitting</strong>: el ratio parametros-entrenables sobre ejemplos es tu palanca directa; mas congelas, menos sobreajustas con poco dato.</li>
   <li><strong>Ganas diagnostico</strong>: cuando el modelo no aprende, sabes mirar normalizacion, <code>requires_grad</code> y grad norm en vez de adivinar a ciegas.</li>

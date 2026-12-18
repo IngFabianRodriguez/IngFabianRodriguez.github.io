@@ -167,14 +167,14 @@ $$Y[i, j, c] = \frac{1}{k_h \cdot k_w} \sum_{p=0}^{k_h - 1} \sum_{q=0}^{k_w - 1}
 <h2>2. Como torch.nn resuelve esto por vos</h2>
 <p>Cuando llamás a <code>nn.MaxPool2d(...)</code> o <code>nn.AvgPool2d(...)</code>, PyTorch hace tres cosas bajo el capó:</p>
 <ol>
-  <li><strong>Validación de parámetros en Python</strong>: chequea que <code>kernel_size</code>, <code>stride</code> y <code>padding</code> sean tuplas o <code>int</code> válidos. Si <code>padding >= kernel_size // 2</code>, te tira un <code>UserWarning</code> porque la operación se vuelve inestable numéricamente: en MaxPool podés terminar devolviendo <code>0</code> del padding en el forward, lo cual mata el backward para esa posición.</li>
-  <li><strong>Dispatch al backend C++</strong>: en <code>torch/nn/modules/pooling.py</code>, la llamada se enruta a <code>_C</code> (la extensión C++). PyTorch detecta si tu tensor está en CUDA y delega a <code>cudnnPoolingForward</code> para MaxPool o a <code>aten::avg_pool2d</code> para AvgPool. En CPU usa <code>mkldnn</code> (cuando está disponible) o un fallback nativo.</li>
+  <li><strong>Validación de parámetros en Python</strong>: chequea que <code>kernel_size</code>, <code>stride</code> y <code>padding</code> sean tuplas o <code>int</code> válidos. Si <code>padding > kernel_size // 2</code>, te tira un <code>RuntimeError</code> (<code>pad should be at most half of kernel size</code>). En MaxPool el padding se trata como <code>-inf</code>, no como cero, así que nunca gana el máximo.</li>
+  <li><strong>Dispatch al backend C++</strong>: en <code>torch/nn/modules/pooling.py</code>, la llamada se enruta a <code>_C</code> (la extensión C++). PyTorch despacha a los kernels de ATen: en CUDA usa kernels propios para <code>max_pool2d</code> y <code>avg_pool2d</code>; en CPU usa kernels vectorizados o oneDNN (<code>mkldnn</code>) cuando está disponible.</li>
   <li><strong>Para MaxPool, guarda índices</strong>: cuando <code>return_indices=True</code> (necesario para <code>nn.MaxUnpool2d</code>), durante el forward se guarda un tensor <code>indices</code> adicional con la posición del máximo en cada ventana. Esto cuesta memoria extra proporcional a $H' \times W' \times C$ (un <code>int64</code> por celda de salida). En producción, si no estás haciendo unpooling, <strong>no pongas <code>return_indices=True</code></strong>. Es RAM que estás tirando a la basura.</li>
 </ol>
 <p>Para <code>AvgPool2d</code> internamente:</p>
 <ul>
-  <li>Si <code>kernel_size</code> es múltiplo de <code>stride</code>, PyTorch usa una implementación optimizada por división (<code>divisor_override</code> implícito = $k_h \cdot k_w$).</li>
-  <li>Si no, llama a <code>aten::avg_pool2d</code> que sí hace la división correcta por el número real de elementos válidos (cuando <code>count_include_pad=False</code>).</li>
+  <li>Con <code>count_include_pad=True</code> (default) divide entre $k_h \cdot k_w$, haya o no padding en la ventana.</li>
+  <li>Con <code>count_include_pad=False</code> divide entre el número real de elementos válidos de cada ventana; y si pasás <code>divisor_override</code>, divide siempre entre ese entero.</li>
 </ul>
 <p>El flujo resumido:</p>
 <pre><code class="language-text">forward(x) -&gt; Python check -&gt; _C.dispatch -&gt; cuDNN/aten kernel -&gt; output
@@ -205,7 +205,7 @@ avgpool = nn.AvgPool2d(
 )</code></pre>
 <p><strong>¿Cuándo conviene cada uno?</strong></p>
 <ul>
-  <li><code>MaxPool2d</code>: cuando las activaciones representan <strong>presencia</strong> ("hay un borde aquí", "hay un patrón"). Es invariante a la iluminación promedio del parche. Es el default en VGG, en las primeras etapas de ResNet clásico, y en la mayoría de backbones de visión.</li>
+  <li><code>MaxPool2d</code>: cuando las activaciones representan <strong>presencia</strong> ("hay un borde aquí", "hay un patrón"). Aporta invarianza a pequeños desplazamientos dentro de la ventana. Es el default en VGG, en las primeras etapas de ResNet clásico, y en la mayoría de backbones de visión.</li>
   <li><code>AvgPool2d</code>: cuando las activaciones representan <strong>distribución</strong> ("esta región tiene densidad media de activación"). Útil en el cuello de botella de autoencoders (querés un resumen suave, no picos) y en el global pooling final de arquitecturas tipo NiN (Network in Network) antes de la capa densa.</li>
   <li><code>AvgPool2d</code> con <code>kernel_size=7, stride=1</code> en el final de la red (típico de ResNet): reemplaza al <code>Flatten + Linear</code> gigante, evitando millones de parámetros.</li>
   <li>Si necesitás <strong>exactamente</strong> una resolución de salida independiente del tamaño de entrada, usá <code>nn.AdaptiveAvgPool2d</code> o <code>nn.AdaptiveMaxPool2d</code> (te lo dejo en el código de la sección 4).</li>
@@ -242,18 +242,18 @@ class PoolSpec:
     return_indices: bool     # solo aplica a MAX
 
     def __post_init__(self) -&gt; None:
-        for name, value in [
-            ("kernel_size", self.kernel_size),
-            ("stride", self.stride),
-            ("padding", self.padding),
+        for name, value, min_v in [
+            ("kernel_size", self.kernel_size, 1),
+            ("stride", self.stride, 1),
+            ("padding", self.padding, 0),
         ]:
-            if len(value) != 2 or any(v &lt; 1 for v in value):
+            if len(value) != 2 or any(v &lt; min_v for v in value):
                 raise ValueError(
-                    f"{name} debe ser (h, w) con h, w &gt;= 1, recibio {value}"
+                    f"{name} debe ser (h, w) con h, w &gt;= {min_v}, recibio {value}"
                 )
-        if any(p &gt;= k for p, k in zip(self.padding, self.kernel_size)):
+        if any(p &gt; k // 2 for p, k in zip(self.padding, self.kernel_size)):
             raise ValueError(
-                f"padding {self.padding} invalido: debe ser &lt; kernel_size {self.kernel_size}"
+                f"padding {self.padding} invalido: PyTorch exige padding &lt;= kernel_size // 2 ({self.kernel_size})"
             )
         if self.kind == PoolKind.AVG and self.return_indices:
             raise ValueError("return_indices solo aplica a MAX pooling")
@@ -473,9 +473,9 @@ print("OK AvgPool con padding")</code></pre>
 import torch.nn as nn
 
 pool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1, ceil_mode=False)
-x = torch.randn(1, 64, 13, 13)  # dimension IMPAR
+x = torch.randn(1, 64, 12, 12)  # (12 + 2 - 3) = 11 no es divisible por stride=2
 y = pool(x)
-print(y.shape)  # torch.Size([1, 64, 6, 6]) -&gt; perdes 1 pixel al hacer floor
+print(y.shape)  # torch.Size([1, 64, 6, 6]) -&gt; floor descarta la ultima ventana parcial
 
 # Si en produccion alguien cambia a ceil_mode=True:
 pool_ceil = nn.MaxPool2d(kernel_size=3, stride=2, padding=1, ceil_mode=True)
@@ -496,55 +496,55 @@ print(y_ceil.shape)  # torch.Size([1, 64, 7, 7]) -&gt; una dimension extra</code
 <p><strong>Soluciones concretas</strong>:</p>
 <ol>
   <li><strong>Hacer el input divisible</strong>: usá <code>AdaptiveMaxPool2d((H_target, W_target))</code> para forzar el tamaño de salida independientemente del input. Esto es lo que hacen los backbones de torchvision en el global pooling final.</li>
-  <li><strong>Elegir un kernel multiplo del stride</strong>: <code>kernel=2, stride=2</code> no tiene drift por construccion. Si tu feature map es impar, perdes 1 fila/columna pero el resultado es deterministico en cualquier plataforma.</li>
+  <li><strong>Elegir un kernel multiplo del stride</strong>: <code>kernel=2, stride=2</code> con feature maps de tamano par no tiene drift por construccion. Si tu feature map es impar, floor descarta 1 fila/columna (y <code>ceil_mode=True</code> la conserva), pero con <code>ceil_mode</code> fijo el resultado es deterministico en cualquier plataforma.</li>
   <li><strong>Validar en el forward</strong>: agregá un assert <code>assert y.shape[2] == expected_h</code> con un mensaje claro si falla. Lo metés en el <code>forward()</code> de tu <code>PoolingInspector</code> para que falle en CI, no en produccion a las 3am.</li>
   <li><strong>Fijar <code>ceil_mode=False</code> en toda la pipeline</strong>: documentalo en el README de tu modelo. PyTorch no te avisa si un companero lo cambia a <code>True</code> en un commit de viernes.</li>
 </ol>
 <h3>6.2 Problema 2: AvgPool con padding enmascarando activaciones</h3>
 <p><strong>Sintoma</strong>: durante el finetuning, las metricas de validacion bajan 1-2% en produccion pero suben en train. Sospechoso de data leakage o de overfitting. La causa real es que <code>AvgPool2d</code> con <code>count_include_pad=True</code> (el default) esta promediando con ceros que introduce el padding, sesgando las activaciones hacia abajo.</p>
 <p><strong>Codigo que reproduce</strong>:</p>
-<pre><code class="language-python">x = torch.tensor([[[[10.0, 10.0, 10.0, 10.0]]]])  # 1x1x1x4, todo en 10
-pool_default = nn.AvgPool2d(
+<pre><code class="language-python">x = torch.tensor([[[10.0, 10.0, 10.0, 10.0]]])  # 1x1x4 (AvgPool1d), todo en 10
+pool_default = nn.AvgPool1d(
     kernel_size=2, stride=1, padding=1, count_include_pad=True
 )
-pool_correct = nn.AvgPool2d(
+pool_correct = nn.AvgPool1d(
     kernel_size=2, stride=1, padding=1, count_include_pad=False
 )
 
 print(pool_default(x))
-# [[[[5.0, 10.0, 10.0, 10.0, 5.0]]]]
+# [[[5.0, 10.0, 10.0, 10.0, 5.0]]]
 # ^^^^^^^ los ceros del padding bajan el promedio a la mitad
 
 print(pool_correct(x))
-# [[[[10.0, 10.0, 10.0, 10.0, 10.0]]]]
+# [[[10.0, 10.0, 10.0, 10.0, 10.0]]]
 # ignora el padding, mantiene las activaciones reales</code></pre>
 <p><strong>Deteccion numerica</strong>: compará las activaciones de salida en una region de padding vs una region central. Si difieren en magnitud mucho mayor al ruido estadistico esperado, tenes el bug. Un test unitario simple es correr el mismo tensor con <code>count_include_pad=True</code> y <code>False</code> y assertar que las posiciones centrales coinciden.</p>
 <p><strong>Soluciones</strong>:</p>
 <ol>
   <li><strong>Usar <code>count_include_pad=False</code> siempre que uses padding en AvgPool</strong>. Es lo que tu intuicion de ML te dice: no cuentes pixeles que no existen.</li>
   <li><strong>Evitar padding en pooling</strong>: el pooling ya es una operacion "suave"; agregar padding sintetico introduce artificios. Si tu feature map necesita ser par, hace un <code>crop</code> o un <code>pad</code> con valores reflectivos antes de la convolucion, no en el pooling.</li>
-  <li><strong>Usar <code>divisor_override</code> cuando sabes exactamente cuantos elementos validos tenes</strong>: pasale un tensor con el conteo real. Mas caro computacionalmente pero exacto, util para casos donde el padding es variable (ej. segmentacion con mascaras).</li>
+  <li><strong>Usar <code>divisor_override</code> cuando el divisor es una constante conocida</strong>: acepta un entero fijo, no un tensor. Para conteos variables (ej. segmentacion con mascaras) usa <code>count_include_pad=False</code> o divide por una mascara de conteos calculada aparte.</li>
   <li><strong>Comparar contra <code>AdaptiveAvgPool2d</code></strong>: si tu downstream espera una dimension fija, <code>AdaptiveAvgPool2d((H, W))</code> calcula el kernel dinamicamente y no usa padding. Mas robusto para inputs variables.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>1. Channels-last en memoria</strong></p>
-<p>PyTorch espera <code>(B, C, H, W)</code> (channels-first) por default. Si tu pipeline viene de OpenCV o PIL en <code>(H, W, C)</code>, cada pooling hace un <code>permute</code> implicito. Convertilo una sola vez al inicio con <code>x.contiguous(memory_format=torch.channels_last)</code> y mantenelo asi. En GPUs Ampere+, cuDNN tiene paths optimizados para pooling en formato NHWC; el speedup es real pero variable (5-20% en mi medicion, dependiendo de si las capas posteriores tambien estan en channels-last).</p>
+<p>PyTorch espera <code>(B, C, H, W)</code> (channels-first) por default. Si tu pipeline viene de OpenCV o PIL en <code>(H, W, C)</code> y llegas a NCHW con <code>permute</code>, ese tensor ya tiene strides de NHWC. Convertilo una sola vez al inicio con <code>x.contiguous(memory_format=torch.channels_last)</code> (y el modelo con <code>.to(memory_format=torch.channels_last)</code>) y mantenelo asi para evitar copias de formato entre capas. En GPUs con Tensor Cores el formato channels-last puede acelerar; el speedup es real pero variable (depende de si las capas posteriores tambien estan en channels-last: mide).</p>
 <p><strong>Trade-off</strong>: si mas adelante llamas a una capa que no soporta channels-last (algunas ops custom, ciertos RNNs), vas a tener que hacer <code>.contiguous(memory_format=torch.contiguous_format)</code> que es un memcpy caro. Mide antes de forzar en toda la pipeline.</p>
 <p><strong>2. <code>return_indices=False</code> por default</strong></p>
-<p>Si usas <code>MaxPool2d</code> con <code>return_indices=True</code> solo para que <code>MaxUnpool2d</code> haga el decoder (tipico en SegNet, en U-Net con skip connections), verifica que realmente necesitas los indices. Cada indice es un <code>int64</code>. Para un feature map de $32 \times 32 \times 256$ son 2 MB extra por sample. En un batch de 64 y forward + backward son 256 MB que ni siquiera estas usando. Usa interpolacion bilineal (<code>F.interpolate(mode='bilinear', align_corners=False)</code>) en el decoder en vez de <code>MaxUnpool2d</code> y te ahorras esos indices.</p>
+<p>Si usas <code>MaxPool2d</code> con <code>return_indices=True</code> solo para que <code>MaxUnpool2d</code> haga el decoder (tipico en SegNet), verifica que realmente necesitas los indices. Cada indice es un <code>int64</code>. Para un feature map de $32 \times 32 \times 256$ son 2 MB extra por sample. En un batch de 64 son 128 MB que ni siquiera estas usando. Usa interpolacion bilineal (<code>F.interpolate(mode='bilinear', align_corners=False)</code>) en el decoder en vez de <code>MaxUnpool2d</code> y te ahorras esos indices.</p>
 <p><strong>Trade-off</strong>: <code>MaxUnpool2d</code> preserva la posicion exacta del maximo (util para segmentacion donde los bordes importan), interpolacion bilineal suaviza. Si la metrica de tu modelo depende de bordes finos (IoU en mascaras pequenas), <code>MaxUnpool</code> gana. Si es clasificacion, ni te gastes.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Si dominas pooling a fondo, ganas:</p>
 <ul>
   <li><strong>Debug en minutos, no en horas</strong>: cuando un junior te diga "le baje el F1 cambiando el pooling", vos miras la formula, identificas si preserva evidencia vs distribucion, y resolves en 5 minutos. Sin esto, estas adivinando.</li>
-  <li><strong>Backbones intercambiables sin sorpresas</strong>: podes pasar de ResNet (MaxPool) a EfficientNet (depthwise conv + sin pooling explicito) a ConvNeXt (LayerNorm + GeLU + pocos MaxPool) entendiendo que se preserva y que se pierde en cada caso.</li>
+  <li><strong>Backbones intercambiables sin sorpresas</strong>: podes pasar de ResNet (MaxPool) a EfficientNet (depthwise conv + sin pooling explicito) a ConvNeXt (LayerNorm + GeLU, sin MaxPool: baja la resolucion con convoluciones strided) entendiendo que se preserva y que se pierde en cada caso.</li>
   <li><strong>Diseno de heads a medida</strong>: cuando tengas que hacer global pooling antes de una capa densa, sabes cuando <code>AdaptiveAvgPool2d((1, 1))</code> es lo correcto y cuando un flatten directo es mejor.</li>
   <li><strong>Edge cases bajo control</strong>: divisores con padding, dimensiones impares, <code>ceil_mode</code> vs <code>floor_mode</code>, indices para unpooling. Cada uno tiene su trampa. Ya cai en todas, no caigas otra vez.</li>
 </ul>
 <p>El codigo de la seccion 4 (<code>PoolingInspector</code>, <code>PoolSpec</code>, <code>inspect_pooling</code>) es el mismo patron que uso en pipelines de vision en produccion, con logging estructurado y validacion temprana. No es un ejemplo de blog: es lo que esta corriendo en inferencia.</p>
 <p><strong>Mini-checklist de troubleshooting</strong>:</p>
 <ol>
-  <li>Mi <code>ceil_mode</code> es consistente entre train e inference? Drift silencioso de shape es el bug #1 que he visto en code reviews.</li>
+  <li>Mi <code>ceil_mode</code> es consistente entre train e inference? Drift silencioso de shape es de los bugs que mas he visto en code reviews.</li>
   <li>Mi <code>count_include_pad</code> refleja mi intencion real? Default <code>True</code> puede enmascarar activaciones con ceros sinteticos sin que te des cuenta.</li>
   <li>Estoy pagando <code>return_indices=True</code> en MaxPool sin usar <code>MaxUnpool2d</code> despues? Es RAM gratis que estas tirando.</li>
 </ol>

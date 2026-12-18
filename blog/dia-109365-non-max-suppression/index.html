@@ -143,7 +143,7 @@ $$IoU(B_i, B_j) = \frac{\text{area}(B_i \cap B_j)}{\text{area}(B_i \cup B_j)}$$
 </ul>
 <p><strong>El algoritmo NMS</strong> con umbral de IoU $\tau_{IoU}$ opera sobre un conjunto $\mathcal{B} = \{b_1, \ldots, b_n\}$ de cajas y sus scores $\mathcal{S} = \{s_1, \ldots, s_n\}$:</p>
 <ol>
-  <li>Descartar todas las cajas con $s_i < \tau_{score}$ (filtro de confianza, ruido fuera)</li>
+  <li>Descartar todas las cajas con $s_i &lt; \tau_{score}$ (filtro de confianza, ruido fuera)</li>
   <li>Ordenar las cajas restantes por score descendente</li>
   <li>Tomar $b_{\max} = \arg\max_i s_i$ entre las sobrevivientes, agregarla al conjunto $\mathcal{K}$</li>
   <li>Para cada caja $b_j$ restante, calcular $IoU(b_{\max}, b_j)$; si excede $\tau_{IoU}$, descartar $b_j$</li>
@@ -151,12 +151,12 @@ $$IoU(B_i, B_j) = \frac{\text{area}(B_i \cap B_j)}{\text{area}(B_i \cup B_j)}$$
 </ol>
 <p>El umbral tipico es $\tau_{IoU} \in [0.3, 0.7]$. Mas bajo significa supresion mas agresiva (menos duplicados, pero riesgo de comerte objetos reales muy cercanos); mas alto significa que dejas pasar mas cajas redundantes.</p>
 <h2>2. Como <code>torchvision.ops.nms</code> resuelve esto por vos</h2>
-<p><code>torchvision.ops.nms</code> NO es un wrapper de Python sobre un <code>for</code> naive. Es una implementacion en C++/CUDA, optimizada con bucketing de coordenadas para evitar comparaciones innecesarias, y vectorizada con SIMD en CPU.</p>
+<p><code>torchvision.ops.nms</code> NO es un wrapper de Python sobre un <code>for</code> naive. Es una implementacion en C++/CUDA que ordena por score y suprime con comparaciones de IoU pairwise (en CUDA, calculando una mascara de supresion por bloques en paralelo).</p>
 <p>Algoritmo interno, resumido a tres pasos:</p>
 <ol>
-  <li><strong>Bucketing</strong>: las cajas se agrupan en buckets segun la coordenada $x_1$ redondeada. Esto permite ignorar cajas espacialmente lejanas sin calcular IoU contra todas.</li>
-  <li><strong>Sort</strong>: solo dentro de cada bucket relevante se hace un ordenamiento descendente por score.</li>
-  <li><strong>Supresion iterativa</strong>: para cada caja sobreviviente, se marcan las del mismo bucket y posiblemente de buckets adyacentes cuya IoU exceda el umbral.</li>
+  <li><strong>Sort</strong>: las cajas se ordenan de forma descendente por score.</li>
+  <li><strong>IoU pairwise</strong>: se calcula el IoU entre cada caja y las de menor score (en GPU, por bloques en paralelo).</li>
+  <li><strong>Supresion iterativa</strong>: se recorre en orden; cada caja no suprimida se conserva y marca como suprimidas las de menor score cuya IoU con ella exceda el umbral.</li>
 </ol>
 <p>La firma que vas a usar:</p>
 <pre><code class="language-python">torchvision.ops.nms(boxes: Tensor, scores: Tensor, iou_threshold: float) -&gt; Tensor</code></pre>
@@ -166,7 +166,7 @@ $$IoU(B_i, B_j) = \frac{\text{area}(B_i \cap B_j)}{\text{area}(B_i \cup B_j)}$$
   <li><code>iou_threshold</code>: float en $[0, 1]$</li>
   <li>Retorna: tensor 1D con los indices de las cajas que sobrevivieron</li>
 </ul>
-<p>Atencion a dos trampas que te van a doler: las coordenadas DEBEN estar en formato <code>xyxy</code>, no <code>xywh</code> ni <code>cxcywh</code>. Y si le pasas un <code>iou_threshold</code> fuera de $[0, 1]$, la funcion revienta sin contemplaciones. No hay validacion silenciosa, falla rapido y eso es bueno.</p>
+<p>Atencion a dos trampas que te van a doler: las coordenadas DEBEN estar en formato <code>xyxy</code>, no <code>xywh</code> ni <code>cxcywh</code>. Y <code>nms</code> no valida ni el formato ni el rango del umbral: si le pasas un <code>iou_threshold</code> fuera de $[0, 1]$ o cajas en otro formato, no falla y devuelve algo que parece razonable. Validalos vos (el <code>NMSPostProcessor</code> de abajo lo hace).</p>
 <h2>3. <code>torchvision.ops.nms</code>: Uso Directo y Casos de Control Fino</h2>
 <p>Uso basico, para que veas la mecanica:</p>
 <pre><code class="language-python">import torch
@@ -189,9 +189,9 @@ keep = nms(boxes, scores, iou_threshold=0.5)
   <li>area(0) $= 100 \times 100 = 10000$</li>
   <li>area(1) $= 100 \times 100 = 10000$</li>
   <li>Union $= 10000 + 10000 - 9025 = 10975$</li>
-  <li>IoU $= 9025 / 10975 \approx 0.8224$</li>
+  <li>IoU $= 9025 / 10975 \approx 0.8223$</li>
 </ul>
-<p>Como $0.8224 > 0.5$, la caja 1 se suprime. ✓</p>
+<p>Como $0.8223 > 0.5$, la caja 1 se suprime. ✓</p>
 <p>Variante que casi siempre queres usar en multi-clase: <code>batched_nms</code>.</p>
 <pre><code class="language-python">from torchvision.ops import batched_nms
 
@@ -418,8 +418,8 @@ from detector.postprocess import NMSPostProcessor
 # Salida cruda de un Faster R-CNN sobre una imagen 1920x1080
 raw_boxes = torch.tensor([
     [412.0, 230.0, 580.0, 410.0],   # sedan A
-    [420.0, 235.0, 575.0, 408.0],   # duplicado de A (IoU ~0.92 con A)
-    [410.0, 232.0, 582.0, 412.0],   # otro duplicado (IoU ~0.95 con A)
+    [420.0, 235.0, 575.0, 408.0],   # duplicado de A (IoU ~0.89 con A)
+    [410.0, 232.0, 582.0, 412.0],   # otro duplicado (IoU ~0.96 con A)
     [880.0, 240.0, 1050.0, 420.0],  # sedan B, separado del A
     [10.0, 10.0, 50.0, 50.0],       # deteccion residual (probable ruido)
 ], dtype=torch.float32)
@@ -446,7 +446,7 @@ assert {d.label for d in detections} == {1}</code></pre>
 <pre><code class="language-python"># Caso tipico: gato y perro sentados juntos, cajas casi identicas
 raw_boxes = torch.tensor([
     [100.0, 100.0, 300.0, 400.0],  # gato
-    [102.0, 102.0, 298.0, 398.0],  # perro (casi encima, IoU ~0.95)
+    [102.0, 102.0, 298.0, 398.0],  # perro (casi encima, IoU ~0.97)
     [500.0, 500.0, 700.0, 800.0],  # otro gato, lejos
 ], dtype=torch.float32)
 raw_scores = torch.tensor([0.85, 0.90, 0.72])
@@ -459,7 +459,7 @@ raw_labels = torch.tensor([
 detections = post(raw_boxes, raw_scores, raw_labels)
 
 # batched_nms CONSERVA gato y perro porque son clases distintas,
-# aunque geometricamente se solapen al 95%.
+# aunque geometricamente se solapen al 97%.
 # Sin idxs=labels, nms puro los colapsaria en una sola caja.
 assert len(detections) == 3</code></pre>
 <h3>Caso 3: NMS sobre lista de imagenes (pipeline batch)</h3>
@@ -499,7 +499,7 @@ scores = torch.tensor([0.9, 0.8])
 
 print("Matriz IoU:")
 print(compute_iou_matrix(boxes))
-# Si da ~0.95, tu formato xyxy esta bien.
+# Si da ~0.90, tu formato xyxy esta bien.
 # Si da 0 o negativo, tu formato esta mal y NMS no tiene la culpa.
 
 print("NMS keep:", nms(boxes, scores, iou_threshold=0.5))
@@ -508,7 +508,7 @@ print("NMS keep:", nms(boxes, scores, iou_threshold=0.5))
 <p>Soluciones, en orden de probabilidad:</p>
 <ol>
   <li>Confirma que <code>boxes.shape[-1] == 4</code> y que el ultimo par de coordenadas es estrictamente mayor que el primero.</li>
-  <li>Verifica que <code>scores.min() >= score_threshold</code> ANTES de invocar NMS; un solo tensor con un NaN te mata toda la salida.</li>
+  <li>Verifica que <code>scores</code> no tenga NaN (<code>torch.isnan(scores).any()</code>) ANTES de invocar NMS; un solo NaN rompe el ordenamiento y te contamina toda la salida.</li>
   <li>Loguea <code>compute_iou_matrix</code> en tus tests, no asumas que "antes funcionaba".</li>
 </ol>
 <h3>Problema 2: NMS me devuelve MUCHAS detecciones duplicadas</h3>
@@ -539,14 +539,14 @@ post = NMSPostProcessor(
 )</code></pre>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>Tecnica 1: prefiltrado agresivo antes de NMS</h3>
-<p><code>torchvision.ops.nms</code> es O(N log N) en promedio pero O(N^2) en el peor caso por la comparacion pairwise dentro de buckets. Si recibes 5000 propuestas por imagen, ya estas sintiendo el costo.</p>
+<p><code>torchvision.ops.nms</code> ordena en O(N log N) pero la comparacion pairwise es O(N^2) en el peor caso. Si recibes 5000 propuestas por imagen, ya estas sintiendo el costo.</p>
 <pre><code class="language-python"># Pre-filtra por score FUERTEMENTE antes de NMS.
 # Quedate con top-K por score; K ~= 5x a 10x el max_detections esperado.
 top_k = min(1000, scores.shape[0])
 top_scores, top_idx = scores.topk(top_k)
 filtered_boxes = boxes[top_idx]
 filtered_labels = labels[top_idx]</code></pre>
-<p>Trade-off: si tu umbral es muy agresivo (>0.5), perdes objetos validos poco confidentes. La regla practica: deja pasar 5 a 10 veces mas cajas de las que esperas como salida final. Esto es brutal para latencia sin sacrificar recall en la mayoria de los casos.</p>
+<p>Trade-off: si tu umbral es muy agresivo (>0.5), perdes objetos validos poco confidentes. La regla practica: deja pasar 5 a 10 veces mas cajas de las que esperas como salida final. Esto baja mucho la latencia sin sacrificar recall en la mayoria de los casos (valida con tu dataset).</p>
 <h3>Tecnica 2: GPU vs CPU segun el regimen</h3>
 <pre><code class="language-python">device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 boxes = boxes.to(device)
@@ -555,9 +555,8 @@ keep = nms(boxes, scores, iou_threshold=0.5)
 keep = keep.cpu()  # si los necesitas en CPU para el post-proceso</code></pre>
 <p>Reglas de dedo:</p>
 <ul>
-  <li>CPU NMS: ~50ms para 1000 cajas (depende del CPU).</li>
-  <li>GPU NMS: ~2 a 5ms para 1000 cajas en una A100.</li>
-  <li>Para batches grandes (>= 8 imagenes), GPU gana siempre.</li>
+  <li>Orden de magnitud ilustrativo, no medido aca: con ~1000 cajas, NMS tarda milisegundos tanto en CPU como en GPU; mide en tu hardware.</li>
+  <li>Para batches grandes (>= 8 imagenes) o miles de cajas, la GPU suele ganar.</li>
   <li>Para inferencia online de 1 imagen, CPU es suficiente y te ahorras el transfer.</li>
 </ul>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>

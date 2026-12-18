@@ -124,7 +124,7 @@ nav {
   <article class="article-body">
 <h2>Introduccion: Una bola de nieve rodando por una colina nevada</h2>
 <p>Eran las 3:14 AM del jueves. El pager sonó en mi teléfono: "Sentry alert: inference service returning 503 for /v1/sentiment". Yo estaba de turno. Una vez en VPN, abrí Grafana y vi la métrica <code>loss</code> plana en <code>NaN</code> desde hacía 47 minutos. Era un modelo LSTM-BiLSTM de análisis de sentimientos que llevaba seis meses en producción sin tocarlo.</p>
-<p>El bug no era el LSTM. El bug era que alguien había cambiado el learning rate de <code>1e-4</code> a <code>1e-3</code> en un config PR dos semanas antes. Nadie lo notó porque la métrica <code>loss</code> solo se graficaba agregada por hora, y los gradientes explotaban en un batch cada 50 o 100, no siempre. Cuando el dataset creció y la longitud media de las secuencias pasó de 64 a 128 tokens, la frecuencia de batches patológicos se disparó. La norma del gradiente se fue a <code>1.2e6</code>, el optimizador dividió los pesos por ese valor, los pesos se volvieron NaN, y la red se murió.</p>
+<p>El bug no era el LSTM. El bug era que alguien había cambiado el learning rate de <code>1e-4</code> a <code>1e-3</code> en un config PR dos semanas antes. Nadie lo notó porque la métrica <code>loss</code> solo se graficaba agregada por hora, y los gradientes explotaban en un batch cada 50 o 100, no siempre. Cuando el dataset creció y la longitud media de las secuencias pasó de 64 a 128 tokens, la frecuencia de batches patológicos se disparó. La norma del gradiente se fue a <code>1.2e6</code>, el paso del optimizador llevó los pesos a valores enormes, luego a inf y NaN, y la red se murió.</p>
 <p><strong>Por que este tema te muerde si no lo entendés a fondo:</strong> un exploding gradient no rompe el entrenamiento de forma ruidosa. Lo rompe en silencio, en batches aislados, y el síntoma te llega como NaN en producción o como una métrica de validación que diverge sin explicación. Si no sabés leer la norma del gradiente, vas a perder horas debuggeando arquitectura, datos o normalización. La causa real está en el backprop, multiplicando Jacobianos capa tras capa.</p>
 <h2>1. Que es Exploding Gradient? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
@@ -150,7 +150,7 @@ $$J_k = \frac{\partial h_{k+1}}{\partial h_k} = \text{diag}\left(f'(W_h h_k + W_
 $$\left\|\prod_{k=1}^{T-1} J_k\right\| \leq \prod_{k=1}^{T-1} \|J_k\|$$
 <p>Si $W_h$ tiene un eigenvalor $\lambda_{\max}$ con $|\lambda_{\max}| > 1$ y $f'$ no contrae lo suficiente, entonces $\|J_k\| \approx |\lambda_{\max}|$ y la norma del gradiente crece como:</p>
 $$\left\|\frac{\partial L}{\partial h_1}\right\| = O\left(|\lambda_{\max}|^T\right)$$
-<p>Para secuencias de longitud $T = 128$ y $\lambda_{\max} = 1.05$, eso es $1.05^{128} \approx 470$. Si $\lambda_{\max} = 2$, es $2^{128} \approx 3.4 \times 10^{38}$. Overflow en float32 garantizado.</p>
+<p>Para secuencias de longitud $T = 128$ y $\lambda_{\max} = 1.05$, eso es $1.05^{128} \approx 516$. Si $\lambda_{\max} = 2$, es $2^{128} \approx 3.4 \times 10^{38}$. Overflow en float32 garantizado.</p>
 <p><strong>Norm clipping</strong> es la solución más usada. Dado un gradiente $g = \nabla_{\theta} L$ y un umbral $c$:</p>
 $$\hat{g} = \begin{cases} g & \text{si } \|g\| \leq c \\ g \cdot \frac{c}{\|g\|} & \text{si } \|g\| > c \end{cases}$$
 <p>donde $\|g\|$ es la norma-$p$:</p>
@@ -188,7 +188,7 @@ for batch in dataloader:
     torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
 
     optimizer.step()</code></pre>
-<p>Cuándo usar <code>clip_grad_norm_</code> en vez del flag <code>clip_gradient</code> del optimizer:</p>
+<p>Cuándo usar <code>clip_grad_norm_</code> en vez de <code>clip_grad_value_</code>:</p>
 <ul>
   <li><strong>RNNs, LSTMs, GRUs</strong>: casi obligatorio. El producto de Jacobianos recurrentes es un amplificador natural.</li>
   <li><strong>Transformers</strong>: recomendado. Sin clipping, los gradientes de attention scores pueden explotar con secuencias largas.</li>
@@ -334,7 +334,7 @@ class TrainableModule(Protocol):
             return GradientHealth.EXPLODING
         if pre &gt; self._warn_threshold:
             return GradientHealth.WARNING
-        if pre &gt; self._vanishing_floor and post &lt; self._vanishing_floor:
+        if pre &lt; self._vanishing_floor:
             return GradientHealth.VANISHING
         if pre &gt; self._max_norm:
             return GradientHealth.NORMALIZED
@@ -354,8 +354,8 @@ class TrainableModule(Protocol):
             )
         elif stats.health == GradientHealth.VANISHING:
             logger.warning(
-                "Vanishing gradient: pre_norm=%.4e collapsed to post_norm=%.4e",
-                stats.pre_norm, stats.post_norm,
+                "Vanishing gradient: pre_norm=%.4e below floor %.4e",
+                stats.pre_norm, self._vanishing_floor,
             )
 
     def history(self) -&gt; list[GradientStats]:
@@ -409,7 +409,7 @@ def find_unstable_layer(stats: GradientStats, top_k: int = 3) -&gt; list[tuple[s
 <h3>5.1 Entrenamiento estable de un LSTM con Embedding</h3>
 <pre><code class="language-python">import torch
 import torch.nn as nn
-from gradient_guard import GradientGuard
+from gradient_guard import GradientGuard  # la clase de la seccion 4, guardada en gradient_guard.py
 
 torch.manual_seed(42)
 
@@ -444,8 +444,9 @@ for step in range(5):
     print(f"step={step} loss={loss.item():.4f} pre={stats.pre_norm:.4e} "
           f"health={stats.health.value}")
 
-# Verificacion numerica: pre_norm inicial deberia estar en orden 1e-1 a 1e1
-# para LSTM con init Xavier. max_norm=1.0 saturara pre_norm si supera el umbral.</code></pre>
+# pre_norm inicial: depende de la seed y de la init por defecto de PyTorch
+# (uniforme +-1/sqrt(hidden), no Xavier); mide en tu entorno.
+# clip_grad_norm_ solo recorta cuando pre_norm supera max_norm=1.0.</code></pre>
 <h3>5.2 Comparativa con y sin clipping</h3>
 <pre><code class="language-python">import math
 
@@ -480,8 +481,9 @@ print(f"clipped: last 5 mean = {sum(losses_clipped[-5:]) / 5:.4f}")
 print(f"raw:     last 5 mean = {sum(losses_raw[-5:]) / 5:.4f}")
 print(f"raw:     has NaN?    = {any(math.isnan(l) for l in losses_raw)}")
 
-# Esperado: clipped converge a ~0.5, raw diverge a NaN o inf rapidamente
-# con LR=0.1 en una red de 3 capas.</code></pre>
+# Ojo: x e y son aleatorios (no hay senal que aprender), asi que la loss no baja
+# de ~ln(10) = 2.30 en ninguno de los dos runs; el demo mide estabilidad, no
+# accuracy. Con LR alto el run sin clipping puede oscilar o divergir: mide, no asumas.</code></pre>
 <h3>5.3 Custom norm type para gradientes con outliers</h3>
 <pre><code class="language-python">import torch
 import torch.nn as nn
@@ -509,9 +511,9 @@ loss.backward()
 norm_l1 = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0, norm_type=1.0)
 print(f"L1 norm (max=10.0): {norm_l1:.4f}")
 
-# Verificacion numerica: en la mayoria de los casos ||g||_2 &lt;= ||g||_1,
-# asi que el recorte con L2 suele ser MENOS agresivo. Para gradientes con
-# outliers extremos, L1 puede dar recortes mas uniformes.
+# Verificacion numerica: siempre ||g||_2 &lt;= ||g||_1, asi que con el mismo
+# max_norm el recorte con L2 se dispara menos que con L1. En ambos casos el
+# recorte escala todo el gradiente por el mismo factor.
 # Ejemplo: g = [0.1]*99 + [10.0]
 #   ||g||_1 = 99*0.1 + 10.0 = 19.9  -&gt; con max=15, ratio=0.754
 #   ||g||_2 = sqrt(99*0.01 + 100) = 10.05  -&gt; con max=15, no recorta</code></pre>
@@ -521,10 +523,11 @@ print(f"L1 norm (max=10.0): {norm_l1:.4f}")
 <pre><code class="language-python">model = nn.LSTM(64, 256, num_layers=3, batch_first=True)
 optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)  # LR alto
 
-# Sin clipping, en 3 capas con LR=1e-3 es muy probable que explote.
+# Sin clipping, en 3 capas con LR=1e-3 puede explotar segun los datos.
 for step in range(1000):
     x = torch.randn(16, 32, 64)
     y = torch.randint(0, 10, (16, 10))
+    optimizer.zero_grad()
     loss = compute_loss(model, x, y)
     loss.backward()  # sin clip_grad_norm_
     optimizer.step()
@@ -539,9 +542,9 @@ for step in range(1000):
 <p><strong>Soluciones (con justificacion tecnica):</strong></p>
 <ol>
   <li><strong>Agregar <code>clip_grad_norm_(parameters, 1.0)</code></strong> despues de <code>loss.backward()</code>. Proyecta la direccion del gradiente a una bola L2 de radio 1, manteniendo la direccion del aprendizaje.</li>
-  <li><strong>Reducir LR a la mitad</strong> (<code>5e-4</code>). El LR escala linealmente el paso, asi que <code>lr * grad_norm</code> es lo que llega a los pesos. Bajar LR baja el paso efectivo.</li>
+  <li><strong>Reducir LR a la mitad</strong> (<code>5e-4</code>). En SGD el LR escala linealmente el paso, asi que <code>lr * grad_norm</code> es lo que llega a los pesos; bajar LR baja el paso efectivo (con Adam el paso es ~LR sin importar la norma, pero el LR sigue acotando el salto).</li>
   <li><strong>Inicializar <code>W_h</code> con orthogonal init</strong> en las capas recurrentes: el <code>dropout</code> del LSTM no te salva del Jacobiano con eigenvalores > 1. Usá <code>torch.nn.init.orthogonal_</code> sobre <code>weight_hh_l{i}</code> para cada capa.</li>
-  <li><strong>Pasar a <code>torch.amp.autocast</code> o float64</strong> en partes criticas. En float32, normas de gradiente mayores que <code>sqrt(3.4e38) ≈ 1.8e19</code> producen overflow. Si tu norma real esta cerca de ese orden, subi precision.</li>
+  <li><strong>Pasar a float64</strong> en partes criticas. En float32, normas de gradiente mayores que <code>sqrt(3.4e38) ≈ 1.8e19</code> producen overflow. Si tu norma real esta cerca de ese orden, subi precision.</li>
 </ol>
 <h3>6.2 Problema: El clipping "se come" el aprendizaje (grad siempre cerca de 1.0)</h3>
 <p><strong>Sintoma:</strong> tu <code>clipped=True</code> es siempre True, <code>ratio=0.01</code> constante. El modelo no aprende. El clipping te esta protegiendo del NaN pero tambien del training signal. Esa vaina es traicionera porque parece "todo controlado" en los logs.</p>
@@ -558,8 +561,8 @@ for step in range(1000):
   <li><strong>Gradient accumulation</strong>: en vez de <code>batch_size=64</code>, hace 4 forward passes de <code>batch_size=16</code> y acumula gradientes. Cada backward individual tiene norma mas baja, y el promedio es estable.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
-<p><strong>1. Clip por parameter group, no global.</strong> En transfer learning, los embeddings pre-entrenados tienen gradientes naturalmente mas bajos que las cabezas nuevas. Clipear globalmente puede matar la cabeza y dejar al embedding intacto. Implementacion: itera sobre los param groups y aplica <code>clip_grad_norm_</code> por grupo con umbrales distintos. <strong>Ganas:</strong> senal diferenciada por capa. <strong>Sacrificas:</strong> mas codigo, mas logging, mas lugares donde la consistencia puede romperse.</p>
-<p><strong>2. Skip clipping cuando la norma es saludable.</strong> <code>clip_grad_norm_</code> siempre calcula la norma (costo: O(n_params) lectura de gradientes). Si tu modelo es enorme y el 95% de los steps no clipea, ese calculo es puro overhead. Solucion: calcula la norma vos con una sola pasada vectorizada, y solo llama a <code>clip_grad_norm_</code> si excede el umbral. <strong>Ganas:</strong> ~15-20% speedup en steps sin clipping. <strong>Sacrificas:</strong> un poquito de duplicacion de logica y la necesidad de mantener consistencia entre tu calculo y el de PyTorch.</p>
+<p><strong>1. Clip por parameter group, no global.</strong> En transfer learning, los embeddings pre-entrenados tienen gradientes naturalmente mas bajos que las cabezas nuevas. Con clipping global, una cabeza con gradientes enormes dispara el recorte y escala tambien los gradientes pequenos del embedding. Implementacion: itera sobre los param groups y aplica <code>clip_grad_norm_</code> por grupo con umbrales distintos. <strong>Ganas:</strong> senal diferenciada por capa. <strong>Sacrificas:</strong> mas codigo, mas logging, mas lugares donde la consistencia puede romperse.</p>
+<p><strong>2. Skip clipping cuando la norma es saludable.</strong> <code>clip_grad_norm_</code> siempre calcula la norma (costo: O(n_params) lectura de gradientes). Si tu modelo es enorme y el 95% de los steps no clipea, ese calculo es puro overhead. Solucion: calcula la norma vos con una sola pasada vectorizada, y solo llama a <code>clip_grad_norm_</code> si excede el umbral. <strong>Ganas:</strong> te ahorras la pasada que multiplica cada gradiente por 1.0 en steps sin clipping (la ganancia es chica; mide antes de complicarte). <strong>Sacrificas:</strong> un poquito de duplicacion de logica y la necesidad de mantener consistencia entre tu calculo y el de PyTorch.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Si dominas el clipping de gradientes:</p>
 <ul>
@@ -573,7 +576,7 @@ for step in range(1000):
 <ul>
   <li>Estas logueando <code>pre_clip_norm</code> en cada step? Si no, ponelo hoy. Aunque sea a un CSV.</li>
   <li>Tu <code>max_norm</code> esta en 1.0 para LSTMs y transformers? Si esta en 100 o 1000, bajalo y observa la loss por 100 steps antes de paniquear.</li>
-  <li>Tu LR es independiente del <code>max_norm</code>? Si LR=1e-3 y max_norm=1, el paso efectivo es ~1e-3. Si LR=1e-4 y max_norm=1, el paso es ~1e-4. Ajusta LR pensando en que el gradiente se va a recortar.</li>
+  <li>Tu LR es independiente del <code>max_norm</code>? Con SGD, si LR=1e-3 y max_norm=1, el paso efectivo es a lo sumo ~1e-3. Si LR=1e-4 y max_norm=1, a lo sumo ~1e-4. Ajusta LR pensando en que el gradiente se va a recortar.</li>
 </ul>
 <p>Nada mas. Pilas con esto antes de que te explote el pager. 🛠️</p>
   </article>

@@ -137,7 +137,7 @@ nav {
 $$R_{\text{emp}}(\theta) = \frac{1}{N} \sum_{i=1}^{N} \mathcal{L}(f_\theta(x_i), y_i)$$
 <p>El problema: si $N$ es pequeño, $\nabla R_{\text{emp}}$ te lleva a mínimos que generalizan mal. Augmentation introduce una variable aleatoria $t \sim \mathcal{T}$ donde $\mathcal{T}$ es tu distribución de transforms, y optimiza:</p>
 $$R_{\text{aug}}(\theta) = \mathbb{E}_{t \sim \mathcal{T}} \left[ \frac{1}{N} \sum_{i=1}^{N} \mathcal{L}(f_\theta(t(x_i)), y_i) \right]$$
-<p>La clave está en que $\mathcal{T}$ debe diseñarse de modo que $p(y \mid t(x)) = p(y \mid x)$: el transform no debe cambiar la clase. Una rotación de 90° en una imagen de "6" puede convertirla en "9" y romper la invariancia de etiqueta.</p>
+<p>La clave está en que $\mathcal{T}$ debe diseñarse de modo que $p(y \mid t(x)) = p(y \mid x)$: el transform no debe cambiar la clase. Una rotación de 180° en una imagen de "6" puede convertirla en "9" y romper la invariancia de etiqueta.</p>
 <p>En la práctica, durante cada iteración de SGD tomás un minibatch, sampleás $t$ independientemente para cada muestra, y forwardeás:</p>
 $$\theta_{k+1} = \theta_k - \eta \nabla_\theta \left( \frac{1}{B} \sum_{j=1}^{B} \mathcal{L}(f_{\theta_k}(t_j(x_j)), y_j) \right)$$
 <p>donde $B$ es el batch size, $\eta$ la learning rate y $t_j$ un transform muestreado en cada step.</p>
@@ -167,7 +167,7 @@ $$\rho = \mathbb{E}_{x \sim p_{\text{data}}} \left[ D_{\text{KL}}\big(p(y \mid x
                 ▼                               ▼
        ┌─────────────────┐           ┌─────────────────────┐
        │  Backend: Pillow│           │  Backend: OpenCV    │
-       │  + torch kornia │           │  (SIMD C++)         │
+       │  + torch ops    │           │  (SIMD C++)         │
        └─────────────────┘           └─────────────────────┘</code></pre>
 <p><code>torchvision.transforms.v2</code> (la versión moderna, no la legacy <code>v1</code>) usa por defecto Pillow para CPU y kernels nativos de torchvision para GPU cuando el tensor ya está en device. <code>albumentations</code> está pegado a OpenCV, lo cual le da una ventaja clara en throughput puro CPU: las operaciones geométricas están vectorizadas en C++ con SIMD, mientras que Pillow es notablemente más lento en rotaciones no triviales.</p>
 <p>Otra diferencia operativa importante: <code>albumentations</code> está pensado desde el día uno para tareas duales (clasificación + detección + segmentación). Maneja bounding boxes, máscaras y keypoints con su sistema de <em>transforms duales</em>: pasás los bboxes junto a la imagen y el pipeline te garantiza que la transformación se aplica consistentemente sobre todos. <code>torchvision.v2</code> agregó esto más tarde y la API es menos pulida todavía para casos multi-target.</p>
@@ -198,7 +198,7 @@ detection_pipeline = A.Compose([
     A.Affine(scale=(0.9, 1.1), translate_percent=(-0.05, 0.05), rotate=(-15, 15), p=0.5),
     A.HueSaturationValue(hue_shift_limit=10, sat_shift_limit=20, val_shift_limit=10, p=0.5),
 ], bbox_params=A.BboxParams(
-    format="albumentations",  # normalized cxcywh
+    format="albumentations",  # normalized xyxy: [x_min, y_min, x_max, y_max]
     label_fields=["labels"],
     min_visibility=0.3,
 ))</code></pre>
@@ -213,26 +213,25 @@ torchvision_pipeline = v2.Compose([
     v2.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05),
     v2.ToDtype(torch.float32, scale=True),
     v2.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-    v2.ToTensor(),
 ])</code></pre>
-<p>El control fino en <code>torchvision.v2</code> lo lográs pasando un generador de números aleatorios y fijando la semilla por step, lo cual es crítico para reproducibilidad:</p>
+<p>En <code>torchvision.v2</code> los transforms estocásticos usan el generador global de PyTorch (no reciben un <code>generator</code> propio), así que la reproducibilidad la lográs fijando la semilla con <code>torch.manual_seed</code> antes de cada step:</p>
 <pre><code class="language-python">import torch
 from torchvision.transforms import v2
 
-gen = torch.Generator().manual_seed(42)
-op = v2.RandomCrop(size=(128, 128), generator=gen)
-out = op(torch.rand(3, 256, 256), generator=gen)</code></pre>
-<p><code>albumentations</code> hace lo propio con <code>ReplayCompose</code> o pasando <code>seed</code> en cada llamada:</p>
+torch.manual_seed(42)
+op = v2.RandomCrop(size=(128, 128))
+out = op(torch.rand(3, 256, 256))</code></pre>
+<p><code>albumentations</code> hace lo propio fijando <code>seed</code> en el constructor de <code>Compose</code>/<code>ReplayCompose</code>, y con <code>ReplayCompose</code> podés además repetir exactamente los mismos parámetros sobre otra imagen:</p>
 <pre><code class="language-python">import albumentations as A
 import numpy as np
 
 aug = A.ReplayCompose([
     A.HorizontalFlip(p=0.5),
     A.Affine(rotate=(-30, 30), p=0.7),
-])
+], seed=42)
 
 img = np.random.randint(0, 255, (256, 256, 3), dtype=np.uint8)
-out1 = aug(image=img, seed=42)
+out1 = aug(image=img)
 replayed = A.ReplayCompose.replay(out1["replay"], image=img)
 # replayed["image"] será idéntico a out1["image"]</code></pre>
 <h2>4. Implementacion Production-Ready: AugmentationEngine</h2>
@@ -273,6 +272,7 @@ class PipelineConfig:
     std: tuple[float, float, float]
     augmentation_strength: float = 0.5
     seed: int | None = None
+    bbox_params: Any = None  # A.BboxParams para detección
 
 
 TransformFactory = Callable[[PipelineConfig], Any]</code></pre>
@@ -333,7 +333,7 @@ class AugmentationEngine:
             ),
             A.Normalize(mean=cfg.mean, std=cfg.std),
             ToTensorV2(),
-        ])
+        ], bbox_params=cfg.bbox_params)
 
     def _build_eval(self) -&gt; A.Compose:
         cfg = self._config
@@ -348,7 +348,7 @@ class AugmentationEngine:
             A.Resize(height=cfg.image_size[0], width=cfg.image_size[1]),
             A.Normalize(mean=cfg.mean, std=cfg.std),
             ToTensorV2(),
-        ])
+        ], bbox_params=cfg.bbox_params)
 
     def __call__(
         self,
@@ -368,7 +368,7 @@ class AugmentationEngine:
             kwargs.update(targets)
 
         if seed is not None:
-            return pipeline(**kwargs, seed=seed)
+            pipeline.set_random_seed(seed)
         return pipeline(**kwargs)
 
     def stats(self) -&gt; AugStats:
@@ -386,7 +386,8 @@ def visualize_aug_grid(
     """Devuelve una grilla vertical con n augmentations de la misma imagen."""
     rows = []
     for i in range(n):
-        out = pipeline(image=image, seed=seed + i)["image"]
+        pipeline.set_random_seed(seed + i)
+        out = pipeline(image=image)["image"]
         arr = out if out.dtype != np.float32 else (out * 255).astype(np.uint8)
         rows.append(cv2.cvtColor(arr, cv2.COLOR_RGB2BGR))
     return np.concatenate(rows, axis=0)
@@ -403,8 +404,8 @@ def assert_train_eval_diverge(
     diff = (img_train - img_eval).abs().mean().item()
     if diff &lt; min_diff:
         raise AssertionError(
-            f"Train y eval divergen en {diff:.6f} (&lt; {min_diff}). "
-            "Posible leakage: eval pipeline contiene transforms estocásticos."
+            f"Train y eval divergen solo en {diff:.6f} (&lt; {min_diff}). "
+            "El pipeline de train no está aumentando, o el de eval contiene transforms estocásticos."
         )</code></pre>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <p><strong>Caso 1 — Clasificación de radiografías de tórax (binario: normal | neumonía).</strong> El etólogo necesita ver el tucán bajo lluvia, sol y sombra: acá el modelo necesita ver la radiografía con distintas exposiciones y rotaciones leves, porque los técnicos de cada hospital las capturan distinto.</p>
@@ -429,6 +430,11 @@ out = engine(img, mode=AugMode.TRAIN)
     mean=(0.0, 0.0, 0.0),
     std=(1.0, 1.0, 1.0),
     augmentation_strength=0.6,
+    bbox_params=A.BboxParams(
+        format="albumentations",
+        label_fields=["labels"],
+        min_visibility=0.3,
+    ),
 ))
 
 img = np.array(Image.open("pcb.png").convert("RGB"))
@@ -442,7 +448,7 @@ out = det_engine(
 )
 assert len(out["bboxes"]) &gt;= 1, "El transform eliminó todos los bboxes"</code></pre>
 <p>Verificación: tras 100 augmentations aleatorias sobre el mismo batch, los bboxes supervivientes deben mantener proporción ≥ 0.3 del área original. Si caen a 0, subiste demasiado <code>augmentation_strength</code> o tu <code>Affine</code> rota más de lo que el bbox tolera.</p>
-<p><strong>Caso 3 — Segmentación de máscaras en agricultura (conteo de frutos).</strong> Acá el riesgo es que <code>ColorJitter</code> rompa la máscara. La regla: la máscara va por canal separado y NO se le aplica el mismo pipeline.</p>
+<p><strong>Caso 3 — Segmentación de máscaras en agricultura (conteo de frutos).</strong> Acá el riesgo es que <code>ColorJitter</code> rompa la máscara. La regla: la máscara viaja en el argumento <code>mask</code>, así que solo recibe los transforms geométricos (con interpolación nearest) y los transforms de color solo tocan la imagen.</p>
 <pre><code class="language-python">seg_pipeline = A.Compose([
     A.RandomResizedCrop(size=(256, 256), scale=(0.7, 1.0), p=1.0),
     A.HorizontalFlip(p=0.5),
@@ -470,7 +476,7 @@ assert set(np.unique(out["mask"])).issubset({0, 1, 2, 3}), \
         break</code></pre>
 <p>Si la diferencia entre train y eval es < $10^{-3}$, tu pipeline eval está mal configurado o estás llamando al engine equivocado.</p>
 <p><strong>Problema 2 — "El modelo aprende, pero las predicciones en producción son basura."</strong></p>
-<p>Esto suele ser augmentation strength mal calibrada. La métrica clave es medir $\rho$ empíricamente sobre un held-out set:</p>
+<p>Esto suele ser augmentation strength mal calibrada. La métrica clave es medir un proxy de $\rho$ (la variación de la probabilidad de la clase correcta, en vez de la KL) sobre un held-out set:</p>
 <pre><code class="language-python">import torch
 import torch.nn.functional as F
 
@@ -497,7 +503,7 @@ def empirical_aug_strength(
 
 
 # Reglas empíricas (no escritas en piedra):
-# drifts &lt; 0.05: augmentation demasiado débil, no regulariza
+# drifts &lt; 0.05: augmentation débil (o modelo ya invariante), poco regulariza
 # 0.05 &lt;= drifts &lt;= 0.30: sweet spot
 # drifts &gt; 0.30: sobre-augmentation, modelo no aprende invariantes útiles</code></pre>
 <p><strong>Soluciones</strong> (pilas con esto):</p>
@@ -513,8 +519,8 @@ def empirical_aug_strength(
 # ↑↑ nunca más de 15° si tus objetos son pequeños y centrados</code></pre>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>Técnica 1 — Pre-augmentar offline cuando el modelo es chico y el dataset cabe en disco.</strong></p>
-<p>Si tu dataset es < 200GB y el modelo es ResNet-50 o menor, generá las augmentations una vez en disco en formato <code>webdataset</code> o <code>parquet</code>. El costo: disco y un job de pre-procesamiento. El ahorro: <code>albumentations</code> deja de ser el cuello de botella del dataloader (que suele ser el 30-40% del step time en CPU).</p>
-<p>Trade-off obvio: perdés augmentation <em>online</em> (cada época ve versiones nuevas si sampleás distinto), pero si guardás 16 versiones por imagen y sampleás uniforme en cada época, el efecto es casi idéntico y 10x más rápido en step time.</p>
+<p>Si tu dataset es < 200GB y el modelo es ResNet-50 o menor, generá las augmentations una vez en disco en formato <code>webdataset</code> o <code>parquet</code>. El costo: disco y un job de pre-procesamiento. El ahorro: <code>albumentations</code> deja de ser el cuello de botella del dataloader (que puede llegar a ser una fracción grande del step time en CPU).</p>
+<p>Trade-off obvio: perdés augmentation <em>online</em> (cada época ve versiones nuevas si sampleás distinto), pero si guardás 16 versiones por imagen y sampleás uniforme en cada época, el efecto es casi idéntico y el step time baja bastante (orden de magnitud ilustrativo, depende de tu hardware).</p>
 <pre><code class="language-python">from concurrent.futures import ProcessPoolExecutor
 
 
@@ -529,7 +535,7 @@ pairs = [(src, dst, i) for src, dst in image_pairs for i in range(16)]
 with ProcessPoolExecutor(max_workers=16) as ex:
     list(ex.map(augment_one, pairs, chunksize=32))</code></pre>
 <p><strong>Técnica 2 — GPU augmentation con Kornia cuando el batch es grande y el modelo es pesado.</strong></p>
-<p>Si trabajás con batch sizes grandes (≥ 64) en GPU potente, Kornia te corre los transforms en device sin往返 CPU↔GPU. La latencia típica es < 1ms para <code>RandomResizedCrop + ColorJitter + Normalize</code> en un batch de 64 imágenes de 224×224 en una A100.</p>
+<p>Si trabajás con batch sizes grandes (≥ 64) en GPU potente, Kornia te corre los transforms en device sin viajes de ida y vuelta CPU↔GPU. La latencia esperada es de pocos milisegundos o menos para <code>RandomResizedCrop + ColorJitter + Normalize</code> en un batch de 64 imágenes de 224×224 en una GPU de gama alta (orden de magnitud ilustrativo, no medido acá).</p>
 <pre><code class="language-python">import kornia.augmentation as K
 import torch
 
@@ -549,7 +555,7 @@ batch_gpu = gpu_aug(batch_gpu)</code></pre>
 <ul>
   <li><strong>Augmentation es regularización implícita.</strong> Aumenta tu $N$ efectivo sin pagar el costo de anotar más datos. Pero NO reemplaza datos reales cuando el dominio tiene drift.</li>
   <li><strong>Tu pipeline de eval debe ser determinístico.</strong> Nunca <code>mode=AugMode.TRAIN</code> en validación. Esto es el bug más caro que vas a ver en tu carrera y lo he visto tres veces.</li>
-  <li><strong>Mide el $\rho$ empírico.</strong> Si tu modelo no se mueve bajo augmentation, no está aprendiendo invariantes; solo memoriza.</li>
+  <li><strong>Mide el $\rho$ empírico.</strong> Si la predicción se mueve mucho bajo augmentation moderada, el modelo no aprendió invariantes (o te pasaste de fuerza); si no se mueve nada, la augmentation quizá ni está regularizando.</li>
   <li><strong>Separa train y eval pipelines como regla arquitectónica.</strong> El <code>AugmentationEngine</code> de arriba lo hace explícito. No copies y pegues transforms entre scripts.</li>
 </ul>
 <p><strong>Mini-checklist antes de mandar a producción:</strong></p>

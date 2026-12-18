@@ -123,7 +123,7 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: Cuando tu modelo "funciona" en notebook pero nadie te cree en produccion</h2>
-<p>Mira, te voy a ser directo: video analytics es donde muere la gente que se creyó el hype de los demos de YouTube. Tu modelo de deteccion te marca 0.92 de mAP en el COCO val set, pero cuando lo pones a leer un stream RTSP de una camara en produccion, empieza el festival: frames duplicados, timestamps saltados, color que se ve raro, el tracker que confunde a un motociclista con un perro porque cruzó mal la linea. Te quedas con un sistema que dice "persona" cuando hay un árbol moviendose con el viento, y tu cliente te pregunta por que el contador de vehiculos no cuadra con el parte de vigilancia.</p>
+<p>Mira, te voy a ser directo: video analytics es donde muere la gente que se creyó el hype de los demos de YouTube. Tu modelo de deteccion te marca 0.92 de mAP en tu set de validacion, pero cuando lo pones a leer un stream RTSP de una camara en produccion, empieza el festival: frames duplicados, timestamps saltados, color que se ve raro, el tracker que confunde a un motociclista con un perro porque cruzó mal la linea. Te quedas con un sistema que dice "persona" cuando hay un árbol moviendose con el viento, y tu cliente te pregunta por que el contador de vehiculos no cuadra con el parte de vigilancia.</p>
 <p>Y lo peor no es la falla visible, es la falla silenciosa. El video analytics rara vez lanza excepciones; lo que hace es degradarse. Te baja el throughput de 30 FPS a 8 FPS sin decirte nada, el bounding box se empieza a correr 3 pixeles por frame porque el tracker perdió la asociacion, y la metrica de IoU que reportas a las 8 de la noche esta mintiendo desde las 3 de la tarde. Eso te muerde, parce, porque no es un crash que pagaste caro, es un drift que se te filtra a los KPIs del negocio sin que nadie se entere hasta que el gerente de operaciones te llama a reclamarte.</p>
 <p>Este articulo no es sobre "como correr YOLO en un video". Eso ya lo sabes. Esto es sobre la tuberia completa de video analytics production-grade: como capturar el stream sin que se te caiga, como mantener la asociacion de identidad a 30 FPS, como medir lo que realmente importa y como debuggear cuando el sistema se queda embalado.</p>
 <h2>1. Que es Video Analytics? (Y por que deberia importarte)</h2>
@@ -192,9 +192,9 @@ $$L_{e2e} = t_{\text{capture}} + t_{\text{queue}} + t_{\text{inference}} + t_{\t
 </tr>
 </tbody>
 </table>
-<p>Cuando haces <code>cv2.VideoCapture("rtsp://...", cv2.CAP_FFMPEG)</code>, OpenCV delega a libavformat/libavcodec. Esto significa que el decoding de H.264/H.265 pasa por FFmpeg, no por tu CPU principal. Pero tambien significa que cualquier flag de FFmpeg (bitrate, transport protocol, buffer size) tienes que pasarla como parte de la URL o via <code>cv2.CAP_PROP_*</code>.</p>
+<p>Cuando haces <code>cv2.VideoCapture("rtsp://...", cv2.CAP_FFMPEG)</code>, OpenCV delega a libavformat/libavcodec. Esto significa que el decoding de H.264/H.265 pasa por FFmpeg, que por defecto decodifica por software en la CPU (el decoding por hardware requiere configuracion especifica, como en la Optimizacion 1). Tambien significa que cualquier flag de FFmpeg (bitrate, transport protocol, buffer size) tienes que pasarla como parte de la URL o via <code>cv2.CAP_PROP_*</code>.</p>
 <h3>supervision: el pegamento que necesitabas</h3>
-<p>La libreria <code>supervision</code> (de Roboflow, ex-proyecto Supervision) te da las primitivas que OpenCV no te da:</p>
+<p>La libreria <code>supervision</code> (de Roboflow) te da las primitivas que OpenCV no te da:</p>
 <ul>
   <li><code>sv.Detections</code>: contenedor estandar con campos <code>xyxy</code>, <code>confidence</code>, <code>class_id</code>, <code>tracker_id</code></li>
   <li><code>sv.ByteTrack</code>: implementacion del tracker ByteTrack (mejor que SORT puro porque maneja detecciones de baja confianza)</li>
@@ -202,7 +202,7 @@ $$L_{e2e} = t_{\text{capture}} + t_{\text{queue}} + t_{\text{inference}} + t_{\t
   <li><code>sv.VideoSink</code>: writer thread-safe para salida</li>
   <li><code>sv.LineZone</code>, <code>sv.PolygonZone</code>: para conteo por linea de cruce o region</li>
 </ul>
-<p>La razon por la que <code>supervision</code> brilla es que te abstrae las particularidades de cada modelo. <code>sv.Detections.from_ultralytics(result)</code>, <code>from_yolov8</code>, <code>from_transformers</code>, <code>from_paddledetection</code>: misma interfaz. Eso significa que si mañana cambias de YOLO a RT-DETR, no reescribes la logica de tracking ni la de anotacion. Solo cambias el adapter.</p>
+<p>La razon por la que <code>supervision</code> brilla es que te abstrae las particularidades de cada modelo. <code>sv.Detections.from_ultralytics(result)</code>, <code>from_inference</code>, <code>from_transformers</code>, <code>from_paddledetection</code>: misma interfaz. Eso significa que si mañana cambias de YOLO a RT-DETR, no reescribes la logica de tracking ni la de anotacion. Solo cambias el adapter.</p>
 <p>Internamente, ByteTrack mantiene dos listas de tracks: los <strong>confirmed</strong> (mas de $\text{min\_consecutive\_frames}$ detecciones consecutivas con IoU alto) y los <strong>tentative</strong> (todavia no confirmados). En cada frame, primero asocia las detecciones de alta confianza con los tracks confirmed usando IoU. Luego, en una segunda pasada, asocia las detecciones de <strong>baja confianza</strong> (las que normalmente descartarias con un umbral de 0.5) con los tracks que no fueron asociados en la primera pasada. Esto resuelve el problema clasico de SORT: cuando un objeto pasa por oclusion parcial, su deteccion baja de confidence por uno o dos frames, SORT lo pierde, ByteTrack lo rescata.</p>
 <h2>3. supervision: Uso Directo y Casos de Control Fino</h2>
 <p>El caso mas simple, sin control fino:</p>
@@ -248,8 +248,8 @@ cv2.destroyAllWindows()</code></pre>
 # dentro del loop
 detections = tracker.update_with_detections(detections)
 crossed_in, crossed_out = line_zone.trigger(detections)
-total_in += len(crossed_in)
-total_out += len(crossed_out)</code></pre>
+total_in += int(crossed_in.sum())    # crossed_in/out son mascaras booleanas
+total_out += int(crossed_out.sum())</code></pre>
 <p><strong>Heatmap de movimiento</strong>: si quieres ver zonas de alta actividad, integras <code>sv.Detections</code> con un acumulador 2D y un decaimiento exponencial:</p>
 <pre><code class="language-python">heat = np.zeros((frame_h, frame_w), dtype=np.float32)
 # dentro del loop, despues de tracking
@@ -352,6 +352,7 @@ class ResilientVideoCapture:
             self._open_with_backoff()
         ok, frame = self.cap.read()
         if not ok or frame is None:
+            self.release()  # fuerza la reconexion en la proxima llamada
             return False, None
         return True, frame
 
@@ -504,8 +505,8 @@ while cap.isOpened():
     det = sv.Detections.from_ultralytics(results)
     det = tracker.update_with_detections(det)
     crossed_in, crossed_out = line_zone.trigger(det)
-    total_in += len(crossed_in)
-    total_out += len(crossed_out)
+    total_in += int(crossed_in.sum())    # crossed_in/out son mascaras booleanas
+    total_out += int(crossed_out.sum())
     annotated = box_annotator.annotate(frame.copy(), det)
     cv2.putText(annotated, f"IN={total_in} OUT={total_out}",
                 (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
@@ -513,7 +514,7 @@ while cap.isOpened():
     if cv2.waitKey(1) &amp; 0xFF == ord("q"):
         break
 cap.release()</code></pre>
-<p>Verificacion numerica: si en 60 segundos a 15 FPS procesas 900 frames y el operador humano conto 47 vehiculos cruzando, tu <code>total_in + total_out</code> deberia estar en 45-49. Si esta en 32, tu tracker esta perdiendo oclusiones; si esta en 80, estas contando el mismo vehiculo dos veces por tracker drift. Esa diferencia de 15 vehiculos contra el operador es exactamente lo que mete a supervision en lios legales con el cliente.</p>
+<p>Verificacion numerica: si en 60 segundos a 15 FPS procesas 900 frames y el operador humano conto 47 vehiculos cruzando, tu <code>total_in + total_out</code> deberia estar en 45-49. Si esta en 32, tu tracker esta perdiendo oclusiones; si esta en 80, estas contando el mismo vehiculo dos veces por tracker drift. Esa diferencia de 15 vehiculos contra el operador es exactamente lo que te mete en lios con el cliente.</p>
 <p><strong>Caso 2: Deteccion de objetos abandonados (mochila dejada 30+ segundos).</strong></p>
 <pre><code class="language-python">from collections import defaultdict
 import time
@@ -571,7 +572,7 @@ cv2.addWeighted(frame, 0.6, overlay, 0.4, 0, frame)</code></pre>
 <p>El factor 0.99 te da una "memoria" de $\ln(0.01) / \ln(0.99) \approx 458$ frames. Si procesas a 30 FPS, eso son ~15 segundos de memoria visible. Si lo subes a 0.995, sube a ~30 segundos. Si lo bajas a 0.95, baja a ~3 segundos. Ajustalo segun el caso de uso.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: "El contador de vehiculos cuadra con el operador pero las identidades son un desastre"</h3>
-<p>Sintoma: el sistema reporta 48 vehiculos cuando el operador conto 47. Pero si revisas el log, ves que hubo 73 track_ids asignados en ese intervalo. La fragmentacion del tracker esta al 60%.</p>
+<p>Sintoma: el sistema reporta 48 vehiculos cuando el operador conto 47. Pero si revisas el log, ves que hubo 73 track_ids asignados en ese intervalo. Hay mas ids que vehiculos: el tracker esta fragmentando identidades.</p>
 <p>Codigo de reproduccion:</p>
 <pre><code class="language-python">import numpy as np
 import supervision as sv
@@ -588,13 +589,13 @@ for frame_id in range(100):
     tracked = tracker.update_with_detections(det)
     if tracked.tracker_id is not None and len(tracked.tracker_id) &gt; 0:
         print(f"frame {frame_id} tracker_id={tracked.tracker_id[0]}")</code></pre>
-<p>Si imprimes los tracker_ids y ves saltos del id 1 al 4 al 7 al 12, el threshold de <code>minimum_consecutive_frames</code> esta muy bajo o el <code>minimum_iou_threshold</code> (default 0.3) esta muy alto para tu caso.</p>
+<p>Si imprimes los tracker_ids y ves saltos del id 1 al 4 al 7 al 12, el threshold de <code>minimum_consecutive_frames</code> esta muy bajo o el <code>minimum_matching_threshold</code> (default 0.8, un umbral sobre el costo 1 − IoU) es muy estricto para tu caso.</p>
 <p>Deteccion numerica: corre <code>track_fragmentation_rate</code> en los ultimos 1000 frames. Si esta sobre 0.3, tienes un problema serio.</p>
 <p>Soluciones (probadas en orden):</p>
 <ol>
   <li>Sube <code>minimum_consecutive_frames</code> de 3 a 5. Le das al tracker tiempo de "confirmar" antes de asignar id.</li>
-  <li>Baja <code>minimum_iou_threshold</code> a 0.2 si los objetos se mueven rapido o la camara tiembla.</li>
-  <li>Si tu camara tiene rolling shutter, estabiliza con <code>cv2.TrackerCSRT</code> antes de detectar (caro, ~20 ms por frame, pero salva casos extremos).</li>
+  <li>Sube <code>minimum_matching_threshold</code> (por ejemplo de 0.8 a 0.9) si los objetos se mueven rapido o la camara tiembla: acepta asociaciones con menos IoU.</li>
+  <li>Si tu camara tiembla, estabiliza el video antes de detectar (por ejemplo, compensando el movimiento global con <code>cv2.estimateAffinePartial2D</code> sobre puntos de interes). Cuesta computo extra, pero salva casos extremos.</li>
   <li>Verifica que las dimensiones del bounding box no esten en formato <code>[x, y, w, h]</code> vs <code>[x1, y1, x2, y2]</code>. Si confundes formatos, IoU se va a cero sin razon.</li>
 </ol>
 <h3>Problema 2: "El FPS se cae a 5 sin error en consola"</h3>
@@ -621,8 +622,8 @@ while True:
 <p>Soluciones:</p>
 <ol>
   <li>Inferencia asincrona: mueve <code>model(frame)</code> a un <code>ThreadPoolExecutor</code> con N workers y deja que el tracker procese en paralelo. El trade-off es que pierdes determinismo temporal (los frames ya no se procesan en orden estricto).</li>
-  <li>Batching: acumula hasta 4 frames y procesa como batch. <code>model(batch)</code> te da ~3x speedup sobre frames individuales en GPU.</li>
-  <li>Frame skipping inteligente: si la diferencia de pixeles entre frames consecutivos es menor que un umbral (escena estatica), salta el frame sin inferir. En una camara de parqueadero vacio a las 3 AM, te ahorra el 80% del compute.</li>
+  <li>Batching: acumula hasta 4 frames y procesa como batch. <code>model(batch)</code> puede dar un speedup considerable sobre frames individuales en GPU (mide el tuyo).</li>
+  <li>Frame skipping inteligente: si la diferencia de pixeles entre frames consecutivos es menor que un umbral (escena estatica), salta el frame sin inferir. En una camara de parqueadero vacio a las 3 AM, te ahorra la mayor parte del compute.</li>
 </ol>
 <h3>Problema 3: "El color de los bounding boxes se ve raro en produccion pero bien en mi maquina"</h3>
 <p>Sintoma: en tu laptop los boxes son verdes; en el servidor de produccion son amarillos-marrones. Todo "funciona" pero los colores estan mal.</p>
@@ -632,14 +633,14 @@ while True:
 mean_b, mean_g, mean_r = sample.mean(axis=(0, 1))
 print(f"BGR mean: B={mean_b:.1f} G={mean_g:.1f} R={mean_r:.1f}")
 # una calzada gris deberia tener BGR ~equilibrados
-# una calle gris-azulada tiene B&lt;G&lt;R tipicamente</code></pre>
-<p>Si los tres canales estan invertidos (mean_r < mean_b cuando deberia ser al reves), conviertelo explicitamente:</p>
+# una escena azulada tiene B &gt;= G &gt;= R (el azul es el canal mas alto)</code></pre>
+<p>Si los canales estan invertidos (mean_r &gt; mean_b en una escena que sabes que es azulada), conviertelo explicitamente:</p>
 <pre><code class="language-python"># asegurar BGR consistente
 if should_be_bgr and frame.shape[2] == 3:
     frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)</code></pre>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>Optimizacion 1: Hardware decoding con GStreamer</h3>
-<p>El cuello de botella #1 en video analytics no es la inferencia, es el decoding. En CPU, FFmpeg te decodea un stream H.264 1080p a 30 FPS consumiendo ~30% de un core moderno. En GPU con NVDEC (NVIDIA) o VideoToolbox (macOS), el mismo workload consume <2% CPU.</p>
+<p>Un cuello de botella frecuente en video analytics no es la inferencia, es el decoding. En CPU, FFmpeg decodifica un stream H.264 1080p a 30 FPS consumiendo una fraccion apreciable de un core (mide en tu hardware). Con hardware decoding (NVDEC en NVIDIA, VideoToolbox en macOS), ese costo en CPU baja mucho.</p>
 <p>Pipeline GStreamer con hardware decoding:</p>
 <pre><code class="language-python">gst_pipeline = (
     "rtspsrc location=rtsp://cam.example.com:554/stream latency=200 ! "
@@ -661,7 +662,7 @@ det = sv.Detections.from_ultralytics(results)
 if len(det) &gt; 0:
     det.xyxy[:, [0, 2]] += ROI[0]
     det.xyxy[:, [1, 3]] += ROI[1]</code></pre>
-<p>El doble recorte (ROI espacial + <code>imgsz</code> reducido) te lleva de 8 ms por inferencia a 3 ms. En 50 streams simultaneos, son 250 ms de latencia ahorrada por ciclo. Y como bonus, reduces falsos positivos: si solo le pides al modelo que mire la calzada, no te va a marcar pajaros en el cielo como "dron sospechoso".</p>
+<p>El doble recorte (ROI espacial + <code>imgsz</code> reducido) baja el costo por inferencia (mide cuanto en tu hardware); multiplicado por 50 streams simultaneos, el ahorro por ciclo es considerable. Y como bonus, reduces falsos positivos: si solo le pides al modelo que mire la calzada, no te va a marcar pajaros en el cielo como "dron sospechoso".</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Resumen de lo que te queda en el cinturon despues de este articulo:</p>
 <ul>

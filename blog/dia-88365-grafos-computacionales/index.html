@@ -123,7 +123,7 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: El NaN que aparece en la epoca 150</h2>
-<p>Tenia un junior al lado, sudando frio, con un modelo que llevaba 149 epocas entrenando bonito — loss bajando, val_acc subiendo, todo bien — y en la epoca 150, bum: <code>loss=nan</code>, <code>grad=None</code> en la mitad de los parametros. Lo primero que hice no fue mirar el learning rate. Fue pedirle que me mostrara el grafo computacional. Parce, el 80% de los bugs "raros" en PyTorch que parecen maldiciones son corrupcion del grafo, y si no sabes leer esa vaina, estas debugging a ciegas.</p>
+<p>Tenia un junior al lado, sudando frio, con un modelo que llevaba 149 epocas entrenando bonito — loss bajando, val_acc subiendo, todo bien — y en la epoca 150, bum: <code>loss=nan</code>, <code>grad=None</code> en la mitad de los parametros. Lo primero que hice no fue mirar el learning rate. Fue pedirle que me mostrara el grafo computacional. Parce, muchos de los bugs "raros" en PyTorch que parecen maldiciones tienen que ver con el grafo (operaciones in-place, tensores detached, parametros congelados), y si no sabes leer esa vaina, estas debugging a ciegas.</p>
 <p>El grafo computacional es la estructura interna que PyTorch (y TensorFlow, y JAX, y todos) construyen cuando vos encadenas operaciones sobre tensores. Cada <code>tensor.sum()</code> o <code>nn.Linear()</code> que llamas se convierte en un nodo. Cada asignacion se convierte en un edge. Si no entendes esa estructura, el <code>loss.backward()</code> parece magia. Y la magia, en produccion, mata.</p>
 <p>Vamos a abrir el capot.</p>
 <h2>1. Que es un Grafo Computacional? (Y por que deberia importarte)</h2>
@@ -191,7 +191,7 @@ dot.render("model_graph", format="png")</code></pre>
   <li><strong>Usalo directo</strong> cuando estas prototipando y queres validar rapido que la arquitectura esta conectada como pensabas.</li>
   <li><strong>No lo uses directo en produccion</strong> porque la salida es muy ancha para modelos grandes (resnet50 genera un PNG ilegible). Ahi conviene un wrapper que limite profundidad, agrupe nodos repetidos, o exporte a JSON para analisis programatico.</li>
 </ul>
-<p>El control fino viene cuando pasas argumentos adicionales a <code>make_dot</code>: <code>show_saved=True</code> te muestra los saved tensors (util para diagnosticar memoria); <code>show_attrs=True</code> muestra shapes y dtypes; <code>max_attr_chars</code> limita el tamano de los labels.</p>
+<p>El control fino viene cuando pasas argumentos adicionales a <code>make_dot</code>: <code>show_saved=True</code> te muestra los saved tensors (util para diagnosticar memoria); <code>show_attrs=True</code> muestra los atributos no tensoriales de los nodos backward (stride, dim, etc.); <code>max_attr_chars</code> limita el tamano de los labels.</p>
 <h2>4. Implementacion Production-Ready: ComputationalGraphVisualizer</h2>
 <h3>4.1 Tipos y protocolos</h3>
 <pre><code class="language-python">from __future__ import annotations
@@ -203,7 +203,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Protocol, Tuple
 
 import torch
-from graphviz import Digraph
+from graphviz import Digraph, ExecutableNotFound
 from torchviz import make_dot
 
 logger = logging.getLogger(__name__)
@@ -299,7 +299,7 @@ class GraphStats:
         out = Path(path)
         try:
             dot.render(str(out), format=format, cleanup=True)
-        except FileNotFoundError as e:
+        except (FileNotFoundError, ExecutableNotFound) as e:
             raise RuntimeError(
                 "Graphviz (el binario del sistema) no esta instalado o "
                 "no esta en PATH. Instala con `apt install graphviz` o "
@@ -311,7 +311,7 @@ class GraphStats:
 <h3>4.3 Utilidades de analisis o verificacion</h3>
 <pre><code class="language-python">    def _analyze(self, dot: Digraph, output_tensor: torch.Tensor) -&gt; None:
         for line in dot.body:
-            if "Parameter" in line:
+            if "fillcolor=lightblue" in line:  # torchviz pinta asi los parametros (verifica en tu version)
                 self._stats.param_nodes += 1
             if "Backward" in line or "AccumulateGrad" in line:
                 self._stats.op_nodes += 1
@@ -376,8 +376,8 @@ print(stats)
 #   Linear(784,256) + BN(256) + Linear(256,10) = 3 capas con params
 #   Cada una tiene weight y bias (BN ademas tiene running_mean/running_var
 #   que NO son parametros entrenables)
-# - op_nodes &gt;= 3 (3 operaciones: Linear, BN, Linear; ReLU y Dropout no
-#   cuentan como nodos principales en este conteo)</code></pre>
+# - op_nodes: cuenta todos los nodos *Backward y AccumulateGrad (Addmm,
+#   BatchNorm, Relu, Dropout...), asi que sera bastante mayor que 3</code></pre>
 <p>Si <code>param_nodes</code> da un numero distinto de 6, hay parametros congelados o duplicados silenciosamente.</p>
 <h3>5.2 Detectar capas congeladas (transfer learning mal hecho)</h3>
 <pre><code class="language-python">model = nn.Sequential(nn.Linear(784, 128), nn.ReLU(), nn.Linear(128, 10))
@@ -397,7 +397,7 @@ print(report)
 #   model[0].weight y model[0].bias existen pero no entrenaran
 # - healthy = True (no hay detached, hay params)
 # - issues = [] (estructura valida, pero ojo con la intencion)</code></pre>
-<p>El grafo visual lo confirma: el nodo de <code>model[0].weight</code> aparece con un color diferente al de los parametros entrenables. Si vos <em>creias</em> que la primera capa entrenaba y el reporte dice <code>param_nodes = 2</code>, sabes que tenes un bug de configuracion.</p>
+<p>El grafo visual lo confirma: los parametros de <code>model[0]</code> no aparecen en el grafo (no tienen nodo <code>AccumulateGrad</code> porque no requieren gradiente). Si vos <em>creias</em> que la primera capa entrenaba y el reporte dice <code>param_nodes = 2</code>, sabes que tenes un bug de configuracion.</p>
 <h3>5.3 Detectar un grafo corrupto por operacion in-place</h3>
 <pre><code class="language-python">class BuggyModel(nn.Module):
     def __init__(self):
@@ -406,30 +406,30 @@ print(report)
         self.fc2 = nn.Linear(128, 10)
 
     def forward(self, x):
-        h = self.fc1(x)
-        h.relu_()  # in-place, BUG: corrompe saved tensors en re-entrenamientos
+        h = torch.sigmoid(self.fc1(x))
+        h.mul_(2)  # in-place BUG: sigmoid necesita su salida original para el backward
         return self.fc2(h)
 
 
 model = BuggyModel()
 x = torch.randn(8, 128)
 
-# Primer forward: el grafo se ve bien
-y1 = model(x)
+# El forward corre sin quejas y el render se ve normal
+y = model(x)
 viz = ComputationalGraphVisualizer()
-dot1, stats1 = viz.render(y1, params=dict(model.named_parameters()))
-print("primer forward:", stats1.param_nodes)
-# Esperado: param_nodes = 4 (2 capas x 2: weight + bias)
+dot, stats = viz.render(y, params=dict(model.named_parameters()))
+print("forward:", stats.param_nodes)
+# Esperado: param_nodes = 4 (2 capas x 2: weight + bias). El render NO delata el bug.
 
-# Segundo forward: el bug se manifiesta
-y2 = model(x)
-dot2, stats2 = viz.render(y2, params=dict(model.named_parameters()))
-print("segundo forward:", stats2.param_nodes)
-# Puede mostrar menos nodos o warning de grad_fn inconsistente</code></pre>
-<p>Verificacion: en la primera llamada el grafo se ve bien. En la segunda, los saved tensors que apuntaban a <code>h</code> ahora apuntan a memoria reciclada, y <code>loss.backward()</code> puede dar NaN o gradientes cero silenciosamente. Es exactamente el bug del junior de la intro.</p>
+# El bug aparece en el backward, y es ruidoso (no silencioso)
+try:
+    y.sum().backward()
+except RuntimeError as e:
+    print(e)  # one of the variables needed for gradient computation has been modified by an inplace operation</code></pre>
+<p>Verificacion: PyTorch lleva un contador de versiones por tensor (<code>tensor._version</code>). Cuando <code>sigmoid</code> guarda su salida para el backward anota la version; si un in-place la cambia, el backward lanza <code>RuntimeError</code> en vez de calcular con datos corruptos. Ojo: un in-place no siempre es un bug. <code>h.relu_()</code> sobre la salida de un <code>Linear</code> funciona, porque ReLU guarda su propio resultado y <code>Linear</code> no necesita su salida para el backward.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: NaN que aparece despues de N epocas</h3>
-<p><strong>Sintoma</strong>: loss normal por 100+ epocas, luego <code>loss=nan</code> sin cambio de LR ni de datos.</p>
+<p><strong>Sintoma</strong>: loss normal por 100+ epocas, luego un <code>RuntimeError</code> en el backward (o <code>loss=nan</code> si la causa es otra: ver <code>detect_anomaly</code> abajo). Un in-place en una rama del forward que solo se ejecuta a partir de cierta epoca (por ejemplo, un <code>if</code> segun la loss) puede tardar en aparecer.</p>
 <p><strong>Codigo que lo reproduce</strong>:</p>
 <pre><code class="language-python">class BuggyModel(nn.Module):
     def __init__(self):
@@ -438,14 +438,14 @@ print("segundo forward:", stats2.param_nodes)
         self.fc2 = nn.Linear(128, 10)
 
     def forward(self, x):
-        h = self.fc1(x)
-        h.relu_()  # in-place, BUG
+        h = torch.sigmoid(self.fc1(x))
+        h.mul_(2)  # in-place, BUG
         return self.fc2(h)</code></pre>
-<p><strong>Como detectarlo numericamente</strong>: corre <code>viz.health_check()</code> despues de cada epoca y logea <code>stats.op_nodes</code> y <code>stats.detached_nodes</code>. Si el numero fluctua entre epocas, hay nodos siendo reciclados. Mas rapido aun: corre el forward dos veces seguidas y compara <code>id(h)</code> del input a la segunda capa — si cambia entre llamadas, el in-place lo esta reescribiendo.</p>
+<p><strong>Como detectarlo</strong>: el <code>RuntimeError</code> del backward ya te dice que tensor se modifico y en que version. Para ubicar la operacion culpable, activa <code>torch.autograd.set_detect_anomaly(True)</code>: te imprime el traceback del forward que creo ese tensor. Tambien puedes imprimir <code>h._version</code> antes y despues de sospechar de una operacion: si sube, hubo un in-place.</p>
 <p><strong>Soluciones con justificacion tecnica</strong>:</p>
 <ol>
-  <li><strong>Reemplaza <code>h.relu_()</code> por <code>h.relu()</code></strong> — crea un nodo nuevo en el grafo, los saved tensors no se reciclan. Costo: un nodo extra de memoria por forward, despreciable. Es la solucion del 90% de los casos.</li>
-  <li><strong>Activa <code>torch.autograd.set_detect_anomaly(True)</code></strong> durante desarrollo — PyTorch lanza un error explicito cuando una operacion in-place toca un tensor que el autograd necesita. Costo: 2-3x slowdown, solo para dev. No lo dejes activado en produccion.</li>
+  <li><strong>Reemplaza el in-place por su version out-of-place</strong> (<code>h = h * 2</code> en vez de <code>h.mul_(2)</code>, <code>h.relu()</code> en vez de <code>h.relu_()</code>) — crea un tensor nuevo y el tensor guardado para el backward queda intacto. Costo: algo de memoria extra por forward, normalmente despreciable.</li>
+  <li><strong>Activa <code>torch.autograd.set_detect_anomaly(True)</code></strong> durante desarrollo — el error de in-place PyTorch lo lanza solo; el modo anomalia agrega el traceback del forward que creo el tensor y detecta NaN en el backward. Costo: varias veces mas lento, solo para dev. No lo dejes activado en produccion.</li>
   <li><strong>Gradient checkpointing</strong> — recomputa el forward en backward a cambio de menos memoria. En el ejemplo no aplica porque el modelo es pequeno, pero en transformers grandes es la solucion canonica para el tradeoff memoria/compute.</li>
   <li><strong>Usa <code>torch.no_grad()</code> solo en eval</strong> — no resuelve el bug, pero evita que el grafo se construya cuando no se necesita, bajando el riesgo de otras corrupciones colaterales.</li>
 </ol>
@@ -466,12 +466,12 @@ optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
   <li><strong>Valida en CI</strong> con un test de smoke: forward + backward + assert gradientes no nulos en al menos un parametro. Esto te cubre regresiones donde alguien cambia el flag global o aplica <code>requires_grad_(False)</code> por error.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
-<p><strong><code>torch.compile()</code> con <code>mode="reduce-overhead"</code></strong>: a partir de PyTorch 2.0, el compilador interno genera un grafo estatico (similar a TensorFlow 1.x pero conservando la dinamica de Python) y reaprovecha los kernels CUDA en multiples llamadas. Trade-off: el primer forward es 2-5x mas lento por la compilacion, pero los siguientes son 10-30% mas rapidos. En inference de alta QPS, vale la pena. En entrenamiento con shapes variables, puede no converger bien — probalo siempre en un set de validacion antes de subirlo.</p>
-<p><strong><code>torch.no_grad()</code> en inference</strong>: desactivar el autograd evita que se construya el grafo, ahorrando memoria y tiempo. En un loop de inferencia de 10k muestras, es la diferencia entre 2 GB y 12 GB de VRAM en un modelo mediano. Trade-off: no podes llamar <code>.backward()</code> adentro del bloque, pero en inference nunca deberias querer hacerlo.</p>
+<p><strong><code>torch.compile()</code> con <code>mode="reduce-overhead"</code></strong>: a partir de PyTorch 2.0, el compilador interno genera un grafo estatico (similar a TensorFlow 1.x pero conservando la dinamica de Python) y reaprovecha los kernels CUDA en multiples llamadas. Trade-off: el primer forward es notablemente mas lento por la compilacion, pero los siguientes suelen ser mas rapidos (cuanto depende del modelo y del hardware: mide). En inference de alta QPS, vale la pena. En entrenamiento con shapes variables puede disparar recompilaciones — probalo siempre y compara la loss contra la version sin compilar antes de subirlo.</p>
+<p><strong><code>torch.no_grad()</code> en inference</strong>: desactivar el autograd evita que se construya el grafo, ahorrando memoria y tiempo. En un modelo mediano, el ahorro puede ser la diferencia entre que el batch quepa en VRAM o no (el numero depende del modelo). Trade-off: no podes llamar <code>.backward()</code> adentro del bloque, pero en inference nunca deberias querer hacerlo.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Si dominas el grafo computacional:</p>
 <ul>
-  <li><strong>Detectas bugs en 5 minutos en vez de 5 horas</strong> — el 80% de "mi modelo no entrena" se reduce a "este nodo no esta conectado" o "esta operacion in-place esta rompiendo los saved tensors".</li>
+  <li><strong>Detectas bugs en 5 minutos en vez de 5 horas</strong> — buena parte de los "mi modelo no entrena" se reduce a "este nodo no esta conectado" o "esta operacion in-place esta rompiendo los saved tensors".</li>
   <li><strong>Optimizas memoria con criterio</strong> — sabes cuando podes usar <code>no_grad</code>, cuando gradient checkpointing vale la pena, y cuando <code>torch.compile</code> te ahorra tiempo real sin romper la convergencia.</li>
   <li><strong>Debuggeas gradients vanishing/exploding</strong> leyendo el grafo, no adivinando. Podes ver literalmente donde se cortan los gradientes.</li>
   <li><strong>Escribes tests de smoke robustos</strong> que validan la estructura del modelo, no solo el output numerico. Un test que verifica <code>param_nodes > 0</code> y <code>detached_nodes == 0</code> te cubre la mitad de las regresiones tipicas.</li>

@@ -179,7 +179,7 @@ $$\min_{R, t} \sum_{(i, j) \in \mathcal{C}} \|p_i - (R q_j + t)\|_2^2$$
   <li>Resuelve la eigendecomposición simétrica $3 \times 3$ con un solver analítico cerrado, no iterativo, porque es un problema chiquito.</li>
   <li>Paraleliza con OpenMP: cada hilo procesa un chunk de puntos.</li>
 </ol>
-<p>Resultado: en una point cloud de 10 millones de puntos con $k=30$ vecinos, estimar normales toma entre 3 y 8 segundos en una workstation con 16 cores, contra los 40 a 60 segundos de una implementación naive en NumPy puro.</p>
+<p>Resultado: en una point cloud de 10 millones de puntos con $k=30$ vecinos, estimar normales toma del orden de segundos en una workstation multinúcleo, contra minutos en una implementación naive en NumPy puro (orden de magnitud ilustrativo, no medido acá).</p>
 <p>Open3D también expone una API tensor (<code>open3d.t.geometry.PointCloud</code>) que vive en GPU y se integra con PyTorch sin copiar memoria vía DLPack. Si tu pipeline downstream es deep learning (PointNet++, Point Transformer V3, PointCNN), usá la API tensor, no la legacy. La API legacy (<code>open3d.geometry.PointCloud</code>) sigue siendo superior para visualización y para algoritmos clásicos (ICP, segmentación, reconstrucción de Poisson), porque la API tensor todavía no cubre todo el catálogo de pipelines.</p>
 <h2>3. Open3D: Uso Directo y Casos de Control Fino</h2>
 <p>Antes de meternos con el pipeline completo, los tres patrones que vas a usar el 90% del tiempo:</p>
@@ -367,19 +367,15 @@ def process_pointcloud(
     )</code></pre>
 <h3>4.3 Utilidades de análisis y verificación</h3>
 <pre><code class="language-python">def cloud_density_report(pcd: o3d.geometry.PointCloud, n_samples: int = 50_000) -&gt; dict[str, float]:
-    """Densidad local aproximada sin tocar todos los puntos."""
-    pts = np.asarray(pcd.points)
-    if len(pts) &gt; n_samples:
-        rng = np.random.default_rng(42)
-        idx = rng.choice(len(pts), n_samples, replace=False)
-        pts = pts[idx]
+    """Densidad media: puntos por m3 del bounding box (n_samples queda por compatibilidad)."""
+    n_total = len(pcd.points)
     aabb = pcd.get_axis_aligned_bounding_box()
     extent = aabb.get_extent()
     volumen_m3 = float(np.prod(extent)) + 1e-12
     return {
-        "n_points": int(len(pts)),
+        "n_points": int(n_total),
         "volume_m3": volumen_m3,
-        "density_pts_per_m3": len(pts) / volumen_m3,
+        "density_pts_per_m3": n_total / volumen_m3,
         "extent_x_m": float(extent[0]),
         "extent_y_m": float(extent[1]),
         "extent_z_m": float(extent[2]),
@@ -440,7 +436,7 @@ def assert_unit_normals(pcd: o3d.geometry.PointCloud, tol: float = 1e-3) -&gt; N
     if cfg.verbose:
         print(f"ICP fitness={result.fitness:.4f} RMSE={result.inlier_rmse * 1000:.3f}mm")
     return result</code></pre>
-<p>Verificación numérica: si después de alinear medís <code>inlier_rmse</code> y te da más del doble de <code>icp_max_correspondence_distance_m</code>, ICP no convergió. <code>fitness < 0.3</code> con nubes que deberían superponerse al 80% también es señal de alignment fallido.</p>
+<p>Verificación numérica: <code>inlier_rmse</code> solo promedia los pares que ya están bajo <code>icp_max_correspondence_distance_m</code>, así que nunca lo supera; juzgá la calidad con <code>fitness</code> y comparando <code>inlier_rmse</code> con la precisión que necesitás. <code>fitness &lt; 0.3</code> con nubes que deberían superponerse al 80% es señal de alignment fallido.</p>
 <h3>Caso 2: segmentar el piso y múltiples planos de un escaneo de cuarto</h3>
 <p>Ya está dentro del motor principal, pero acá el detalle fino: si el escaneo tiene varios planos horizontales (piso, mesa, estante), RANSAC con <code>distance_threshold=0.01</code> y 1000 iteraciones converge al plano con más inliers, que suele ser el piso. Para segmentar varios:</p>
 <pre><code class="language-python">def segment_multiple_planes(
@@ -477,7 +473,7 @@ assert report.warnings == [], f"Pipeline emitió warnings: {report.warnings}"
 o3d.io.write_triangle_mesh("pieza.stl", mesh)
 print(f"STL exportado: {report.mesh_vertices:,} vértices, {report.mesh_triangles:,} triángulos, "
       f"en {report.elapsed_seconds:.1f}s")</code></pre>
-<p>Poisson reconstruction produce mallas "water-tight" (sin agujeros) incluso cuando la point cloud tiene huecos por oclusión. El parámetro <code>depth</code> controla la resolución: <code>depth=9</code> da aproximadamente $2^{9+1} = 1024$ vóxeles por dimensión, suficiente para piezas industriales. <code>depth=12</code> ya tarda minutos y consume RAM en serio (fácil pasar de 32 GB).</p>
+<p>Poisson reconstruction produce mallas "water-tight" (sin agujeros) incluso cuando la point cloud tiene huecos por oclusión. El parámetro <code>depth</code> controla la resolución: <code>depth=9</code> corresponde a una grilla de resolución no mayor a $2^{9} = 512$ vóxeles por dimensión, suficiente para muchas piezas industriales. Con <code>depth=12</code> ($2^{12} = 4096$) el tiempo y la RAM crecen mucho (puede tardar minutos y consumir decenas de GB).</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <p><strong>Problema 1: normales con NaN después de <code>estimate_normals</code>.</strong></p>
 <p>Reproducción:</p>
@@ -489,13 +485,15 @@ pcd.points = o3d.utility.Vector3dVector(np.random.rand(1000, 3))
 pcd.estimate_normals(
     search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=0.0001, max_nn=2),
 )
-print(np.isnan(np.asarray(pcd.normals)).any(axis=1).sum(), "normales NaN")</code></pre>
-<p>Detección: contar normales con NaN con <code>assert_no_nan_normals()</code>. Causa raíz: el radio es tan chico que la mayoría de puntos no encuentran suficientes vecinos, y la eigendecomposición degenerada devuelve NaN.</p>
+print(np.isnan(np.asarray(pcd.normals)).any(axis=1).sum(), "normales NaN")
+# Segun la version de Open3D, los puntos sin vecinos dan NaN o una normal por
+# defecto (0, 0, 1): revisa ambos casos.</code></pre>
+<p>Detección: contar normales con NaN con <code>assert_no_nan_normals()</code>. Causa raíz: el radio es tan chico que la mayoría de puntos no encuentran suficientes vecinos, y la covarianza degenerada devuelve NaN o una normal por defecto sin sentido geométrico.</p>
 <p>Soluciones, en orden de preferencia:</p>
 <ol>
   <li>Subir <code>normal_radius_m</code> al menos 3 a 5x la separación media entre puntos. Para una nube con <code>voxel_size_m=0.005</code> el <code>normal_radius_m</code> razonable es $0.015$ a $0.025$.</li>
   <li>Si la nube es muy densa y querés mantener radio chico, subir <code>max_nn</code> a 20-30.</li>
-  <li>Filtrar puntos con NaN post-procesamiento con <code>pcd.remove_nan_normals()</code> (los borra, no los repara).</li>
+  <li>Filtrar los puntos con normal NaN: <code>ok = ~np.isnan(np.asarray(pcd.normals)).any(axis=1)</code> y <code>pcd = pcd.select_by_index(np.where(ok)[0])</code> (los borra, no los repara).</li>
 </ol>
 <p><strong>Problema 2: ICP diverge, <code>fitness=0.0</code>.</strong></p>
 <p>Reproducción:</p>
@@ -508,7 +506,7 @@ result = o3d.pipelines.registration.registration_icp(
     o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=50),
 )
 print(f"fitness={result.fitness:.4f}")  # 0.0 si diverge</code></pre>
-<p>Detección: <code>result.fitness == 0.0</code> o <code>result.inlier_rmse == 0</code> indica que ICP no encontró correspondencias bajo el umbral $\|p_i - q_j\|_2 \le r$. Causa: ICP es un optimizador local; necesita una pose inicial razonable (típicamente menos de 30° de rotación y menos del 50% del <code>max_correspondence_distance</code> de traslación).</p>
+<p>Detección: <code>result.fitness == 0.0</code> o <code>result.inlier_rmse == 0</code> indica que ICP no encontró correspondencias bajo el umbral $\|p_i - q_j\|_2 \le r$. Causa: ICP es un optimizador local; necesita una pose inicial razonable (no hay un umbral universal: depende de la geometría y del <code>max_correspondence_distance</code>).</p>
 <p>Soluciones:</p>
 <ol>
   <li><strong>Coarse alignment con RANSAC + FPFH features</strong> antes de ICP fino.</li>
@@ -575,6 +573,7 @@ print(f"fitness={result.fitness:.4f}")  # 0.0 si diverge</code></pre>
         idx_sample = rng.choice(len(pcd.points), curvature_sample, replace=False)
         sample = pcd.select_by_index(idx_sample)
     else:
+        idx_sample = np.arange(len(pcd.points))
         sample = pcd
 
     points = np.asarray(sample.points)
@@ -588,12 +587,13 @@ print(f"fitness={result.fitness:.4f}")  # 0.0 si diverge</code></pre>
             curvaturas[i] = float(np.linalg.eigvalsh(cov)[0])
 
     threshold = float(np.percentile(curvaturas, curvature_percentile))
-    high_curv_idx = np.where(curvaturas &gt; threshold)[0]
+    # volver a indices de la nube completa (los de `sample` no sirven en `pcd`)
+    high_curv_idx = idx_sample[np.where(curvaturas &gt; threshold)[0]]
     refined = pcd.select_by_index(high_curv_idx).voxel_down_sample(refine_voxel)
 
     combined = coarse + refined
     return combined.voxel_down_sample(base_voxel)</code></pre>
-<p>Trade-off: 3-5x más lento que voxel uniforme por la consulta per-punto y eigendecomposición. La malla resultante preserva bordes críticos que de otra forma se "redondeaban". Usalo sólo en inspección industrial donde cada milímetro cuenta; para mapping vehicular o gemelos digitales de edificios, el voxel uniforme gana.</p>
+<p>Trade-off: más lento que voxel uniforme por la consulta per-punto y la eigendecomposición (mide cuánto en tu escaneo). La malla resultante preserva bordes críticos que de otra forma se "redondeaban". Usalo sólo en inspección industrial donde cada milímetro cuenta; para mapping vehicular o gemelos digitales de edificios, el voxel uniforme gana.</p>
 <p><strong>Optimización 2: ICP multi-resolución.</strong></p>
 <p>En vez de correr ICP una sola vez con <code>max_correspondence_distance=0.05</code>, corré tres pasadas con distancia decreciente y voxel decreciente. Esto da convergencia más robusta y más rápida en total:</p>
 <pre><code class="language-python">def multiresolution_icp(
@@ -623,8 +623,8 @@ print(f"fitness={result.fitness:.4f}")  # 0.0 si diverge</code></pre>
 <h2>8. Conclusión: Por Qué Esto te Salva el Pellejo en Producción</h2>
 <p>Resumen de los puntos no negociables:</p>
 <ul>
-  <li><strong>Voxelizá siempre antes de calcular normales o ICP.</strong> La diferencia entre 50M y 500k puntos es la diferencia entre 30 segundos y 30 minutos en una workstation decente.</li>
-  <li><strong><code>orient_normals_consistent_tangent_plane</code> no es opcional.</strong> Sin esto, tu malla de Poisson sale con normales invertidas y tu ICP Point-to-Plate diverge al espejo.</li>
+  <li><strong>Voxelizá siempre antes de calcular normales o ICP.</strong> La diferencia entre 50M y 500k puntos puede ser la diferencia entre segundos y muchos minutos en una workstation decente.</li>
+  <li><strong><code>orient_normals_consistent_tangent_plane</code> no es opcional.</strong> Sin esto, tu malla de Poisson sale con normales invertidas y tu ICP Point-to-Plane diverge al espejo.</li>
   <li><strong>ICP puro es local.</strong> Si la pose inicial está lejos, hacé coarse alignment con FPFH + RANSAC antes. <code>fitness=0.0</code> no significa "no hay overlap", significa "no encontré correspondencias bajo el umbral".</li>
   <li><strong>Poisson cierra la forma aunque no la hayas escaneado completa.</strong> Filtrá vértices de baja densidad o vas a tener burbujas en los bordes.</li>
   <li><strong>Medí siempre el RMSE.</strong> <code>plane_rmse_m</code> y <code>inlier_rmse</code> son tus únicos indicadores objetivos de calidad. Sin números, estás adivinando.</li>
@@ -633,8 +633,8 @@ print(f"fitness={result.fitness:.4f}")  # 0.0 si diverge</code></pre>
 <ol>
   <li>¿<code>voxel_size_m</code> es al menos 3x la separación media entre puntos?</li>
   <li>¿<code>orient_normals_consistent_tangent_plane</code> se llamó después de <code>estimate_normals</code>?</li>
-  <li>¿<code>plane_rmse_m</code> es menor que 2x <code>plane_distance_threshold_m</code>?</li>
-  <li>Si usás ICP, ¿<code>fitness > 0.6</code> y <code>inlier_rmse < max_correspondence_distance</code>?</li>
+  <li>¿<code>plane_rmse_m</code> está por debajo de la precisión que prometiste? (Ojo: como solo cuenta inliers, nunca supera <code>plane_distance_threshold_m</code>.)</li>
+  <li>Si usás ICP, ¿<code>fitness</code> es alto (por ejemplo, mayor a 0.6 en tu caso) y <code>inlier_rmse</code> está dentro de la precisión que necesitás?</li>
   <li>¿El <code>ProcessingReport.warnings</code> está vacío?</li>
 </ol>
 <p>pilas con esto: en point clouds, los bugs no se ven a simple vista porque no podés mirar la nube entera en pantalla. La única defensa real es medir cada paso numéricamente y validar que el output tenga sentido geométrico antes de devolverlo al cliente. Si te saltás eso, en producción te llega el ticket "el modelo 3D sale deforme" y no tenés ni idea de por qué pasó.</p>

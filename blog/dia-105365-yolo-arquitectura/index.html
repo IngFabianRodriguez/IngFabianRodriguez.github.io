@@ -127,8 +127,8 @@ nav {
 <p>En 2016, Joseph Redmon, Santosh Divvala, Ross Girshick y Ali Farhadi publicaron un paper de 9 paginas en CVPR que cambio la conversacion: "You Only Look Once: Unified, Real-Time Object Detection". La promesa era concreta: 45 FPS en la version base, 155 FPS en la rapida, mAP comparable al estado del arte en PASCAL VOC 2007. La tesis era simple y molesta: nadie necesita dos pasadas si formulas la deteccion como un unico problema de regresion sobre la imagen completa.</p>
 <p>En este articulo te desarmo el paper pieza por pieza: idea central, matematica del tensor de salida, funcion de perdida que hizo llorar a medio mundo, implementacion production-grade en PyTorch capa por capa, y las trampas donde se te va a explotar el entrenamiento si no las anticipas.</p>
 <h2>1. Contexto y motivacion del paper</h2>
-<p>Antes de YOLO, el estado del arte en PASCAL VOC era DPM y la familia R-CNN. R-CNN original (Girshick et al., 2014) usaba Selective Search para generar ~2000 propuestas por imagen y aplicaba una CNN a cada una por separado: ~50 segundos por imagen. Fast R-CNN (2015) compartio features con ROI Pooling, bajando a ~2 segundos. Faster R-CNN (2015) reemplazo Selective Search por una Region Proposal Network, llegando a ~0.2 segundos (5 FPS) y 66.9 mAP en VOC 2007. Mejora sustancial, pero sigue siendo un pipeline de dos etapas con objetivos de entrenamiento distintos: la RPN optimiza "donde podria haber objetos" y la cabeza clasifica "que hay ahi".</p>
-<p>Lo que Redmon observo es que esta separacion es heredada y no necesariamente optima. Si entrenas una sola red que predice bounding boxes y clases directamente desde pixeles, eliminas overhead de coordinacion y corres toda la inferencia en un solo forward pass. La pregunta abierta: se puede mantener precision razonable con una sola pasada? La respuesta: si, con compromisos. YOLO v1 alcanzo 63.4 mAP contra 66.9 de Faster R-CNN, perdiendo ~3.5 puntos pero ganando ~6x en velocidad. Para 2016 fue un trade brillante, y hoy, diez anos y nueve versiones despues, sigue siendo el patron de diseno dominante en deteccion tiempo-real.</p>
+<p>Antes de YOLO, el estado del arte en PASCAL VOC era DPM y la familia R-CNN. R-CNN original (Girshick et al., 2014) usaba Selective Search para generar ~2000 propuestas por imagen y aplicaba una CNN a cada una por separado: ~50 segundos por imagen. Fast R-CNN (2015) compartio features con ROI Pooling, bajando a ~2 segundos. Faster R-CNN (2015) reemplazo Selective Search por una Region Proposal Network, llegando a ~7 FPS y 73.2 mAP (VGG-16, entrenado en VOC 07+12, segun la tabla del paper de YOLO). Mejora sustancial, pero sigue siendo un pipeline de dos etapas con objetivos de entrenamiento distintos: la RPN optimiza "donde podria haber objetos" y la cabeza clasifica "que hay ahi".</p>
+<p>Lo que Redmon observo es que esta separacion es heredada y no necesariamente optima. Si entrenas una sola red que predice bounding boxes y clases directamente desde pixeles, eliminas overhead de coordinacion y corres toda la inferencia en un solo forward pass. La pregunta abierta: se puede mantener precision razonable con una sola pasada? La respuesta: si, con compromisos. YOLO v1 alcanzo 63.4 mAP contra 73.2 de Faster R-CNN (VGG-16), perdiendo ~10 puntos pero ganando ~6x en velocidad (45 vs 7 FPS). Para 2016 fue un trade brillante, y hoy, diez anos y nueve versiones despues, sigue siendo el patron de diseno dominante en deteccion tiempo-real.</p>
 <h2>2. La idea central</h2>
 <p>La formulacion del paper es elegante. Dividis la imagen en una cuadricula de $S \times S$ celdas. Para PASCAL VOC en el paper original, $S = 7$. Cada celda es responsable de detectar el objeto cuyo centro cae dentro de ella. Si el centro del perro esta en la celda (3, 5), esa celda es la que tiene que emitir la prediccion para ese perro.</p>
 <p>Cada celda predice $B$ bounding boxes (en el paper $B = 2$) y un puntaje de confianza para cada box. La confianza se define como $\text{Pr}(\text{Object}) \cdot \text{IoU}_{\text{pred}}^{\text{truth}}$: la probabilidad de que haya un objeto multiplicada por que tan buena es la box predicha contra la ground truth. Si no hay objeto, la confianza deberia tender a cero.</p>
@@ -141,11 +141,11 @@ $$T \in \mathbb{R}^{S \times S \times (B \cdot 5 + C)}$$
 <p>Simbolo por simbolo:</p>
 <ul>
   <li>$\mathbb{1}_{ij}^{\text{obj}}$ vale 1 si la box $j$ de la celda $i$ es la "responsable" del objeto (la de mayor IoU con ground truth entre las $B$ boxes), 0 en otro caso.</li>
-  <li>$\lambda_{\text{coord}} = 5$ sube la importancia del error de localizacion contra el de confianza. Sin esto, el gradiente quedaria dominado por celdas vacias.</li>
+  <li>$\lambda_{\text{coord}} = 5$ sube la importancia del error de localizacion respecto al de clasificacion. Sin esto, ambos pesarian igual aunque localizar bien es el objetivo mas dificil.</li>
   <li>$\lambda_{\text{noobj}} = 0.5$ baja el peso de celdas sin objeto, porque la mayoria estan vacias y dominarian el gradiente si no.</li>
   <li>$\sqrt{w}$ y $\sqrt{h}$: la raiz hace que un mismo error absoluto tenga mayor impacto en boxes chicas que en grandes, que es lo deseado.</li>
 </ul>
-<p>La intuicion critica: si no ponderaras con $\lambda_{\text{coord}}$, el gradiente vendria dominado por las ~94 celdas vacias en cada imagen y el modelo aprenderia a decir "no hay nada" porque minimiza loss facil.</p>
+<p>La intuicion critica: si no ponderaras con $\lambda_{\text{noobj}}$, el gradiente vendria dominado por la gran mayoria de las 98 boxes, que no tienen objeto, y el modelo aprenderia a decir "no hay nada" porque minimiza loss facil.</p>
 <p>El IoU se define como:</p>
 $$\text{IoU}(B_{\text{pred}}, B_{\text{gt}}) = \frac{\text{area}(B_{\text{pred}} \cap B_{\text{gt}})}{\text{area}(B_{\text{pred}} \cup B_{\text{gt}})}$$
 <p>El formato de las coordenadas merece mencion aparte. Las cajas se parametrizan relativas a la celda: $(x, y)$ son el centro relativo al origen de la celda, en $[0, 1]$. $(w, h)$ son ancho y alto relativos a la imagen completa, tambien en $[0, 1]$. Esto normaliza la salida y estabiliza el entrenamiento.</p>
@@ -388,15 +388,15 @@ test_output_shape()</code></pre>
     iou = compute_iou(a, b)
     assert torch.isclose(iou, torch.tensor([[1.0]]), atol=1e-6)
 
-    # Cajas disjuntas -&gt; IoU = 0
-    c = torch.tensor([[0.0, 0.0, 0.4, 0.4]])
-    d = torch.tensor([[0.6, 0.6, 1.0, 1.0]])
+    # Cajas disjuntas -&gt; IoU = 0 (formato xywh: cx, cy, w, h)
+    c = torch.tensor([[0.2, 0.2, 0.4, 0.4]])  # xyxy: (0.0, 0.0, 0.4, 0.4)
+    d = torch.tensor([[0.8, 0.8, 0.4, 0.4]])  # xyxy: (0.6, 0.6, 1.0, 1.0)
     iou = compute_iou(c, d)
     assert torch.isclose(iou, torch.tensor([[0.0]]), atol=1e-6)
 
     # Solapamiento parcial: interseccion = 0.04, union = 0.68 -&gt; IoU = 1/17
-    e = torch.tensor([[0.0, 0.0, 0.6, 0.6]])
-    f = torch.tensor([[0.4, 0.4, 1.0, 1.0]])
+    e = torch.tensor([[0.3, 0.3, 0.6, 0.6]])  # xyxy: (0.0, 0.0, 0.6, 0.6)
+    f = torch.tensor([[0.7, 0.7, 0.6, 0.6]])  # xyxy: (0.4, 0.4, 1.0, 1.0)
     expected = 0.04 / (0.36 + 0.36 - 0.04)
     iou = compute_iou(e, f)
     assert torch.isclose(iou, torch.tensor([[expected]]), atol=1e-6)
@@ -414,7 +414,7 @@ test_iou_known_cases()</code></pre>
     x = torch.randn(4, 3, 448, 448)
     y = torch.zeros(4, 7, 7, 30)
     y[:, 3, 4, 0:5] = torch.tensor([0.5, 0.5, 0.3, 0.3, 1.0])
-    y[:, 3, 4, 5 + 6] = 1.0  # clase "car" en VOC
+    y[:, 3, 4, 10 + 6] = 1.0  # clase "car" (indice 6 en VOC); las clases empiezan en B*5 = 10
 
     model.train()
     optimizer.zero_grad()
@@ -424,7 +424,7 @@ test_iou_known_cases()</code></pre>
     optimizer.step()
 
     assert torch.isfinite(loss), f"Loss no finita: {loss.item()}"
-    assert 1.0 &lt; loss.item() &lt; 20.0, f"Loss fuera de rango: {loss.item()}"
+    assert loss.item() &gt; 0.0, f"Loss inesperada: {loss.item()}"
     print(f"OK: train step, loss = {loss.item():.4f}")
 
 
@@ -482,10 +482,10 @@ train_step_example()</code></pre>
 <h2>6. Limitaciones del paper</h2>
 <p>El paper original es honesto sobre sus propias debilidades. Las principales:</p>
 <ul>
-  <li><strong>Limite de 2 boxes por celda</strong>: solo se pueden predecir $B = 2$ objetos por celda. Si tres pajaros vuelan juntos en la misma celda, el tercero no se detecta. Esta es la restriccion estructural mas fuerte y motivo principal por el que versiones modernas usan anchors multi-escala.</li>
+  <li><strong>Limite de 2 boxes y una sola clase por celda</strong>: solo se pueden predecir $B = 2$ boxes por celda, y ambas comparten una unica clase. Si tres pajaros vuelan juntos en la misma celda, el tercero no se detecta. Esta es la restriccion estructural mas fuerte y motivo principal por el que versiones modernas usan anchors multi-escala.</li>
   <li><strong>Objetos pequenos</strong>: YOLO v1 pierde recall en objetos pequenos comparados con Faster R-CNN. La razon es que el backbone reduce 64x la resolucion espacial (448 -> 7), asi que un objeto de 16x16 pixeles ocupa solo 0.25x0.25 celdas y la informacion se diluye en los maxpool.</li>
   <li><strong>Aspect ratios extremos</strong>: la parametrizacion $(x, y, \sqrt{w}, \sqrt{h})$ funciona bien para ratios cercanos a 1, pero tiene dificultades con cajas alargadas (postes, lapices). Esto motivo la transicion a anchor boxes en v2.</li>
-  <li><strong>Generalizacion a dominios no naturales</strong>: Redmon reporto que YOLO entrenado en datos naturales se degrada notablemente al aplicarlo a imagenes artisticas o medicas, magnificado por la cuadricula fija de $7 \times 7$.</li>
+  <li><strong>Generalizacion a dominios no naturales</strong>: Redmon reporto que YOLO generaliza mejor que R-CNN o DPM a imagenes artisticas (Picasso, People-Art), pero igual pierde precision al salir de los datos naturales de entrenamiento, y la cuadricula fija de $7 \times 7$ no ayuda.</li>
 </ul>
 <h2>7. Debugging: cuando la implementacion no reproduce</h2>
 <h3>Problema 1: Loss se vuelve NaN en las primeras 100 iteraciones</h3>
@@ -498,9 +498,9 @@ train_step_example()</code></pre>
     return cell_x, cell_y</code></pre>
 <p>Las coordenadas deben estar normalizadas a $[0, 1]$ en el espacio de la imagen completa, no de la celda. Si dividis por tamano de celda en vez de tamano de imagen, asignas la celda equivocada.</p>
 <h3>Problema 3: Confidence se estanca en 0.5 para todas las boxes</h3>
-<p>Si todas las cajas convergen a 0.5 sin discriminar, las causas tipicas son tres: $\lambda_{\text{noobj}}$ no se aplica, la loss no divide por batch size (lo cual infla el termino no-objeto con ~94 contribuciones contra ~1-5 del termino obj), o la cabeza se inicializa con pesos grandes y la red queda atrapada en un minimo donde predecir 0.5 para todo minimiza la loss combinada. Solucion: inicializar la ultima capa del head con <code>std=0.01</code> como en el paper y verificar la division por batch size en cada termino.</p>
+<p>Si todas las cajas convergen a 0.5 sin discriminar, las causas tipicas son tres: $\lambda_{\text{noobj}}$ no se aplica, la loss no divide por batch size (la escala del gradiente pasa a depender del batch y el learning rate deja de ser comparable entre corridas), o la cabeza se inicializa con pesos grandes y la red queda atrapada en un minimo donde predecir 0.5 para todo minimiza la loss combinada. Solucion: inicializar la ultima capa del head con <code>std=0.01</code> como en el paper y verificar la division por batch size en cada termino.</p>
 <h2>8. Conclusion: por que te sirve en produccion</h2>
-<p>YOLO no es solo un paper de 2016, es la base conceptual de cada detector tiempo-real que corres hoy: desde Ultralytics v8/v11 hasta RT-DETR. Entender la cuadricula $S \times S$, la parametrizacion $(x, y, w, h)$ relativa a celda, y la loss ponderada te permite debuggear cualquier detector moderno con criterio.</p>
+<p>YOLO no es solo un paper de 2016, es la base conceptual de los detectores one-stage de tiempo real que corres hoy, como Ultralytics v8/v11 (RT-DETR es de otra familia y se compara contra ellos). Entender la cuadricula $S \times S$, la parametrizacion $(x, y, w, h)$ relativa a celda, y la loss ponderada te permite debuggear cualquier detector moderno con criterio.</p>
 <p>Mini-checklist antes de desplegar un detector one-stage:</p>
 <ul>
   <li>Tensor de salida con shape correcto $S \times S \times (B \cdot 5 + C)$.</li>

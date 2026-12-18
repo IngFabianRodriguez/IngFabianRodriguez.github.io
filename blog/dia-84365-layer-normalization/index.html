@@ -123,7 +123,7 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: Cuando el batch te juega sucio a las 3 AM</h2>
-<p>Eran las 3:17 AM en un run de fine-tuning de un Transformer encoder-decoder para traduccion ES-EN. Loss de entrenamiento bajando bonito, BLEU en validacion mejor que el baseline. Pero el modelo ya estaba en produccion hacia una hora y los tickets empezaban a llegar: el servicio respondia basura en cuanto le mandaban una sola oracion a la vez. Volvi a leer el codigo, ejecute un batch_size=1 en el mismo notebook y ahi estaba: un <code>nn.BatchNorm1d</code> escondido dentro del encoder que el junior que monto el pipeline no cuestiono, copy-paste de un proyecto de vision. Durante el entrenamiento, los batches de 32 hacian que las estadisticas se vieran sanas. En inferencia, con batch_size=1, la varianza colapsaba a cero y la normalizaba contra si misma, generando embeddings de NaN que se propagaban hasta el decoder.</p>
+<p>Eran las 3:17 AM en un run de fine-tuning de un Transformer encoder-decoder para traduccion ES-EN. Loss de entrenamiento bajando bonito, BLEU en validacion mejor que el baseline. Pero el modelo ya estaba en produccion hacia una hora y los tickets empezaban a llegar: el servicio respondia basura en cuanto le mandaban una sola oracion a la vez. Volvi a leer el codigo, ejecute un batch_size=1 en el mismo notebook y ahi estaba: un <code>nn.BatchNorm1d</code> escondido dentro del encoder que el junior que monto el pipeline no cuestiono, copy-paste de un proyecto de vision. Durante el entrenamiento, los batches de 32 hacian que las estadisticas se vieran sanas. En inferencia, con batch_size=1, las estadisticas salian de una sola muestra y las activaciones ya no se parecian a las de entrenamiento: basura que se propagaba hasta el decoder.</p>
 <p>Si el junior hubiera usado <code>nn.LayerNorm</code>, ese bug no existia. Esa es la razon por la que este tema te muerde en produccion: BatchNorm depende del batch, LayerNorm no. En cuanto te sales del supuesto de batch "grande y estadisticamente estable", BatchNorm te traiciona, y LayerNorm te salva. Hoy te voy a mostrar la matematica completa, el contrato interno de <code>torch.nn.LayerNorm</code>, una implementacion production-ready con monitoreo, los tres bugs clasicos que he visto en codigo real, y dos optimizaciones que se notan en throughput cuando el modelo ya esta en serving.</p>
 <h2>1. Que es Layer Normalization? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
@@ -163,7 +163,7 @@ $$y_{i,j} = \gamma_j \cdot \hat{x}_{i,j} + \beta_j$$
          ──► (x - mu) / sqrt(sigma^2 + eps)         ──► x_hat
          ──► x_hat * weight + bias (si elementwise_affine) ──► y
          ──► reshape de vuelta a la forma original</code></pre>
-<p>El motor real bajo el capo en PyTorch moderno es una llamada a <code>torch.nn.functional.layer_norm</code>, que esta implementado en C++ y despachado a operaciones vectorizadas CPU (AVX) o kernels CUDA/WARP especificos para GPU. En el path GPU, se usa el kernel <code>vectorized_layer_norm_kernel</code> que procesa multiples muestras en paralelo, cada warp manejando una muestra completa. La fusion con <code>weight * x_hat + bias</code> ocurre en el mismo kernel, evitando lecturas intermedias a memoria global.</p>
+<p>El motor real bajo el capo en PyTorch moderno es una llamada a <code>torch.nn.functional.layer_norm</code>, que esta implementado en C++ y despachado a operaciones vectorizadas CPU (AVX) o kernels CUDA especificos para GPU. En el path GPU, se usa el kernel <code>vectorized_layer_norm_kernel</code> que procesa las muestras en paralelo, cada fila (muestra) a cargo de un bloque de hilos. La fusion con <code>weight * x_hat + bias</code> ocurre en el mismo kernel, evitando lecturas intermedias a memoria global.</p>
 <p>Internamente PyTorch no guarda estadisticas corriendo (a diferencia de BatchNorm). No hay <code>running_mean</code>, no hay <code>running_var</code>, no hay diferencia entre modo <code>train()</code> y <code>eval()</code> para esta capa. Esto es <strong>por diseno</strong> y es la razon por la que LayerNorm funciona identico con batch_size=1 o batch_size=512.</p>
 <h2>3. <code>torch.nn.LayerNorm</code>: Uso Directo y Casos de Control Fino</h2>
 <p>El uso directo:</p>
@@ -179,7 +179,7 @@ y = ln(x)                      # misma forma (32, 128, 768)</code></pre>
 <p>Cuando conviene el control fino:</p>
 <ul>
   <li><strong>Shape arbitrario</strong>: <code>normalized_shape</code> puede ser una tupla para normalizar sobre multiples dimensiones. Por ejemplo, en vision con tensores <code>(N, C, H, W)</code>, <code>nn.LayerNorm([C, H, W])</code> normaliza sobre todas las features espaciales y de canal de cada imagen individual.</li>
-  <li><strong>Sin parametros aprendibles</strong>: <code>nn.LayerNorm(hidden, elementwise_affine=False)</code> cuando queres un reescalado puro sin capacidad de aprendizaje adicional (util en algunas cabezas de discriminador de GAN o en normalizacion fija antes de cuantizacion).</li>
+  <li><strong>Sin parametros aprendibles</strong>: <code>nn.LayerNorm(hidden, elementwise_affine=False)</code> cuando queres un reescalado puro sin capacidad de aprendizaje adicional (sin <code>weight</code> ni <code>bias</code> que entrenar).</li>
   <li><strong>Epsilon custom</strong>: en modelos muy pequenos o cuantizados, $1e-5$ puede ser muy pequeno y causar instability. Sube a $1e-3$ si ves NaN.</li>
 </ul>
 <pre><code class="language-python"># Vision: normalizar sobre canales y spatial dims
@@ -187,7 +187,7 @@ ln_vision = nn.LayerNorm([512, 8, 8])  # para feature maps (N, 512, 8, 8)
 img_feat = torch.randn(8, 512, 8, 8)
 out = ln_vision(img_feat)  # shape (8, 512, 8, 8), normalizado por imagen
 
-# Sin parametros aprendibles (recomendado antes de cuantizacion INT8)
+# Sin parametros aprendibles (normalizacion pura, sin weight ni bias)
 ln_simple = nn.LayerNorm(768, elementwise_affine=False)</code></pre>
 <h2>4. Implementacion Production-Ready: <code>MonitoredLayerNorm</code></h2>
 <p>En serving, una de las pesadillas es el drift distribucional silencioso: tu LayerNorm no lanza excepciones, no rompe shapes, pero las estadisticas $\mu$ y $\sigma$ por muestra se van corriendo a valores extranos cuando los inputs cambian (nuevo dominio de texto, nueva camara con distinta iluminacion). Lo que te dejo abajo es un wrapper que <strong>registra</strong> esas estadisticas en cada forward, te las expone para monitoreo y falla ruidosamente si algo se sale de rango.</p>
@@ -198,6 +198,9 @@ import math
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Iterable, Protocol, runtime_checkable
+
+import torch
+import torch.nn as nn
 
 
 class NormMode(str, Enum):
@@ -222,9 +225,9 @@ class NormStatistics:
 
 @dataclass(slots=True)
 class DriftThresholds:
-    max_abs_mean: float = 5.0       # si la media post-norm supera esto, alerta
+    max_abs_mean: float = 5.0       # si la media de la entrada supera esto, alerta
     max_std_ratio: float = 3.0      # std de std &gt; max_std_ratio * std_inicial
-    min_std_floor: float = 1e-3     # std colapsado, posible NaN incoming</code></pre>
+    min_std_floor: float = 1e-3     # std de entrada colapsado, posible NaN incoming</code></pre>
 <p><code>slots=True</code> evita el <code>__dict__</code> por instancia (memoria en serving). El <code>Protocol</code> con <code>@runtime_checkable</code> te permite mockear en tests sin herencia.</p>
 <h3>4.2 El motor principal</h3>
 <pre><code class="language-python">class MonitoredLayerNorm(nn.Module):
@@ -302,13 +305,16 @@ class DriftThresholds:
         return y
 
     def _capture_drift_signals(self, x_in: torch.Tensor, y_out: torch.Tensor) -&gt; None:
-        # Computa media y std por feature sobre el batch, las acumula via EMA
-        feat_dims = tuple(range(y_out.dim() - len(self.inner.normalized_shape)
+        # Computa media y std por feature de la ENTRADA (la salida de LayerNorm
+        # tiene media 0 y varianza 1 por muestra, asi que no revela drift),
+        # y las acumula via EMA
+        x_det = x_in.detach()
+        feat_dims = tuple(range(x_det.dim() - len(self.inner.normalized_shape)
                                 if self.mode != NormMode.RMS_ONLY
-                                else y_out.dim() - len(self.weight.shape),
-                                y_out.dim()))
-        batch_mean = y_out.mean(dim=batch_dims_excluding_feat(y_out, feat_dims))
-        batch_std = y_out.std(dim=batch_dims_excluding_feat(y_out, feat_dims), unbiased=False)
+                                else x_det.dim() - len(self.weight.shape),
+                                x_det.dim()))
+        batch_mean = x_det.mean(dim=batch_dims_excluding_feat(x_det, feat_dims))
+        batch_std = x_det.std(dim=batch_dims_excluding_feat(x_det, feat_dims), unbiased=False)
 
         n_new = x_in.shape[0]
         n_old = int(self._samples_seen.item())
@@ -317,7 +323,7 @@ class DriftThresholds:
         self._running_std = (1 - alpha) * self._running_std + alpha * batch_std
         self._samples_seen += n_new
 
-        # Drift: distancia L2 de la media acumulada contra cero
+        # Drift: maximo |media acumulada| de la entrada (esperada ~0 si la entrada esta estandarizada)
         drift = float(self._running_mean.abs().max().item())
         self._last_stats = NormStatistics(
             mean_per_feature=self._running_mean.detach().clone(),
@@ -326,7 +332,7 @@ class DriftThresholds:
             drift_score=drift,
         )
 
-        # Validacion: dispara si las estadisticas post-norm se van a la mierda
+        # Validacion: dispara si las estadisticas de entrada se van a la mierda
         if drift &gt; self.thresholds.max_abs_mean:
             import logging
             logging.getLogger(__name__).warning(
@@ -378,7 +384,7 @@ def batch_dims_excluding_feat(t: torch.Tensor, feat_dims: tuple[int, ...]) -&gt;
             "drift_score": stats.drift_score,
         }</code></pre>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
-<h3>5.1 Pre-LN Transformer block (el patron que usa GPT, BERT, LLaMA)</h3>
+<h3>5.1 Pre-LN Transformer block (el patron de GPT-2/GPT-3 y LLaMA; BERT original es Post-LN)</h3>
 <pre><code class="language-python">import torch
 import torch.nn as nn
 
@@ -397,7 +403,8 @@ class TransformerBlock(nn.Module):
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -&gt; torch.Tensor:
         # Pre-LN: normalizar ANTES de la subcapa, conexion residual limpia
-        attn_out, _ = self.attn(self.ln1(x), self.ln1(x), self.ln1(x), attn_mask=mask)
+        h = self.ln1(x)
+        attn_out, _ = self.attn(h, h, h, attn_mask=mask)
         x = x + attn_out
         x = x + self.ffn(self.ln2(x))
         return x
@@ -407,18 +414,22 @@ x = torch.randn(2, 64, 512)
 y = block(x)
 print(f"Input mean:  {x.mean():.6f}, std: {x.std():.6f}")
 print(f"Output mean: {y.mean():.6f}, std: {y.std():.6f}")
-# Esperado: ambos ~0 y ~1 por la normalizacion antes de cada subcapa.</code></pre>
+# Ojo: en Pre-LN solo se normaliza la ENTRADA de cada subcapa; el residual
+# (x + subcapas) no. La std de la salida sera algo mayor que 1, no exactamente 1.</code></pre>
 <h3>5.2 RMSNorm para inferencia cuantizada</h3>
-<pre><code class="language-python"># Verificacion manual RMSNorm: x = [3.0, 4.0], eps=0, gamma=[1,1]
+<pre><code class="language-python"># Verificacion manual RMSNorm: x = [3.0, 4.0], eps~0, gamma=[1,1]
 # RMS = sqrt((9 + 16) / 2) = sqrt(12.5) = 3.5355
 # y = [3.0/3.5355, 4.0/3.5355] = [0.8485, 1.1314]
-ln = MonitoredLayerNorm(2, eps=0.0, mode=NormMode.RMS_ONLY, capture_stats=False)
+# (eps=0.0 lo rechaza MonitoredLayerNorm; 1e-12 no cambia los 4 decimales)
+ln = MonitoredLayerNorm(2, eps=1e-12, mode=NormMode.RMS_ONLY, capture_stats=False)
 x = torch.tensor([[3.0, 4.0]])
 y = ln(x)
 print(f"RMSNorm output: {y}")  # Esperado: tensor([[0.8485, 1.1314]])</code></pre>
 <h3>5.3 Drift detection en serving</h3>
 <pre><code class="language-python"># Simulacion: primeras 100 muestras "normales", siguientes 100 con drift
-ln_monitored = MonitoredLayerNorm(4, capture_stats=True)
+ln_monitored = MonitoredLayerNorm(
+    4, thresholds=DriftThresholds(max_abs_mean=3.0), capture_stats=True
+)
 
 normal_batch = torch.randn(100, 4)
 _ = ln_monitored(normal_batch)
@@ -429,18 +440,18 @@ print(NormHealthChecker.check(ln_monitored))
 drifted_batch = torch.randn(100, 4) + 10.0
 _ = ln_monitored(drifted_batch)
 print(NormHealthChecker.check(ln_monitored))
-# Esperado: healthy=False, reason='mean desviado'
+# Esperado: healthy=False, issues=['mean desviado: ...'] (media de entrada ~5 tras el EMA)
 # El log de warning se dispara automaticamente en forward.</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Bug 1: <code>normalized_shape</code> no coincide con la ultima dimension real</h3>
-<p>Sintoma: el modelo entrena sin errores pero el loss no baja. Las predicciones son casi constantes.</p>
-<pre><code class="language-python"># MAL: shape mismatch silencioso si la ultima dim es 768 y pasas 512
+<p>Sintoma: <code>RuntimeError</code> en el primer forward: <code>Given normalized_shape=[512], expected input with shape [*, 512], but got input of size[8, 128, 768]</code>.</p>
+<pre><code class="language-python"># MAL: la ultima dim es 768 y pasas 512
 ln_wrong = nn.LayerNorm(512)
 x = torch.randn(8, 128, 768)  # embedding de 768, no 512
 try:
     y = ln_wrong(x)
 except RuntimeError as e:
-    print(e)  # normalized_shape=(512,) pero input ultima dim=768</code></pre>
+    print(e)  # Given normalized_shape=[512], expected input with shape [*, 512], ...</code></pre>
 <p><strong>Deteccion</strong>: en el <code>forward</code>, agrega <code>assert x.shape[-1] == ln.normalized_shape[-1]</code> durante desarrollo. En produccion, el error de shape de PyTorch aparece inmediato en el primer forward si las dimensiones no calzan.</p>
 <p><strong>Soluciones</strong>:</p>
 <ol>
@@ -449,7 +460,7 @@ except RuntimeError as e:
   <li>Si la dimension es variable (ej. modelos con LoRA), valida en <code>forward</code>.</li>
 </ol>
 <h3>Bug 2: Olvidaste que LayerNorm por defecto NO es RMSNorm</h3>
-<p>Sintoma: tu replica de LLaMA diverge porque la inicializacion de los pesos del FFN asume el comportamiento de RMSNorm (sin bias, sin mean centering). Los logs muestran <code>loss=NaN</code> despues de 200 steps.</p>
+<p>Sintoma: tu replica de LLaMA diverge porque la inicializacion de los pesos del FFN asume el comportamiento de RMSNorm (sin bias, sin mean centering). Ademas, los pesos pre-entrenados no cargan limpio: <code>nn.LayerNorm</code> tiene <code>bias</code> y RMSNorm no.</p>
 <pre><code class="language-python"># MAL: nn.LayerNorm hace mean centering, LLaMA usa RMSNorm
 class LlamaBlockWrong(nn.Module):
     def __init__(self, d: int) -&gt; None:
@@ -469,8 +480,8 @@ class LlamaBlockRight(nn.Module):
   <li>Para GPT-2 / BERT / ViT original, usa LayerNorm estandar con bias.</li>
 </ol>
 <h3>Bug 3: Aplicar LayerNorm dos veces seguidas</h3>
-<p>Sintoma: el modelo "casi" entrena pero el gradiente es extranamente bajo en las primeras capas. Activaciones con varianza $1e-6$ cuando deberian ser $1.0$.</p>
-<p><strong>Deteccion numerica</strong>: instrumenta un hook en <code>forward_pre_hook</code> y loguea la std de la entrada vs la std de la salida. Si la salida tiene std << 1, sospeche normalizacion doble.</p>
+<p>Sintoma: el modelo entrena igual o peor que el baseline y el perfil muestra mas kernels de normalizacion de los esperados. Normalizar dos veces seguidas es redundante: con $\gamma=1$ y $\beta=0$, $\text{LN}(\text{LN}(x)) \approx \text{LN}(x)$; solo agrega costo y parametros.</p>
+<p><strong>Deteccion numerica</strong>: cuenta las capas <code>nn.LayerNorm</code> por bloque (en Pre-LN esperas una por subcapa) y, con un <code>forward_pre_hook</code>, loguea la std de la entrada de cada LN: si ya llega con media 0 y std ~1 sin pasar por ninguna capa que la altere, esa normalizacion sobra.</p>
 <pre><code class="language-python"># MAL
 class BadBlock(nn.Module):
     def __init__(self, d: int) -&gt; None:
@@ -493,12 +504,13 @@ class GoodBlock(nn.Module):
 <ol>
   <li>Sigue Pre-LN o Post-LN de manera consistente, no mezcles.</li>
   <li>En Pre-LN, solo normalizas la entrada de cada subcapa, el residual propaga sin tocar.</li>
-  <li>Si ves gradientes vanishing en las primeras capas, probablemente estas normalizando en exceso.</li>
+  <li>Si ves normalizaciones apiladas sin una subcapa entre ellas, quita la sobrante antes de culpar al optimizador.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>7.1 Fused LayerNorm via <code>torch.compile</code></h3>
-<p>Ganas entre 10% y 25% de throughput en serving cuando el modelo es dominado por LayerNorm (transformers pequenos, modelos de audio). Sacrificas: tracing mas complejo, primera inferencia 5-10x mas lenta por compilacion.</p>
+<p>Puedes ganar throughput en serving cuando el modelo es dominado por LayerNorm (transformers pequenos, modelos de audio); el orden de magnitud depende del modelo y del hardware, asi que mide. Sacrificas: tracing mas complejo y una primera inferencia bastante mas lenta por la compilacion.</p>
 <pre><code class="language-python">import torch
+import torch.nn as nn
 
 ln = nn.LayerNorm(768).cuda().eval()
 ln_compiled = torch.compile(ln, mode="reduce-overhead", fullgraph=True)
@@ -516,7 +528,7 @@ y = ln_compiled(x)</code></pre>
 # En lugar de self.inner(x), en inference puro:
 y = F.layer_norm(x, normalized_shape=self.inner.normalized_shape,
                  weight=self.inner.weight, bias=self.inner.bias, eps=self.inner.eps)</code></pre>
-<p>Sacrificas: legibilidad, hooks automatiques, integracion con <code>state_dict</code>. Solo recomendado en paths criticos de latencia, no en el path principal.</p>
+<p>Sacrificas: legibilidad, hooks automaticos, integracion con <code>state_dict</code>. Solo recomendado en paths criticos de latencia, no en el path principal.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Si dominas LayerNorm de verdad:</p>
 <ul>

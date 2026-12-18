@@ -140,8 +140,8 @@ nav {
 </ul>
 <p>Eso, parle, es una CNN. Sin más misterio que esa idea multiplicada por capas.</p>
 <h3>1.2 La matematica formal completa</h3>
-<p>Aunque la documentación lo llama "convolution 2D", PyTorch (como casi todo el deep learning) implementa <strong>cross-correlation</strong>: el kernel se voltea conceptualmente pero no físicamente. La operación central es:</p>
-$$Y_{n, c_{out}, i, j} = b_{c_{out}} + \sum_{c_{in}=0}^{C_{in}/g - 1} \sum_{m=0}^{k_h-1} \sum_{n'=0}^{k_w-1} W_{c_{out}, c_{in}, m, n'} \cdot X_{n, c_{in} + c_{in}\,\text{grupo},\ s_h i + m,\ s_w j + n'}$$
+<p>Aunque la documentación lo llama "convolution 2D", PyTorch (como casi todo el deep learning) implementa <strong>cross-correlation</strong>: el kernel NO se voltea, a diferencia de la convolución matemática. La operación central es:</p>
+$$Y_{n, c_{out}, i, j} = b_{c_{out}} + \sum_{c_{in}=0}^{C_{in}/g - 1} \sum_{m=0}^{k_h-1} \sum_{n'=0}^{k_w-1} W_{c_{out}, c_{in}, m, n'} \cdot X_{n,\ \lfloor c_{out} g / C_{out} \rfloor (C_{in}/g) + c_{in},\ s_h i + m,\ s_w j + n'}$$
 <p>Donde:</p>
 <ul>
   <li>$X \in \mathbb{R}^{N \times C_{in} \times H_{in} \times W_{in}}$ es el batch de entrada (orden NCHW).</li>
@@ -161,7 +161,7 @@ $$\text{FLOPs} = 2 \cdot \frac{C_{out}}{g} \cdot H_{out} \cdot W_{out} \cdot C_{
 $$\text{rf}_{L} = 1 + \sum_{l=1}^{L} (k_l - 1) \cdot j_{l-1}$$
 <p>Para $L$ capas de $3 \times 3$ con stride 1 (caso clásico): $\text{rf}_L = 1 + 2L$. Con 8 capas, $\text{rf} = 17$. Con 16 capas, $\text{rf} = 33$. Por eso el modelo del ejemplo fallaba: 8 capas estratificadas no ven un surco de 70 pixeles, ni por accidente.</p>
 <h2>2. Como <code>torch.nn.Conv2d</code> resuelve esto por vos</h2>
-<p>Por debajo, cuDNN convierte la convolución en una multiplicación densa (GEMM) usando <code>im2col</code>:</p>
+<p>Por debajo, una de las rutas de cuDNN convierte la convolución en una multiplicación densa (GEMM) usando <code>im2col</code>:</p>
 <ol>
   <li><strong>Padding</strong>: se rellena $X$ con ceros hasta $H' = H_{in} + 2p_h$, $W' = W_{in} + 2p_w$.</li>
   <li><strong>im2col</strong>: para cada posición de salida $(i, j)$ se extrae el patch $C_{in} \times k_h \times k_w$ y se apila como columna. Resultado: una matriz</li>
@@ -424,7 +424,7 @@ def receptive_field_audit(
 )
 
 audit = ConvAudit(
-    [(f"conv{i+1}", m) for i, m in enumerate(net if isinstance(net, nn.Sequential) else [m for m in net])],
+    [(f"conv{i+1}", m) for i, m in enumerate(m for m in net if isinstance(m, nn.Conv2d))],
     input_shape=Shape2D(512, 512),
 )
 print(audit.summary())</code></pre>
@@ -460,17 +460,19 @@ print(f"reduccion: {(1 - 8768/73856) * 100:.1f}%")    # ~88.1%</code></pre>
     nn.Conv2d(256, 256, kernel_size=3, padding=1), # 8 -&gt; 8,   rf 32
 )
 audit_cifar = ConvAudit(
-    [(f"conv{i+1}", m) for i, m in enumerate(classifier if isinstance(classifier, nn.Sequential) else [m for m in classifier])],
+    [(f"conv{i+1}", m) for i, m in enumerate(m for m in classifier if isinstance(m, nn.Conv2d))],
     Shape2D(32, 32),
 )
 print(audit_cifar.summary())
-# receptive field final = 32 px  -&gt; cubre toda la imagen (32x32)</code></pre>
+# A mano, contando los dos MaxPool2d (cada uno suma (k-1)*j y duplica j): rf = 32 px,
+# cubre toda la imagen (32x32). Ojo: ConvAudit solo modela Conv2d y ignora los pools,
+# asi que su summary() reportaria rf = 13 y shapes sin reducir.</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <p><strong>Bug 1 — Padding mal copiado de un paper</strong>:</p>
 <pre><code class="language-python"># Input esperado: torch.Size([1, 3, 224, 224])
 # Objetivo del paper: stride 2 a 112x112 manteniendo dimensiones divisibles
 m = nn.Sequential(
-    nn.Conv2d(3, 64, kernel_size=7, stride=2, padding=3),  # OK: out = (224+6-12)//2 + 1 = 112
+    nn.Conv2d(3, 64, kernel_size=7, stride=2, padding=3),  # OK: out = (224+6-6-1)//2 + 1 = 112
     nn.Conv2d(64, 64, kernel_size=3, stride=2, padding=1),
     nn.Conv2d(64, 64, kernel_size=3, stride=1, padding=1),
 )
@@ -481,8 +483,8 @@ print(conv2d_output_shape(112, 112, kernel_size=3, stride=2, padding=1, dilation
 print(conv2d_output_shape(112, 112, kernel_size=5, stride=2, padding=3, dilation=1))
 # Shape2D(height=57, width=57) -&gt; off-by-one que rompe la cabeza del modelo
 
-# Detección: el summary() de ConvAudit grita si los shapes intermedios no son divisibles
-# por 2 cuando vienen strides esperados por un backbone preentrenado.</code></pre>
+# Detección: el summary() de ConvAudit muestra los shapes intermedios; compará contra
+# los que espera el backbone preentrenado (56x56, no 57x57).</code></pre>
 <p><strong>Bug 2 — Receptive field insuficiente</strong>:</p>
 <pre><code class="language-python">rf, target = receptive_field_audit(
     ConvAudit([(f"conv{i+1}", nn.Conv2d(32, 32, 3, padding=1)) for i in range(8)],
@@ -493,29 +495,29 @@ assert rf &gt;= target, (
     f"Receptive field {rf} &lt; target {target}. Subsample or use dilated convs."
 )
 # AssertionError: Receptive field 17 &lt; target 60. Subsample or use dilated convs.</code></pre>
-<p><strong>Bug 3 — <code>groups</code> mal puesto y canales en cero</strong>:</p>
-<pre><code class="language-python"># Esto compila y forward pasa, pero el gradiente se anula para canales del grupo equivocado:
-broken = nn.Conv2d(64, 64, kernel_size=3, padding=1, groups=8)  # 64 % 8 == 0, OK
-# Pero:
-broken_bad = nn.Conv2d(64, 32, kernel_size=3, padding=1, groups=8)
-# RuntimeError: in_channels=64, out_channels=32, groups=8 -&gt; 64 % 8 == 0 y 32 % 8 == 0 OK...
-# Pero (in/g) = 8 debe dividir exactamente cada canal del feature map...
-# Detectado al instante con assert_first_layer_matches_input + chequeo manual:
-assert broken_bad.in_channels / broken_bad.groups == broken_bad.in_channels // broken_bad.groups
-# Si quisieras depthwise puro: groups debe ser IGUAL a in_channels (y out_channels igual).</code></pre>
+<p><strong>Bug 3 — <code>groups</code> que no divide los canales</strong>:</p>
+<pre><code class="language-python"># groups debe dividir EXACTAMENTE a in_channels y a out_channels:
+try:
+    nn.Conv2d(64, 30, kernel_size=3, padding=1, groups=8)
+except ValueError as e:
+    print(e)  # out_channels must be divisible by groups
+# 64 -&gt; 32 con groups=8 es valido: cada grupo ve 8 canales de entrada y produce 4 de salida
+ok = nn.Conv2d(64, 32, kernel_size=3, padding=1, groups=8)
+assert ok.weight.shape == (32, 8, 3, 3)  # (C_out, C_in/g, k, k)
+# Depthwise puro: groups == in_channels (y out_channels multiplo de in_channels).</code></pre>
 <p><strong>Bug 4 — Memoria de activaciones explotando</strong>:</p>
 <pre><code class="language-python"># Para un batch de 32 sobre 224x224, una sola capa intermedia:
 spec = ConvSpec("mid", 256, 512, 3, 1, 1, 1, 1, True)
 memory_mb = (32 * 512 * 224 * 224 * 4) / (1024 ** 2)  # fp32
-# -&gt; 3214.8 MB solo para esa capa. Con eso y una sola V100 de 16 GB ya estás muerto.
+# -&gt; 3136 MB (~3.1 GB) solo para la salida de esa capa. Apilando varias asi (y guardandolas para el backward), una V100 de 16 GB se llena rapido.
 # Fix: gradient checkpointing, AMP, o channel-last + fp16.</code></pre>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>Optimización 1 — <code>channels_last</code> + <code>cudnn.benchmark</code></strong>:</p>
 <pre><code class="language-python">torch.backends.cudnn.benchmark = True
 model = model.to(memory_format=torch.channels_last)
 inputs = inputs.to(memory_format=torch.channels_last)
-# Trade-off: ~10-30% mas rendimiento en conv 3x3 sobre Volta+,
-# ~5% menos en MobileNet/EfficientNet donde la conv es depthwise.
+# Trade-off: suele mejorar conv 3x3 sobre Volta+ con Tensor Cores (depende del modelo: mide);
+# puede rendir igual o peor en MobileNet/EfficientNet, donde la conv es depthwise.
 # No aplicar a modelos con cambios dinamicos de shape: benchmark recalcula.</code></pre>
 <p><strong>Optimización 2 — TF32 + AMP</strong>:</p>
 <pre><code class="language-python">torch.backends.cuda.matmul.allow_tf32 = True
@@ -528,15 +530,15 @@ loss = criterion(y, target)
 scaler.scale(loss).backward()
 scaler.step(opt)
 scaler.update()
-# Trade-off: ~1.5-2x speedup, calibrar thresholds si la loss explota en fp16.
-# Si las clases son severamente desbalanceadas, probar bfloat16 en lugar de fp16.</code></pre>
+# Trade-off: speedup tipico en GPUs con Tensor Cores (depende del modelo: mide).
+# Si ves overflow o NaN en fp16, prueba bfloat16 (mismo rango que fp32, menos precision).</code></pre>
 <p><strong>Optimización 3 — Convolución agrupada estructural como pruning</strong>:</p>
-<p>Usar <code>groups > 1</code> divide FLOPs linealmente. <code>groups=in_channels</code> da depthwise (mobile). Para pruning: re-entrenar con <code>groups=in_channels/2</code> te da 2× speedup inmediato en inferencia sin perder tanto accuracy como unstructured pruning. No es magia, pero bate unstructured a la misma sparsity ratio en hardware real.</p>
+<p>Usar <code>groups > 1</code> divide FLOPs linealmente. <code>groups=in_channels</code> da depthwise (mobile). Para pruning estructural: re-entrenar con <code>groups=2</code> divide a la mitad los FLOPs y los parámetros de esa capa, y a diferencia del unstructured pruning (que rara vez acelera en hardware real) el ahorro se nota en inferencia, aunque pierdes algo de accuracy. No es magia: hay que re-entrenar y medir.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong>El receptive field es tu verdadero campo de visión</strong>: si el objeto más chico que querés detectar no entra entero en él, el modelo converge a ilusiones estadísticas. Eso valida en CI y rompe en la planta.</li>
-  <li><strong>El conteo de parámetros y FLOPs no es decorativo</strong>: define Latency, throughput en GPU y si cabe en el edge. Una capa con $C_{out}=512$ y $C_{in}=512$ con kernel $3 \times 3$ son 2.36M parámetros y ~2.4 GFLOPs por imagen 224×224. Multiplica por batch y mira qué pasa con tu presupuesto.</li>
-  <li><strong><code>groups</code> no es un parámetro "raro", es una palanca de eficiencia</strong>: depthwise + pointwise te baja MobileNet 8.7× parámetros vs full conv con la misma capacidad. Lo que se gana en disco se traduce directo en latencia.</li>
+  <li><strong>El conteo de parámetros y FLOPs no es decorativo</strong>: define Latency, throughput en GPU y si cabe en el edge. Una capa con $C_{out}=512$ y $C_{in}=512$ con kernel $3 \times 3$ son 2.36M parámetros y ~237 GFLOPs por imagen si el mapa sigue en 224×224. Multiplica por batch y mira qué pasa con tu presupuesto.</li>
+  <li><strong><code>groups</code> no es un parámetro "raro", es una palanca de eficiencia</strong>: depthwise + pointwise reduce los parámetros de la capa ~8-9× vs una conv 3×3 completa (64→128: 73,856 vs 8,768, o sea 8.4×). Lo que se gana en disco no siempre se traduce directo en latencia (depthwise suele ser memory-bound): mide.</li>
   <li><strong>El shape del output es algebra, no intuición</strong>: si tu pipeline hace skip connections o upsampling, una sola capa con padding mal copiado revienta la convergencia silenciosamente. <code>ConvAudit.summary()</code> lo cazaba en un log.</li>
   <li><strong>El código de este artículo es el mismo que corre en los modelos que mantengo en producción</strong>, no pseudocódigo. Si lo corrés en una imagen dummy tiene que imprimir lo mismo que acá.</li>
 </ul>

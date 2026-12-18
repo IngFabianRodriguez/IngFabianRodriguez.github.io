@@ -126,7 +126,7 @@ nav {
 <p>Tengo una red profunda para deteccion de anomalias en series temporales. 18 capas densas, sigmoid al final, binary cross-entropy. La primera decena de epochs pintaba bien: loss bajando, val_loss bajando, todo el cuento. Al epoch 53 el val_loss empezo a oscilar como loco y al 71 se fue al carajo. Empece a meterle todas las recetas clasicas: bajarle learning rate, agregar gradient clipping, cambiar optimizer, descartar capas. Nada.</p>
 <p>Un junior con mas humildad que yo (yo estaba enfermo de orgullo) sugirio meter Batch Normalization entre las capas densas. "eso normaliza las activaciones, evita internal covariate shift". Lo meti. Magia absoluta. Convergio en 30 epochs a un loss que jamas habia visto.</p>
 <p>Luego en produccion paso lo opuesto: las inferencias daban valores erraticos en ciertos segmentos del dia. El culpable ya lo habran adivinado. El modelo habia quedado con model.train() por defecto en el script de inferencia. Batch Norm estaba usando estadisticas del batch en lugar de las running stats. Cascada de bugs.</p>
-<p>De ahi sale este articulo. BatchNorm no es una caja negra que se mete "porque si funciona". Si no entiendes la matematica y los modos 	rain() / eval(), te va a morder exactamente donde mas te duele: en produccion, un viernes a las 5pm.</p>
+<p>De ahi sale este articulo. BatchNorm no es una caja negra que se mete "porque si funciona". Si no entiendes la matematica y los modos <code>train()</code> / <code>eval()</code>, te va a morder exactamente donde mas te duele: en produccion, un viernes a las 5pm.</p>
 <h2>1. Que es Batch Normalization? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana: El calentamiento del equipo antes del partido</h3>
 <p>Mira, imagina un equipo de futbol profesional. Cada jugador llega a la concentracion el dia del partido con una condicion fisica completamente distinta. El arquero viene de un entrenamiento liviano, esta al 95%. El lateral derecho termino un partido completo entre semana, esta al 65%. El delantero nuevo llega de una pretemporada con otra intensidad, esta al 110% (desgastado de mas). El mediocampista viene de una lesion, esta al 50%.</p>
@@ -190,7 +190,7 @@ nav {
 <p>$$y_i = \gamma \, \hat{x}_i + \beta$$</p>
 <p>donde $\gamma \in \mathbb{R}^C$ y $\beta \in \mathbb{R}^C$ son vectores del mismo tamano que el numero de features (canales). Inicialmente $\gamma = 1$ y $\beta = 0$, asi que al principio $y_i = \hat{x}_i$ exactamente. Pero durante el entrenamiento, el optimizador aprende a usar $\gamma$ y $\beta$ para decidir que tan fuerte quiere la normalizacion por feature, y si quiere desplazar la distribucion resultante.</p>
 <p>Dato clave: si el optimizador aprendiera $\gamma = \sqrt{\sigma^2_{\mathcal{B}}}$ y $\beta = \mu_{\mathcal{B}}$, entonces $y_i = x_i$ exactamente. Es decir, la red tiene el poder optimo de <strong>aprender a no normalizar</strong> si eso le conviene. Esto responde a la critica clasica de que BatchNorm "elimina poder expresivo": no lo elimina, le da un knob para recuperarlo via gradiente.</p>
-<p><strong>El truco del inference: running statistics.</strong> Durante entrenamiento usamos $\mu_{\mathcal{B}}$ y $\sigma^2_{\mathcal{B}}$ del batch actual. En inferencia no hay batch fijo, llega una observacion a la vez. PyTorch mantiene dos buffers unning_mean y unning_var, actualizados con un suavizado exponencial de momentum $\alpha \in [0, 1]$ (default 0.1), donde el batch actual aporta $\alpha \cdot$ y la estadistica previa aporta $(1 - \alpha) \cdot$:</p>
+<p><strong>El truco del inference: running statistics.</strong> Durante entrenamiento usamos $\mu_{\mathcal{B}}$ y $\sigma^2_{\mathcal{B}}$ del batch actual. En inferencia no hay batch fijo, llega una observacion a la vez. PyTorch mantiene dos buffers, <code>running_mean</code> y <code>running_var</code>, actualizados con un suavizado exponencial de momentum $\alpha \in [0, 1]$ (default 0.1), donde el batch actual aporta $\alpha$ y la estadistica previa aporta $(1 - \alpha)$:</p>
 <p>$$\mu_{\text{running}} \leftarrow (1 - \alpha) \cdot \mu_{\text{running}} + \alpha \cdot \mu_{\mathcal{B}}$$</p>
 <p>Analogamente para $\sigma^2_{\text{running}}$. Asi $\alpha = 0.1$ significa que cada batch nuevo aporta 10% a la estadistica acumulada y el 90% previo se preserva.</p>
 <h2>2. Como <code>torch.nn.BatchNorm1d</code> resuelve esto por vos</h2>
@@ -207,6 +207,8 @@ nav {
             var_B = x.var(dim=0, unbiased=False)
         
         # Actualizar running stats con suavizado
+        # (OJO: PyTorch actualiza running_var con la varianza INSESGADA,
+        #  var_B * n/(n-1) con n = N o N*L; para normalizar usa la sesgada)
         self.running_mean.mul_(1 - momentum).add_(mu_B, alpha=momentum)
         self.running_var.mul_(1 - momentum).add_(var_B, alpha=momentum)
         mu_use, var_use = mu_B, var_B
@@ -233,10 +235,10 @@ nav {
   <li><strong>In-place update en training.</strong> Los buffers <code>running_mean</code> y <code>running_var</code> se mutan in-place con <code>.mul_().add_()</code>. Si tienes un pipeline con forward intermedios y luego backward, asegurate de no trackear gradientes en estos buffers (por defecto PyTorch no lo hace, pero cuidado con <code>torch.no_grad()</code> mal puesto).</li>
 </ol>
 <ol>
-  <li><strong><code>unbiased=False</code> por default.</strong> PyTorch divide entre $m$, no $m-1$. Esto importa cuando el batch es muy pequeno porque la diferencia es grande. Si comparas contra <code>np.var(..., ddof=1)</code> tienes que saberlo.</li>
+  <li><strong><code>unbiased=False</code> por default.</strong> PyTorch divide entre $m$, no $m-1$. Esto importa cuando el batch es muy pequeno porque la diferencia es grande. Si comparas contra <code>np.var(..., ddof=1)</code> tienes que saberlo. La excepcion: <code>running_var</code> se actualiza con la varianza insesgada (divide entre $n-1$), no con la que se usa para normalizar.</li>
 </ol>
 <ol>
-  <li><strong>Affine opcional.</strong> Con <code>affine=False</code>, no se aprenden $\gamma$ ni $\beta$. Util en transfer learning donde quieres congelar la estadistica de la capa pre-entrenada.</li>
+  <li><strong>Affine opcional.</strong> Con <code>affine=False</code>, no se aprenden $\gamma$ ni $\beta$. Util cuando no quieres parametros extra que entrenar; para congelar la estadistica de una capa pre-entrenada pon esa capa en <code>eval()</code>.</li>
 </ol>
 <h2>3. <code>torch.nn.BatchNorm1d</code>: Uso Directo y Casos de Control Fino</h2>
 <p>El caso de uso directo es simple:</p>
@@ -257,7 +259,7 @@ assert y3d.shape == (16, 64, 128)</code></pre>
 <p>Pero hay cuatro escenarios donde quieres control fino:</p>
 <p><strong>Escenario A</strong>: inferencia no determinista porque cada llamada a <code>predict()</code> recibe un batch con estadisticas distintas. Resultado: predicciones distintas entre llamadas al mismo input. Esto pasa cuando olvidas <code>model.eval()</code>.</p>
 <p><strong>Escenario B</strong>: pequenos datasets donde el running stats se desbalancea por domain shift. Aqui te conviene <code>momentum</code> mas alto (ej. 0.5) para que el batch actual tenga mas peso en la estadistica acumulada.</p>
-<p><strong>Escenario C</strong>: transfer learning donde no quieres que la normalizacion de las capas pre-entrenadas se actualice con tus datos nuevos. Combinacion: <code>track_running_stats=False</code> y <code>affine=False</code>, o congelar <code>bn.weight.requires_grad = False</code>.</p>
+<p><strong>Escenario C</strong>: transfer learning donde no quieres que la normalizacion de las capas pre-entrenadas se actualice con tus datos nuevos. Combinacion: poner esas capas en <code>eval()</code> (usan las running stats pre-entrenadas y no las actualizan) y congelar <code>bn.weight.requires_grad = False</code> y <code>bn.bias.requires_grad = False</code>.</p>
 <p><strong>Escenario D</strong>: debugging donde quieres ver exactamente que estadisticas se estan calculando. <code>track_running_stats=False</code> fuerza recalculo en cada forward, lo cual aisla el problema de entrenamiento vs produccion.</p>
 <pre><code class="language-python"># Pure normalize mode, util para debugging o fine-grained
 bn_debug = nn.BatchNorm1d(
@@ -343,12 +345,10 @@ class BatchNormAuditor:
 
         def make_hook(layer_name: str, bn: nn.BatchNorm1d) -&gt; callable:
             def hook(module, inp, out):
-                # Forzar modo coherente con la auditoria
-                if mode == NormMode.TRAIN:
-                    module.train()
-                else:
-                    module.eval()
-
+                # El modo ya se fijo antes del forward (ver audit abajo).
+                # En TRAIN el forward ya actualizo las running stats antes de
+                # medir el drift; para compararlas contra las de entrenamiento
+                # audita en modo EVAL.
                 inp_tensor = inp[0]
                 dims = [0, 2] if inp_tensor.ndim == 3 else [0]
                 batch_mean = inp_tensor.mean(dim=dims).detach()
@@ -406,7 +406,9 @@ class BatchNormAuditor:
                 ))
             return hook
 
+        prev_modes = [bn.training for _, bn in self._layers]
         for name, bn in self._layers:
+            bn.train(mode == NormMode.TRAIN)  # modo coherente con la auditoria
             hooks.append(bn.register_forward_hook(make_hook(name, bn)))
 
         try:
@@ -415,6 +417,8 @@ class BatchNormAuditor:
         finally:
             for h in hooks:
                 h.remove()
+            for (_, bn), was_training in zip(self._layers, prev_modes):
+                bn.train(was_training)  # no dejar el modelo en otro modo
 
         return reports</code></pre>
 <h3>4.3 Utilidades de analisis</h3>
@@ -508,7 +512,8 @@ c4_out_std = y[:, 4, :].std(unbiased=False).item()
 print(f"Canal 0: in_mean={c0_in_mean:.2f}, out_mean={c0_out_mean:.4f}, out_std={c0_out_std:.4f}")
 # Esperado: out_mean ~ 0, out_std ~ 1
 print(f"Canal 4: in_mean={c4_in_mean:.4f}, out_mean={c4_out_mean:.4f}, out_std={c4_out_std:.4f}")
-# Esperado: out_mean ~ 0, out_std ~ 1 (sensor casi constante =&gt; var chica =&gt; raw normalizado explota)</code></pre>
+# Esperado: out_mean ~ 0, out_std ~ 0.30 (NO 1): la varianza del canal (1e-6) es
+# menor que eps (1e-5), asi que eps domina: std = sqrt(1e-6 / (1e-6 + 1e-5))</code></pre>
 <h3>5.3 Verificacion numerica del affine learnable</h3>
 <pre><code class="language-python">import torch
 import torch.nn as nn
@@ -557,23 +562,27 @@ for _ in range(50):
     loss.backward()
     optimizer.step()
 
-# Inferencia: comparar train mode vs eval mode
+# Inferencia: el MISMO input viajando en dos batches distintos
+# (con un batch de 1, BatchNorm1d en train() lanza ValueError)
 x_test = torch.randn(1, 10)
+batch_a = torch.cat([x_test, torch.randn(31, 10)])
+batch_b = torch.cat([x_test, torch.randn(31, 10)])
 
 model.train()  # BUG en produccion
-pred_train_mode = model(x_test)
+d_train = (model(batch_a)[0] - model(batch_b)[0]).abs().max().item()
 
 model.eval()  # correcto
-pred_eval_mode = model(x_test)
+d_eval = (model(batch_a)[0] - model(batch_b)[0]).abs().max().item()
 
-diff = (pred_train_mode - pred_eval_mode).abs().max().item()
-print(f"Diferencia maxima entre train y eval: {diff:.4f}")
-# En un modelo bien entrenado deberia ser &lt; 1e-3. Si &gt;&gt; 1e-2, tenes un problema.</code></pre>
-<p><strong>Deteccion numerica:</strong> la diferencia entre predicciones en <code>train()</code> y <code>eval()</code> con el mismo input debe ser pequena (orden $10^{-3}$ o menor). Si es grande, <code>train()</code> esta activo en inference. Esto es un test unitario excelente para CI.</p>
+print(f"Dependencia del batch en train(): {d_train:.6f}")
+print(f"Dependencia del batch en eval():  {d_eval:.6f}")
+# eval() debe dar ~0: la prediccion de un input no depende de sus vecinos.
+# En train() es distinta de 0: la prediccion cambia segun el batch.</code></pre>
+<p><strong>Deteccion numerica:</strong> en <code>eval()</code>, la prediccion de un input no puede cambiar segun con quien viaje en el batch (diferencia ~0). Si cambia, <code>train()</code> esta activo en inference. Esto es un test unitario excelente para CI.</p>
 <p><strong>Soluciones concretas:</strong></p>
 <ol>
   <li><strong>Wrapper obligatorio.</strong> Crear una funcion <code>predict(x)</code> que internamente llame <code>model.eval()</code> antes del forward. Hacer que sea la unica via de inferencia expuesta al resto del sistema.</li>
-  <li><strong><code>@torch.inference_mode()</code>.</strong> Decorador que desactiva gradiente y fija eval mode: <code>@torch.inference_mode()</code> sobre la funcion de inferencia. Mas estricto que <code>@torch.no_grad()</code>.</li>
+  <li><strong><code>@torch.inference_mode()</code>.</strong> Decorador que desactiva gradiente: <code>@torch.inference_mode()</code> sobre la funcion de inferencia. Mas estricto que <code>@torch.no_grad()</code>, pero NO cambia train/eval: llama <code>model.eval()</code> aparte.</li>
   <li><strong>Test en CI.</strong> Test unitario que falle si <code>model.training == True</code> al invocar <code>predict</code>. Asi el bug se detecta antes de produccion.</li>
   <li><strong>Logging del modo.</strong> En cada inferencia, loggear <code>model.training</code>. Si llega un <code>True</code> con input de prod, alerta automatica.</li>
 </ol>
@@ -587,28 +596,29 @@ model = nn.Sequential(
 )
 model.train()
 
-x = torch.randn(2, 20)  # batch_size=2, problematico
-y1 = model(x)
-y2 = model(x)  # mismo input, batch stats ruidosas
+s = torch.randn(1, 20)  # el mismo ejemplo en dos batches de tamano 2
+y1 = model(torch.cat([s, torch.randn(1, 20)]))[0]
+y2 = model(torch.cat([s, torch.randn(1, 20)]))[0]  # batch stats ruidosas
 
 diff = (y1 - y2).abs().max().item()
 print(f"Mismo input, batch_size=2, diferencia maxima: {diff:.4f}")
 # Esperado: diferencia significativa por ruido en estadisticas</code></pre>
-<p><strong>Deteccion numerica:</strong> pasar el mismo input dos veces con <code>model.training=True</code> y medir diferencia maxima. Si $> 0.01$, las estadisticas del batch pequeno estan fluctuando demasiado.</p>
+<p><strong>Deteccion numerica:</strong> pasar el mismo ejemplo dentro de dos batches distintos con <code>model.training=True</code> y medir diferencia maxima. Si es grande, las estadisticas del batch pequeno estan fluctuando demasiado.</p>
 <p><strong>Soluciones concretas:</strong></p>
 <ol>
   <li><strong>Switch a GroupNorm.</strong> <code>nn.GroupNorm(num_groups=8, num_channels=32)</code> normaliza por instancia y es estable con batch=1.</li>
   <li><strong>SyncBatchNorm multi-GPU.</strong> <code>nn.SyncBatchNorm.convert_sync_batchnorm(model)</code> sincroniza estadisticas entre GPUs, agrandando el batch efectivo.</li>
-  <li><strong>Gradient accumulation.</strong> Calcular loss sobre $N$ mini-batches con <code>.backward()</code> (sin step), luego unico <code>optimizer.step()</code>. Simula batch grande.</li>
+  <li><strong>Gradient accumulation.</strong> Calcular loss sobre $N$ mini-batches con <code>.backward()</code> (sin step), luego unico <code>optimizer.step()</code>. Simula batch grande para el gradiente, pero NO arregla BatchNorm: sus estadisticas se siguen calculando por micro-batch.</li>
   <li><strong>LayerNorm o InstanceNorm.</strong> Si el modelo lo permite, no dependen del batch y eliminan el problema de raiz.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
-<p><strong>Optimizacion #1: Group Normalization cuando el batch es chico.</strong> Si tu pipeline solo procesa batch_size=1 (real-time inference) o muy bajo, <code>GroupNorm</code> te da estabilidad similar a BatchNorm sin la dependencia del batch. Trade-off: ~5-10% mas lento en GPU grande con batch grande, pero incomparablemente mejor con batch pequeno.</p>
-<p><strong>Optimizacion #2: fusion Conv/Linear + BatchNorm.</strong> Frameworks como ONNX Runtime y TensorRT pueden fusionar <code>Linear + BatchNorm1d</code> (o <code>Conv2d + BatchNorm2d</code>) en una sola operacion, eliminando una lectura/escritura de memoria. Latencia reducida ~10-20% en CPU inference. Pre-fusionar con:</p>
+<p><strong>Optimizacion #1: Group Normalization cuando el batch es chico.</strong> Si tu pipeline solo procesa batch_size=1 (real-time inference) o muy bajo, <code>GroupNorm</code> te da estabilidad similar a BatchNorm sin la dependencia del batch. Trade-off: suele ser algo mas lento que BatchNorm con batch grande en GPU (depende del hardware), pero mucho mejor con batch pequeno.</p>
+<p><strong>Optimizacion #2: fusion Conv/Linear + BatchNorm.</strong> Frameworks como ONNX Runtime y TensorRT pueden fusionar <code>Linear + BatchNorm1d</code> (o <code>Conv2d + BatchNorm2d</code>) en una sola operacion, eliminando una lectura/escritura de memoria. La latencia baja en CPU inference (el orden de magnitud depende del modelo y del hardware). Pre-fusionar con:</p>
 <pre><code class="language-python">import torch.ao.quantization as q
 
-# Antes de exportar a ONNX
-fused_model = torch.quantization.fuse_modules(model, [['linear', 'bn']])
+# Antes de exportar a ONNX (fuse_modules requiere eval(); usa los nombres de tus submodulos)
+model.eval()
+fused_model = q.fuse_modules(model, [['linear', 'bn']])
 torch.onnx.export(fused_model, dummy_input, "model.onnx")</code></pre>
 <p>Trade-off: pierdes granularidad para inspeccionar BN por separado, pero ganas latencia.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>

@@ -141,15 +141,13 @@ nav {
 </ol>
 <p>La decodificacion clasica por argmax es:</p>
 $$\hat{p}_i = \arg\max_{(u,v)} H_i(u,v)$$
-<p>Pero argmax te da precision de pixel entero, no sub-pixel. Para mejorar precision, BlazePose hace una correccion local:</p>
+<p>Pero argmax te da precision de pixel entero, no sub-pixel. Para mejorar precision se suele sumar una correccion local (esquema ilustrativo; la implementacion real de BlazePose regresa las coordenadas directamente):</p>
 $$\hat{p}_i^{\text{sub}} = \hat{p}_i + \left( \Delta x_i, \Delta y_i \right)$$
 <p>donde $\Delta x_i, \Delta y_i \in [-0.5, 0.5]$ son los offsets predichos por la cabeza de regresion.</p>
-<p>El termino de profundidad $z_i$ esta anclado al punto medio entre las caderas (landmarks 23 y 24):</p>
-$$z_i^{\text{abs}} = z_i^{\text{rel}} \cdot d_{\text{hip}}$$
-<p>donde $d_{\text{hip}}$ es la distancia euclidiana entre ambas caderas. Esto hace que el eje $z$ sea invariante a la distancia al cuadrado del frame: cuando la persona se aleja, los landmarks se contraen en $x$ e $y$ pero $z$ queda en unidades consistentes.</p>
-<p>La visibilidad final es:</p>
-$$v_i = \sigma\left( \log \frac{H_i(\hat{p}_i)}{1 - H_i(\hat{p}_i)} \right)$$
-<p>es decir, el logit del valor maximo del heatmap pasado por una sigmoides. Esto te da una confianza calibrada entre 0 y 1.</p>
+<p>El termino de profundidad $z_i$ tiene como origen el punto medio entre las caderas (landmarks 23 y 24) y usa aproximadamente la misma escala que $x$: un valor menor significa mas cerca de la camara. No esta en metros.</p>
+<p>La visibilidad $v_i$ es una salida adicional del modelo para cada landmark: un logit $\ell_i$ pasado por una sigmoide.</p>
+$$v_i = \sigma(\ell_i) \in [0, 1]$$
+<p>Cuanto mas cerca de 1, mas probable que el punto este visible (no ocluido ni fuera de cuadro). No es una probabilidad calibrada: tratala como un score.</p>
 <h2>2. Como MediaPipe resuelve esto por vos</h2>
 <p>La arquitectura interna de BlazePose tiene tres componentes en cascada:</p>
 <pre><code class="language-text">+--------------------+      +-----------------------+      +----------------------+
@@ -163,11 +161,11 @@ $$v_i = \sigma\left( \log \frac{H_i(\hat{p}_i)}{1 - H_i(\hat{p}_i)} \right)$$
 +--------------------+      +-----------------------+      +----------------------+</code></pre>
 <p>Lo importante para vos como practicante:</p>
 <ul>
-  <li><strong>El detector corre 1 vez cada N frames.</strong> Una vez que tenes la bounding box, MediaPipe usa tracking entre frames y solo re-detecta si el IoU cae bajo un umbral. Esto es lo que hace que la latencia en video stream sea decente.</li>
+  <li><strong>El detector corre 1 vez cada N frames.</strong> Una vez que tenes la bounding box, MediaPipe usa tracking entre frames y solo re-detecta si la confianza de tracking cae bajo <code>min_tracking_confidence</code>. Esto es lo que hace que la latencia en video stream sea decente.</li>
   <li><strong>El regresor de landmarks es invariante a rotacion leve.</strong> MediaPipe estima el angulo de la persona y rota el ROI antes de pasarlo al regresor. Si el modelo dice "la persona esta a 12 grados de la vertical", corrige antes de inferir.</li>
-  <li><strong>Hay tres modelos pre-entrenados.</strong> <code>lite</code> (~3MB), <code>full</code> (~5MB), <code>heavy</code> (~12MB). El trade-off es precision vs velocidad.</li>
+  <li><strong>Hay tres modelos pre-entrenados.</strong> <code>lite</code>, <code>full</code> y <code>heavy</code> (revisa el tamano real de cada archivo <code>.task</code>). El trade-off es precision vs velocidad.</li>
 </ul>
-<p>El modelo <code>heavy</code> te da ~95% PCK@0.2 sobre el benchmark interno de Google; el <code>lite</code> te da ~85%. En CPU moderna ambos corren a >30 FPS; en Raspberry Pi 4, solo <code>lite</code> llega a tiempo real.</p>
+<p>El modelo <code>heavy</code> es el mas preciso y el <code>lite</code> el mas rapido; las cifras de precision (PCK) estan en la model card de MediaPipe. La velocidad real depende del hardware (en dispositivos modestos, como una Raspberry Pi, lo habitual es empezar por <code>lite</code>): mide en el tuyo.</p>
 <h2>3. MediaPipe: Uso Directo y Casos de Control Fino</h2>
 <p>El camino minimo es este:</p>
 <pre><code class="language-python">import cv2
@@ -229,7 +227,7 @@ class PoseModel(str, Enum):
 class Landmark:
     x: float            # normalizado [0,1] en el eje horizontal del frame
     y: float            # normalizado [0,1] en el eje vertical del frame
-    z: float            # profundidad relativa, en unidades de distancia de cadera
+    z: float            # profundidad relativa al punto medio de las caderas, escala similar a x
     visibility: float   # P(landmark visible) in [0,1]
     presence: float     # P(landmark presente en frame) in [0,1]
 
@@ -242,7 +240,12 @@ class Pose:
     landmarks: tuple[Landmark, ...]  # siempre 33 elementos
 
     def angle_deg(self, a: int, b: int, c: int) -&gt; float:
-        """Angulo en b, formado por los vectores a-b y c-b, en grados [0, 180]."""
+        """Angulo en b, formado por los vectores a-b y c-b, en grados [0, 180].
+
+        Ojo: x e y estan normalizados por W y H; si el frame no es cuadrado el
+        angulo se distorsiona. Convierte a pixeles (x*W, y*H) o usa
+        pose_world_landmarks antes de medir angulos.
+        """
         pa = np.array([self.landmarks[a].x, self.landmarks[a].y, self.landmarks[a].z])
         pb = np.array([self.landmarks[b].x, self.landmarks[b].y, self.landmarks[b].z])
         pc = np.array([self.landmarks[c].x, self.landmarks[c].y, self.landmarks[c].z])
@@ -338,8 +341,9 @@ from pose_engine import Pose, Landmark
 class LandmarkEMA:
     """Suavizado exponencial para reducir jitter entre frames.
 
-    Verificacion numerica: con alpha=0.5 y frame estatico, la varianza
-    de x en NOSE cae ~40% a partir del frame 20.
+    Verificacion numerica: con ruido blanco y frame estatico, un EMA reduce la
+    varianza en regimen estacionario por un factor alpha / (2 - alpha); con
+    alpha=0.5 es 1/3 (la desviacion estandar baja ~42%).
     """
 
     def __init__(self, alpha: float = 0.5) -&gt; None:
@@ -411,9 +415,8 @@ class OneEuroFilter:
         dx_hat = a_d * dx + (1.0 - a_d) * self._dx_prev
 
         cutoff = self.min_cutoff + self.beta * np.abs(dx_hat)
-        a = np.array([self._alpha(c, self.freq) for c in cutoff])  # (33,)
-        # broadcast a sobre las 3 coordenadas
-        x_hat = a[:, None] * coords + (1.0 - a[:, None]) * self._x_prev
+        a = self._alpha(cutoff, self.freq)  # (33, 3): un alpha por coordenada
+        x_hat = a * coords + (1.0 - a) * self._x_prev
 
         self._x_prev = x_hat
         self._dx_prev = dx_hat
@@ -431,7 +434,10 @@ class OneEuroFilter:
         return Pose(landmarks=smoothed)</code></pre>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <h3>Caso 1: Contador de sentadillas con angulo de rodilla</h3>
-<pre><code class="language-python">from pose_engine import PoseEngine, PoseModel, LM
+<pre><code class="language-python">import cv2
+
+from pose_engine import PoseEngine, PoseModel, Pose, LM
+from pose_metrics import LandmarkEMA
 
 
 class SquatCounter:
@@ -539,9 +545,9 @@ for frame, poses in engine.stream(0):
     xs.append(poses[0].landmarks[0].x)
     if len(xs) &gt;= 30:
         print(f'stddev nose.x sobre 30 frames: {np.std(xs):.4f}')
-        # si &gt; 0.015 hay jitter severo
+        # si &gt; 0.015 hay jitter severo (umbral orientativo)
         xs.clear()</code></pre>
-<p>Deteccion numerica: si la desviacion estandar de $x$ de cualquier landmark a lo largo de 30 frames estaticos es mayor que $0.015$, tenes jitter severo. Causa raiz: el regresor predice offsets sub-pixel con precision limitada por el feature map.</p>
+<p>Deteccion numerica: si la desviacion estandar de $x$ de cualquier landmark a lo largo de 30 frames estaticos es mayor que $0.015$, tenes jitter severo (umbral orientativo). Causa raiz: el regresor predice offsets sub-pixel con precision limitada por el feature map.</p>
 <p>Soluciones:</p>
 <ol>
   <li>Subir de <code>lite</code> a <code>full</code> o <code>heavy</code> — mas capacidad de regresion, menos ruido.</li>
@@ -564,10 +570,10 @@ for frame, poses in engine.stream(0):
   <li>Re-inicializar el tracker cerrando y reabriendo el engine si la confianza cae consistentemente bajo $0.3$ por mas de 10 frames consecutivos.</li>
 </ol>
 <p><strong>Problema 3: confunde izquierda y derecha en modo selfie.</strong></p>
-<p>MediaPipe asume modo selfie por defecto (la imagen se trata como si fuera un espejo). Si tu camara esta montada en espejo fisico, las coordenadas $x$ se invierten y tu logica de "mano derecha" termina mirando la mano izquierda real. La solucion no es parchar el codigo con <code>1 - x</code>: detecta el modo explicitamente y pasalo a tu logica de negocio, porque parchear coordenadas rompe invariantes geometricos que otras metricas asumen.</p>
+<p>Los landmarks <code>LEFT_</code> y <code>RIGHT_</code> son de la persona, no de la imagen. Si tu camara entrega la imagen en espejo (modo selfie o espejo fisico), las coordenadas $x$ se invierten y tu logica de "mano derecha" termina mirando la mano izquierda real. La solucion no es parchar el codigo con <code>1 - x</code>: detecta el modo explicitamente y pasalo a tu logica de negocio, porque parchear coordenadas rompe invariantes geometricos que otras metricas asumen.</p>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>Optimizacion 1: ROI cropping por region de interes.</strong></p>
-<p>Si sabes que la persona esta siempre en una subregion del frame (por ejemplo, la mitad inferior de un kiosko vertical), recortar antes de pasar al modelo te baja la latencia ~30-50%. Tradeoff: si la persona se mueve fuera del ROI, perdes la deteccion y tenes que re-inicializar. En kioskos fisicos con encuadre fijo esto es casi siempre ganancia neta.</p>
+<p>Si sabes que la persona esta siempre en una subregion del frame (por ejemplo, la mitad inferior de un kiosko vertical), recortar antes de pasar al modelo te baja la latencia (menos pixeles que procesar; mide cuanto). Tradeoff: si la persona se mueve fuera del ROI, perdes la deteccion y tenes que re-inicializar. En kioskos fisicos con encuadre fijo esto es casi siempre ganancia neta.</p>
 <pre><code class="language-python">def crop_roi(frame: np.ndarray, top_ratio: float = 0.0) -&gt; np.ndarray:
     h = frame.shape[0]
     y0 = int(h * top_ratio)
@@ -585,15 +591,15 @@ for frame, poses in engine.stream(0):
         'tier2': PoseModel.FULL,
         'tier3': PoseModel.LITE,
     }[device_tier]</code></pre>
-<p>El <code>lite</code> te da ~25% mas FPS a cambio de ~10 puntos de PCK@0.2. En dispositivos tier3 esa diferencia es la que separa "funciona" de "es injugable".</p>
+<p>El <code>lite</code> gana FPS a cambio de precision (mide ambas en tu dispositivo). En dispositivos tier3 esa diferencia es la que separa "funciona" de "es injugable".</p>
 <p><strong>Optimizacion 3: skip de inferencia con clasificador barato previo.</strong></p>
-<p>Si tenes una senal auxiliar barata (un clasificador binario "hay persona en frame"), podes skipear el <code>PoseLandmarker.detect()</code> cuando la probabilidad de persona es menor que $0.3$. En pipelines de kiosko desatendido esto te ahorra 40-60% del compute total. Tradeoff: anade latencia del clasificador previo (~3-5 ms) y un punto mas de fallo en cascada.</p>
+<p>Si tenes una senal auxiliar barata (un clasificador binario "hay persona en frame"), podes skipear el <code>PoseLandmarker.detect()</code> cuando la probabilidad de persona es menor que $0.3$. En pipelines de kiosko desatendido el ahorro depende de cuanto tiempo no hay nadie frente a la camara. Tradeoff: anade la latencia del clasificador previo y un punto mas de fallo en cascada.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong>MediaPipe Pose no te devuelve puntos, te devuelve distribuciones.</strong> Si no filtras por <code>visibility</code>, vas a ver coordenadas imposibles. Pilas con esto: la primera linea de defensa es siempre <code>pose.visible(idx)</code> antes de cualquier metrica geometrica.</li>
   <li><strong>Los tres modelos (<code>lite</code>, <code>full</code>, <code>heavy</code>) son trade-off puro.</strong> No empieces con <code>heavy</code>; empezá con <code>full</code>, medí latencia p95 en el dispositivo real, y solo baja a <code>lite</code> si el SLA te obliga.</li>
-  <li><strong><code>VIDEO</code> mode con timestamps monotónicos es obligatorio.</strong> Sin eso, perdes el tracker entre frames y tu CPU se duplica porque el detector corre en cada inferencia.</li>
-  <li><strong>El eje <code>z</code> es relativo a la distancia de cadera.</strong> No es metros ni nada absoluto. Si necesitas unidades reales (por ejemplo para calcular alcance de brazo en cm), tenes que calibrar con un objeto de referencia de tamano conocido.</li>
+  <li><strong><code>VIDEO</code> mode con timestamps monotónicos es obligatorio.</strong> Sin eso, perdes el tracker entre frames y tu CPU sube porque el detector corre en cada inferencia.</li>
+  <li><strong>El eje <code>z</code> tiene su origen en el punto medio de las caderas y una escala parecida a la de <code>x</code>.</strong> No es metros ni nada absoluto. Si necesitas unidades reales (por ejemplo para calcular alcance de brazo en cm), tenes que calibrar con un objeto de referencia de tamano conocido.</li>
   <li><strong>El jitter es inevitable.</strong> Aplica siempre algun suavizado (EMA para empezar, OneEuro si necesitas mejor respuesta ante movimientos bruscos) antes de calcular metricas como angulos o distancias.</li>
 </ul>
 <p>Mini-checklist antes de salir a produccion:</p>
@@ -605,7 +611,7 @@ for frame, poses in engine.stream(0):
   <li>[ ] Threshold de abandono de tracking: si la persona desaparece mas de $N$ frames, reinicializar el engine.</li>
   <li>[ ] Selector de modelo segun tier de dispositivo reportado por el cliente.</li>
 </ul>
-<p>No hay fiesta: tu modelo de pose "ve" distribuciones, no esqueletos. La diferencia entre un demo que impresiona y un producto que sobrevive seis meses en produccion esta en cuantos de estos detalles manejas explicitamente. Mañana seguimos con Day 115: hand tracking y como complementar el esqueleto corporal con dedos para interfaces gestuales. 🚀</p>
+<p>No hay fiesta: tu modelo de pose "ve" distribuciones, no esqueletos. La diferencia entre un demo que impresiona y un producto que sobrevive seis meses en produccion esta en cuantos de estos detalles manejas explicitamente. Mañana seguimos con el Día 115: video analytics, el operador de peaje que nunca pestañea. 🚀</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-113365-ocr/">Anterior</a>

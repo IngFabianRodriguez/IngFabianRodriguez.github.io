@@ -123,8 +123,8 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: cuando anadir mas capas empeoraba todo</h2>
-<p>En 2014 VGG-19 era el rey de ImageNet. Despues salio GoogLeNet con inception modules. La comunidad pensaba: "anadimos mas capas, mejora el accuracy". Pero cuando uno intentaba pasar de 20 a 50 o 100 capas en una red plana, el accuracy EMPEORABA. No era overfitting (el training error tambien subia). Era un problema de optimizacion: gradientes que no llegaban a las primeras capas, redes que no lograban ni aprender la identidad.</p>
-<p>He Kaiming y su equipo en Microsoft Research publicaron "Deep Residual Learning for Image Recognition" en diciembre de 2015 y rompieron esa pared. ResNet-152, con 8x mas profundidad que VGG-19, lograba 3.57% top-5 error en ImageNet y gano ILSVRC 2015. La idea era brutalmente simple: en lugar de pedirle a la red que aprenda una transformacion completa $\mathcal{H}(x)$, pedirle que aprenda el RESIDUO $\mathcal{F}(x) = \mathcal{H}(x) - x$. La salida del bloque es $\mathcal{F}(x) + x$. Si lo optimo es no hacer nada, la red solo tiene que empujar $\mathcal{F}$ hacia cero.</p>
+<p>En 2014 VGG-19 era el rey de ImageNet. Despues salio GoogLeNet con inception modules. La comunidad pensaba: "anadimos mas capas, mejora el accuracy". Pero cuando uno intentaba pasar de 20 a 50 o 100 capas en una red plana, el accuracy EMPEORABA. No era overfitting (el training error tambien subia). Era un problema de optimizacion (el paper descarta el overfitting y sospecha que no es vanishing gradient, porque con BatchNorm las senales fluyen): el solver no lograba ni aprender la identidad.</p>
+<p>He Kaiming y su equipo en Microsoft Research publicaron "Deep Residual Learning for Image Recognition" en diciembre de 2015 y rompieron esa pared. ResNet-152, con 8x mas profundidad que VGG-19, lograba 3.57% top-5 error en ImageNet (ensemble) y gano ILSVRC 2015. La idea era brutalmente simple: en lugar de pedirle a la red que aprenda una transformacion completa $\mathcal{H}(x)$, pedirle que aprenda el RESIDUO $\mathcal{F}(x) = \mathcal{H}(x) - x$. La salida del bloque es $\mathcal{F}(x) + x$. Si lo optimo es no hacer nada, la red solo tiene que empujar $\mathcal{F}$ hacia cero.</p>
 <p>Eso es ResNet. Veinte lineas de papel, una idea que cambio para siempre como se disenan redes convolucionales. Hoy es el backbone por defecto en deteccion (Faster R-CNN, RetinaNet), segmentacion (DeepLab), face recognition (ArcFace) y clasificacion medica. Si trabajas con computer vision en produccion, tarde o temprano estas llamando <code>torchvision.models.resnet50(weights=...)</code>. Lo que sigue te muestra exactamente que pasa adentro.</p>
 <h2>1. Que es ResNet? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
@@ -278,7 +278,7 @@ optimizer = torch.optim.AdamW(trainable, lr=1e-3)</code></pre>
         param.requires_grad = True
     else:
         param.requires_grad = False</code></pre>
-<p>Esa ultima configuracion es tipica para datasets pequenos (< 10k imagenes): descongelar <code>layer4</code> + <code>fc</code> evita catastrofes de overfitting y reduce ~10x el costo de memoria del optimizador.</p>
+<p>Esa ultima configuracion es tipica para datasets pequenos (< 10k imagenes): descongelar <code>layer4</code> + <code>fc</code> limita la capacidad que puede sobreajustar y reduce el estado del optimizador (layer4 concentra ~15M de los 25.6M de parametros, asi que el ahorro es de alrededor de un tercio, no de un orden de magnitud).</p>
 <h2>4. Implementacion Production-Ready: ResNetTrainer</h2>
 <p>Te armo un sistema de entrenamiento completo. Lo podes copiar, pegar en un archivo <code>train_resnet.py</code> y correr tal cual.</p>
 <h3>4.1 Tipos y protocolos</h3>
@@ -384,6 +384,8 @@ class ResNetTrainer:
         self.model.train()
         running = 0.0
         n = 0
+        epoch_loss = 0.0
+        epoch_n = 0
         t0 = time.perf_counter()
 
         for step, (images, labels) in enumerate(self.train_loader):
@@ -406,8 +408,11 @@ class ResNetTrainer:
             self.ema.update(self.model)
 
             bs = images.size(0)
-            running += loss.item() * bs
+            batch_loss = loss.item() * bs
+            running += batch_loss
+            epoch_loss += batch_loss
             n += bs
+            epoch_n += bs
 
             if (step + 1) % self.config.log_every == 0:
                 lr = self.scheduler.get_last_lr()[0]
@@ -420,7 +425,7 @@ class ResNetTrainer:
                 n = 0
                 t0 = time.perf_counter()
 
-        return running / max(1, n)
+        return epoch_loss / max(1, epoch_n)
 
     @torch.inference_mode()
     def _evaluate(self) -&gt; tuple[float, float]:
@@ -464,7 +469,7 @@ import torch.nn as nn
 
 def count_parameters(model: nn.Module) -&gt; dict:
     total = sum(p.numel() for p in model.parameters())
-    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad]
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     return {"total": total, "trainable": trainable}
 
 
@@ -489,17 +494,21 @@ def check_skip_connections(model: nn.Module) -&gt; list[str]:
         if cls not in ("BasicBlock", "Bottleneck"):
             continue
         downsample = getattr(module, "downsample", None)
-        if downsample is None:
-            issues.append(f"{name}: sin downsample (verificar shapes)")
+        conv_in = module.conv1
+        conv_out = getattr(module, "conv3", None) or module.conv2
+        cambia_dim = (
+            conv_in.in_channels != conv_out.out_channels
+            or getattr(module, "stride", 1) != 1
+        )
+        if downsample is None and cambia_dim:
+            issues.append(f"{name}: cambia dimensiones sin downsample (shapes no coinciden)")
     return issues
 
 
-# Verificacion numerica esperada:
-# Para ResNet50 despues de 1 epoch en ImageNet con lr=3e-4:
-# conv1 ~0.5 | bn1 ~0.4 | layer1 ~0.3 | layer2 ~0.2
-# layer3 ~0.1 | layer4 ~0.05
-# Si conv1 cae debajo de 1e-5, hay problema: el "+1" de la skip no esta
-# cumpliendo su rol (probable LR mal o BN congelado).</code></pre>
+# Verificacion: lo que importa es la FORMA, no valores exactos (no medidos aqui).
+# En una ResNet sana las normas medias de gradiente por stage son del mismo orden
+# de magnitud, sin caer varios ordenes hacia la entrada. Si conv1 queda en ~1e-5
+# mientras layer4 esta en ~1e-1, investiga (LR, BN congelado, inicializacion).</code></pre>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <h3>5.1 Transfer learning para clasificacion de dermatoscopia (HAM10000)</h3>
 <p>HAM10000 tiene ~10k imagenes y 7 clases de lesiones. Es dataset chico. Estrategia: backbone congelado en fase 1, descongelar <code>layer4</code> en fase 2.</p>
@@ -523,8 +532,8 @@ trainer = ResNetTrainer(model, train_loader, val_loader,
                         TrainConfig(epochs=15, lr=1e-4))
 trainer.fit()
 
-# Verificacion: en HAM10000 con split estandar, accuracy top-1 esperado
-# con ResNet50 fine-tuned ~0.83-0.87. Por debajo de 0.70 indica problema
+# Verificacion (orientativa, no medida aqui): con ResNet50 fine-tuned en HAM10000 se
+# suele reportar una accuracy top-1 en los 80s altos. Por debajo de 0.70 indica problema
 # de class imbalance (usar WeightedRandomSampler) o augmentation insuficiente.</code></pre>
 <h3>5.2 Feature extraction para retrieval visual</h3>
 <p>A veces no queres clasificar, queres EMBEDDINGS. ResNet50 sin la cabeza FC te da vectores de 2048 dimensiones que sirven como signature visual.</p>
@@ -547,10 +556,11 @@ def embed(images: torch.Tensor) -&gt; torch.Tensor:
     return feats.float().cpu().numpy()
 
 
-# Verificacion numerica:
-# Embeddings L2-normalizados de la misma imagen -&gt; cosine sim &gt;= 0.99
-# Imagenes distintas del mismo concepto -&gt; cosine sim ~0.75-0.85
-# Imagenes no relacionadas -&gt; cosine sim ~0.30-0.50
+# Verificacion numerica (rangos orientativos, no medidos; dependen del modelo y del dominio):
+# Embeddings L2-normalizados de la misma imagen -&gt; cosine sim ~1.0
+# Imagenes del mismo concepto -&gt; mayor que imagenes no relacionadas
+# (las features post-ReLU son no negativas, asi que incluso las no relacionadas
+# tienen cosine sim positiva)
 # Si tu sistema reporta todo &gt;0.95, el modelo no esta discriminando;
 # casi seguro tu preprocess no coincide con el del entrenamiento.</code></pre>
 <h3>5.3 Inferencia en lote para produccion</h3>
@@ -588,9 +598,8 @@ class ImageClassifier:
         torch.cuda.synchronize()
         return (100 * batch_size) / (time.perf_counter() - t0)
 
-# En A100 con batch 32, FP16, channels_last -&gt; ~2800 img/s
-# En T4 con batch 32, FP16 -&gt; ~1100 img/s
-# En CPU (16 cores, AVX512) -&gt; ~80 img/s</code></pre>
+# Orden de magnitud tipico, no medido aqui: depende de GPU, batch y precision.
+# Mide con throughput_benchmark() en tu hardware.</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>6.1 NaN en la perdida con AMP</h3>
 <p>Sintoma: <code>loss = nan</code> despues de la primera decena de steps.</p>
@@ -602,10 +611,10 @@ for images, labels in train_loader:
         logits = model(images)
         loss = (logits ** 2).mean() * 1e10  # forzar overflow
     scaler.scale(loss).backward()
-    # scaler._per_optimizer_states[0]["found_inf"] == True
+    # el gradiente trae inf: scaler.step() saltara el step y bajara la escala
 
 # DETECCION:
-print("found_inf:", scaler._per_optimizer_states[0]["found_inf"].item())
+print("escala:", scaler.get_scale())  # baja cuando hay inf/NaN en los gradientes
 
 # SOLUCIONES:
 # 1) Bajar el factor de escala inicial
@@ -614,8 +623,8 @@ scaler = torch.amp.GradScaler("cuda", init_scale=2**14)
 # 2) Clipping mas agresivo del gradiente
 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)
 
-# 3) Label smoothing si hay clases ruidosas
-criterion = nn.CrossEntropyLoss(label_smoothing=0.1)</code></pre>
+# 3) Revisar que ni los inputs ni las etiquetas traigan NaN antes de culpar a AMP
+assert torch.isfinite(images).all()</code></pre>
 <h3>6.2 OOM en GPU</h3>
 <p>Sintoma: <code>torch.cuda.OutOfMemoryError</code> al hacer <code>loss.backward()</code>.</p>
 <pre><code class="language-python"># SOLUCION A: Reducir batch y acumular gradiente
@@ -641,16 +650,17 @@ from torch.utils.checkpoint import checkpoint_sequential</code></pre>
 <p>Sintoma: <code>RuntimeError: The size of tensor a must match the size of tensor b at non-singleton dimension</code>.</p>
 <pre><code class="language-python"># REPRODUCCION:
 model = resnet50(weights=ResNet50_Weights.IMAGENET1K_V2)
-model.layer1[0].conv1 = nn.Conv2d(64, 64, 1)  # cambia planes sin downsample
+model.layer1[1].conv3 = nn.Conv2d(64, 128, 1)  # expansion 4 -&gt; 2: 128 canales vs 256 de la skip
+model.layer1[1].bn3 = nn.BatchNorm2d(128)
 out = model(torch.randn(1, 3, 224, 224))
-# RuntimeError: sizes of tensors must match
+# RuntimeError: The size of tensor a (128) must match the size of tensor b (256) at non-singleton dimension 1
 
 # DETECCION:
 from trainer.diagnostics import check_skip_connections
 print(check_skip_connections(model))
 
-# SOLUCION: cuando cambias canales intermedios del bottleneck, ajusta
-# el downsample del siguiente bloque (planes * expansion = 4x).</code></pre>
+# SOLUCION: si cambias los canales de salida del bottleneck, la skip debe coincidir:
+# respeta planes * expansion (4x) o agrega un downsample (Conv 1x1 + BN) en ese bloque.</code></pre>
 <h3>6.4 Accuracy estancada en fine-tuning</h3>
 <p>Sintoma: <code>val_acc</code> se queda en <code>1/N_classes</code> despues de varias epochs.</p>
 <p><strong>Causa 1</strong>: LR demasiado bajo para la cabeza descongelada, demasiado alto para el backbone.</p>
@@ -665,7 +675,9 @@ optimizer = torch.optim.AdamW([
     {"params": head_params, "lr": 1e-3},
 ], weight_decay=1e-4)</code></pre>
 <p><strong>Causa 2</strong>: BN congelado o en modo train equivocado.</p>
-<pre><code class="language-python"># Si congelaste el backbone, asegurate que BN esta en eval dentro de el
+<pre><code class="language-python"># Si congelaste el backbone, asegurate que BN esta en eval dentro de el.
+# OJO: llamalo DESPUES de model.train() en cada epoca (ResNetTrainer._train_one_epoch
+# llama model.train() y lo deshace).
 model.layer1.eval()
 model.layer2.eval()
 model.layer3.eval()
@@ -673,7 +685,7 @@ model.layer4.eval()
 # Solo la cabeza y la entrada nueva pueden entrenar.</code></pre>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>7.1 Mixed precision + channels_last + torch.compile</h3>
-<p>Tres optimizaciones combinadas te dan ~3x throughput en GPU moderna sin perder accuracy.</p>
+<p>Tres optimizaciones combinadas pueden multiplicar el throughput en GPU moderna (cuanto, depende del hardware y del modelo: mide), normalmente sin perder accuracy relevante.</p>
 <pre><code class="language-python">import torch
 from torchvision.models import resnet50, ResNet50_Weights
 
@@ -689,17 +701,17 @@ inputs = inputs.to(memory_format=torch.channels_last)
 
 with torch.amp.autocast("cuda"), torch.inference_mode():
     out = model(inputs)
-# Esperado: ~3000 img/s en A100, ~1300 img/s en T4
+# El throughput depende de la GPU: mide con tu propio benchmark.
 
-# Trade-off: torch.compile agrega ~30s de warmup la primera vez.
+# Trade-off: torch.compile agrega un warmup (decenas de segundos o mas) la primera vez.
 # En pipelines serverless con arranque en frio, evaluar si vale la pena.</code></pre>
 <h3>7.2 Gradient checkpointing para ResNet-152 en GPU pequena</h3>
-<p>Si necesitas ResNet-152 o ResNet-101 pero tu GPU es 8GB, gradient checkpointing intercambia memoria por compute (~30% mas lento, ~50% menos VRAM).</p>
+<p>Si necesitas ResNet-152 o ResNet-101 pero tu GPU es 8GB, gradient checkpointing intercambia memoria por compute (orden de magnitud: ~30% mas lento a cambio de bastante menos VRAM de activaciones; mide).</p>
 <pre><code class="language-python">from torch.utils.checkpoint import checkpoint_sequential
 import torch.nn as nn
 
 
-class ResNetWithCheckpointing(nn.nn.Module):
+class ResNetWithCheckpointing(nn.Module):
     def __init__(self, base, segments: int = 4) -&gt; None:
         super().__init__()
         self.base = base
@@ -720,16 +732,16 @@ class ResNetWithCheckpointing(nn.nn.Module):
         return self.base.fc(x)</code></pre>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
-  <li><strong>Backbone universal</strong>: ResNet50 cubre ~90% de los problemas de vision que vas a ver. Deteccion, segmentacion, embeddings, clasificacion. Si no sabes que usar, usa ResNet50 preentrenado.</li>
+  <li><strong>Backbone universal</strong>: ResNet50 cubre muchos de los problemas de vision que vas a ver. Deteccion, segmentacion, embeddings, clasificacion. Si no sabes que usar, usa ResNet50 preentrenado.</li>
   <li><strong>Skip connection no es truco, es matematica</strong>: el $+1$ en el backprop garantiza flujo de gradiente. Por eso se entrena estable a 152 capas cuando las plain networks morian a 20.</li>
-  <li><strong>Transfer learning funciona por el feature hierarchy</strong>: las primeras capas aprenden bordes y texturas (Gabor-like), reutilizables. Por eso congelar layer1-3 y entrenar layer4 + fc da ~95% del accuracy de fine-tuning completo con ~10% del compute.</li>
-  <li><strong>AMP + channels_last + compile = produccion real</strong>: las tres optimizaciones combinadas te llevan de ~800 img/s a ~3000 img/s en A100. Diferencia entre un servicio que escala y uno que se cae.</li>
+  <li><strong>Transfer learning funciona por el feature hierarchy</strong>: las primeras capas aprenden bordes y texturas (Gabor-like), reutilizables. Por eso congelar layer1-3 y entrenar layer4 + fc suele dar un accuracy cercano al fine-tuning completo con bastante menos compute (mide en tu dataset).</li>
+  <li><strong>AMP + channels_last + compile = produccion real</strong>: las tres optimizaciones combinadas pueden multiplicar el throughput en una GPU moderna (mide la ganancia en tu hardware). Diferencia entre un servicio que escala y uno que se cae.</li>
 </ul>
 <p>Mini-checklist antes de mandar a produccion:</p>
 <ul>
   <li>[ ] Verificar que <code>preprocess</code> del modelo coincide con el del entrenamiento (mismos mean/std, mismo resize)</li>
   <li>[ ] <code>model.eval()</code> en inference, especialmente si hay BN o Dropout</li>
-  <li>[ ] <code>torch.inference_mode()</code> en lugar de <code>torch.no_grad()</code> para ~10% speedup extra</li>
+  <li>[ ] <code>torch.inference_mode()</code> en lugar de <code>torch.no_grad()</code> para un speedup extra pequeno (mide)</li>
   <li>[ ] Medir gradient flow al menos una vez al inicio del training (deberia bajar suave, no colapsar)</li>
   <li>[ ] AMP con <code>bfloat16</code> si tu GPU es Ampere o mas nueva (T4 no soporta bf16, solo fp16)</li>
 </ul>

@@ -173,19 +173,19 @@ $$IoU_c = \frac{|P_c \cap G_c|}{|P_c \cup G_c|}, \quad mIoU = \frac{1}{C} \sum_{
     ▼
 Logits (H × W × C)   →   argmax → mascara final por pixel</code></pre>
 <p>Por que los skips importan matematicamente: el encoder hace max-pooling o conv-stride-2 sucesivas, perdiendo resolucion espacial. Sin los skips, el decoder tendria que reconstruir detalles finos (bordes de objetos, esquinas del tumor) desde un feature map de tamano $\frac{H}{32} \times \frac{W}{32}$, lo cual es posible pero produce mascaras borrosas en los bordes. Concatenando los features del encoder con los del decoder recuperamos la geometria fina que de otro modo se perderia en la irrigacion del cuello de botella.</p>
-<p>El upsampling en el decoder puede hacerse con <strong>transposed convolution</strong> (upsampling aprendido, riesgo de checkerboard artifacts cuando el kernel no se divide bien por el stride) o con <strong>bilinear + Conv2d</strong> (mas estable, aprendes la mezcla despues). <code>smp</code> usa bilinear por defecto — decision correcta para produccion.</p>
+<p>El upsampling en el decoder puede hacerse con <strong>transposed convolution</strong> (upsampling aprendido, riesgo de checkerboard artifacts cuando el kernel no se divide bien por el stride) o con <strong>bilinear + Conv2d</strong> (mas estable, aprendes la mezcla despues). <code>smp</code> usa interpolacion (nearest) + <code>Conv2d</code> en el decoder, no transposed convolution — decision correcta para produccion.</p>
 <h2>3. segmentation-models-pytorch: Uso Directo y Casos de Control Fino</h2>
-<p>Crear un modelo es trivial. La libreria tiene <code>smp.Unet</code>, <code>smp.FPN</code>, <code>smp.DeepLabV3+</code>, <code>smp.MAnet</code>, <code>smp.Linknet</code> y <code>smp.PAN</code>. Cambiar de arquitectura es una linea, todo lo demas (encoder, pesos, loss, metricas) se mantiene:</p>
+<p>Crear un modelo es trivial. La libreria tiene <code>smp.Unet</code>, <code>smp.FPN</code>, <code>smp.DeepLabV3Plus</code>, <code>smp.MAnet</code>, <code>smp.Linknet</code> y <code>smp.PAN</code>. Cambiar de arquitectura es una linea, todo lo demas (encoder, pesos, loss, metricas) se mantiene:</p>
 <pre><code class="language-python">import segmentation_models_pytorch as smp
 
 model = smp.Unet(
-    encoder_name="resnet34",        # cualquier encoder de timm
+    encoder_name="resnet34",        # o "tu-<modelo>" para cualquier encoder de timm
     encoder_weights="imagenet",     # pesos preentrenados
     in_channels=3,                  # RGB; NDVI satelital seria 4
     classes=5,                      # numero de clases de tu problema
     activation=None,                # logits crudos para la loss
 )</code></pre>
-<p>Si necesitas control fino: el atributo <code>model.encoder</code> expone el backbone completo con todos los stages accesibles (util para feature-pyramid custom o para validar que tus skips existen). <code>model.segmentation_head</code> es la ultima capa <code>Conv2d(1x1)</code> que produce el mapa de clases. Esto te permite implementar un decoder custom, agregar un CRF como post-procesado, o freezar el encoder entero para transfer learning agresivo:</p>
+<p>Si necesitas control fino: el atributo <code>model.encoder</code> expone el backbone completo con todos los stages accesibles (util para feature-pyramid custom o para validar que tus skips existen). <code>model.segmentation_head</code> es la ultima capa <code>Conv2d</code> (kernel 3x3 por defecto) que produce el mapa de clases. Esto te permite implementar un decoder custom, agregar un CRF como post-procesado, o freezar el encoder entero para transfer learning agresivo:</p>
 <pre><code class="language-python"># Freezar encoder: solo entrenas el decoder
 for param in model.encoder.parameters():
     param.requires_grad = False
@@ -200,8 +200,8 @@ print(f"Entrenables: {trainable:,} / {total:,} ({100*trainable/total:.1f}%)")</c
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Protocol
 
-import numpy as np
 import torch
 from torch import Tensor
 
@@ -239,8 +239,12 @@ class SegmentationPort(Protocol):
     def save_checkpoint(self, path: Path) -&gt; None: ...
     def load_checkpoint(self, path: Path) -&gt; None: ...</code></pre>
 <h3>4.2 El motor principal</h3>
-<pre><code class="language-python">import segmentation_models_pytorch as smp
+<pre><code class="language-python">from pathlib import Path
+
+import segmentation_models_pytorch as smp
+import torch
 import torch.nn as nn
+from torch import Tensor
 
 from segmentation_types import (
     SegmentationBatch,
@@ -370,14 +374,16 @@ def segment_ct_slice(dicom_path: str, engine: SegmentationEngine) -&gt; np.ndarr
     """Carga CT, normaliza por ventana HU, segmenta, devuelve uint8."""
     ds = pydicom.dcmread(dicom_path)
     img = ds.pixel_array.astype(np.float32)
+    # Convertir a unidades Hounsfield con los metadatos DICOM
+    img = img * float(ds.RescaleSlope) + float(ds.RescaleIntercept)
     # Verificacion esperada: shape (512, 512) y rango HU aproximado [-1024, 3071]
     img = np.clip(img, -1000.0, 400.0)  # ventana pulmonar
-    img = (img - (-600.0)) / 1000.0     # normalizacion a [0, 1]
+    img = (img - (-1000.0)) / 1400.0    # [-1000, 400] -> [0, 1]
     tensor = torch.from_numpy(img).unsqueeze(0).unsqueeze(0)      # (1,1,H,W)
     tensor = tensor.to(engine._config.device).repeat(1, 3, 1, 1)  # 1-&gt;3 canales
     mask = engine.predict(tensor)        # argmax en CPU, shape (1, H, W)
     return mask.squeeze(0).numpy().astype(np.uint8)</code></pre>
-<p>Verificacion numerica esperada: para un CT de 512×512 con un nodulo pulmonar pequeno, la mascara final debe tener entre 50 y 250 pixeles clasificados como clase 1 (tumor). Si predice > 1000 pixeles como tumor en un nodulo tipico, hay falsos positivos sistematicos y necesitas bajar el threshold o revisar augmentation.</p>
+<p>Verificacion numerica: para un CT de 512×512 la mascara final debe tener shape (512, 512) y solo valores de clase validos. Cuenta los pixeles de clase 1 (tumor) y comparalos con el area que mide un radiologo en ese corte: si el modelo predice miles de pixeles de tumor en un nodulo pequeno, hay falsos positivos sistematicos y toca revisar los pesos de clase y la augmentation.</p>
 <p><strong>Caso 2: Entrenamiento con augmentation agresiva y validacion numerica.</strong></p>
 <pre><code class="language-python">import albumentations as A
 from albumentations.pytorch import ToTensorV2
@@ -387,7 +393,7 @@ def build_augmentation_pipeline(image_size: tuple[int, int]) -&gt; A.Compose:
     """Augmentation balanced: geometria + color, sin destruccion semantica."""
     return A.Compose(
         [
-            A.RandomResizedCrop(size=image_size, scale=(0.7, 1.0), p=0.5),
+            A.RandomResizedCrop(size=image_size, scale=(0.7, 1.0), p=1.0),
             A.HorizontalFlip(p=0.5),
             A.RandomBrightnessContrast(
                 brightness_limit=0.2, contrast_limit=0.2, p=0.5,
@@ -403,7 +409,7 @@ def build_augmentation_pipeline(image_size: tuple[int, int]) -&gt; A.Compose:
             ToTensorV2(),
         ]
     )</code></pre>
-<p>Verificacion esperada: tras pasar 100 imagenes por el pipeline, el tensor resultante debe tener shape <code>(B, 3, 256, 256)</code>, media aproximada $\mu \approx 0.0$ y desviacion $\sigma \approx 1.0$ (por la normalizacion con stats de ImageNet). Si la media esta lejos de cero, tu augmentation esta rota o estas normalizando dos veces — falla al toque y es de las primeras cosas a chequear.</p>
+<p>Verificacion esperada: tras pasar 100 imagenes por el pipeline, el tensor resultante debe tener shape <code>(B, 3, 256, 256)</code>, media cercana a $\mu \approx 0.0$ y desviacion cercana a $\sigma \approx 1.0$ si tus imagenes se parecen a las de ImageNet (en CT o satelital pueden desviarse sin que sea un error). Si la media esta muy lejos de cero, tu augmentation esta rota o estas normalizando dos veces — es de las primeras cosas a chequear.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: Loss se queda en ~0.45 y la mascara predice siempre background</h3>
 <p>Causa tipica: learning rate muy alto, desbalance extremo de clases (95% pixeles son fondo), o encoder freezado mal. Reproduccion y deteccion:</p>
@@ -419,34 +425,35 @@ def class_distribution_report(dataloader, num_classes: int) -&gt; str:
              for c in range(num_classes)]
     return "Distribucion de pixeles:\n" + "\n".join(lines)
 
-print(class_distribution_report(train_loader, num_classes=4))
+print(class_distribution_report(train_loader, num_classes=3))
 # Si minoritaria &lt; 3%, hay desbalance fuerte</code></pre>
-<p>Si la clase minoritaria tiene $< 3\%$ de pixeles, el modelo converge al "trivial solution" de predecir todo background. Tres soluciones validas, en orden de esfuerzo: (1) usar <strong>Dice Loss</strong> solo o combinado con CE (ignora desbalance por construccion geometrica), (2) agregar <strong>pesos por clase</strong> en <code>nn.CrossEntropyLoss(weight=torch.tensor([1.0, 12.0, 8.0]))</code> inversamente proporcionales a la frecuencia, (3) <strong>oversampling</strong> de imagenes con clase rara replicandolas en el dataset.</p>
+<p>Si la clase minoritaria tiene $&lt; 3\%$ de pixeles, el modelo converge al "trivial solution" de predecir todo background. Tres soluciones validas, en orden de esfuerzo: (1) usar <strong>Dice Loss</strong> solo o combinado con CE (ignora desbalance por construccion geometrica), (2) agregar <strong>pesos por clase</strong> en <code>nn.CrossEntropyLoss(weight=torch.tensor([1.0, 12.0, 8.0]))</code> inversamente proporcionales a la frecuencia, (3) <strong>oversampling</strong> de imagenes con clase rara replicandolas en el dataset.</p>
 <h3>Problema 2: Predicciones con patron de tablero de ajedrez (checkerboard)</h3>
 <p>Si la prediccion muestra alternancia periodica entre clases (especialmente en zonas uniformes como cielo o fondo), tu decoder esta usando transposed convolution mal configurada o stride incompatible con el kernel. Deteccion rapida:</p>
-<pre><code class="language-python">pred = engine.predict(batch.images).numpy()  # (B, H, W) uint8
-horiz_diff = np.abs(pred[:, 1:] - pred[:, :-1]).mean()
-vert_diff = np.abs(pred[:, :, 1:] - pred[:, :, :-1]).mean()
+<pre><code class="language-python">pred = engine.predict(batch.images).numpy()  # (B, H, W) int64
+vert_diff = np.abs(pred[:, 1:] - pred[:, :-1]).mean()          # entre filas
+horiz_diff = np.abs(pred[:, :, 1:] - pred[:, :, :-1]).mean()   # entre columnas
 print(f"Dif horizontal: {horiz_diff:.4f}  /  vertical: {vert_diff:.4f}")
-# Si &gt; 0.15 hay checkerboard artifact fuerte (patron periodico)</code></pre>
-<p>Tres soluciones probadas: (1) <code>smp</code> por defecto ya usa bilinear+Conv en vez de t-conv, asi que esto solo aparece si forzaste <code>upsampling=4</code> en la config; cambialo a <code>upsampling=3</code> o deja el default. (2) Agregar <code>torch.nn.Conv2d(C, C, kernel_size=3, padding=1)</code> al final como "smoothing head" que promedia el artifact. (3) Post-procesado con <code>cv2.medianBlur(mask, (5,5))</code> antes de devolver — barato y elimina el ruido periodico.</p>
+# Si &gt; 0.15 hay checkerboard artifact fuerte (umbral orientativo: depende
+# del numero de clases y de sus ids)</code></pre>
+<p>Tres soluciones probadas: (1) <code>smp</code> por defecto ya usa interpolacion + Conv en vez de t-conv, asi que esto solo aparece si montaste un decoder custom con <code>ConvTranspose2d</code>; cambialo por <code>nn.Upsample</code> + <code>Conv2d</code> o usa un kernel divisible por el stride. (2) Agregar <code>torch.nn.Conv2d(C, C, kernel_size=3, padding=1)</code> al final como "smoothing head" que promedia el artifact. (3) Post-procesado con <code>cv2.medianBlur(mask, 5)</code> (con <code>mask</code> en uint8) antes de devolver — barato y elimina el ruido periodico.</p>
 <h2>7. Optimizaciones de Produccion</h2>
-<p><strong>Tecnica 1: Compilacion con <code>torch.compile</code>.</strong> Reduce latencia 20-35% en inferencia batch en GPUs Ampere o superiores. Trade-off: el primer batch toma segundos (compilacion JIT), los siguientes vuelan. En serving continuo vale la pena; en notebooks interactivos molesta al primer <code>predict</code>. Solo aplicarlo despues de validar accuracy — un modelo inestable no se compila bien:</p>
+<p><strong>Tecnica 1: Compilacion con <code>torch.compile</code>.</strong> Puede reducir la latencia en inferencia batch (el factor depende del modelo y la GPU: mide). Trade-off: el primer batch toma segundos (compilacion JIT), los siguientes vuelan. En serving continuo vale la pena; en notebooks interactivos molesta al primer <code>predict</code>. Solo aplicarlo despues de validar accuracy — un modelo inestable no se compila bien:</p>
 <pre><code class="language-python">compiled_model = torch.compile(
     engine.model, mode="reduce-overhead", fullgraph=True,
 )
 with torch.no_grad():
     logits = compiled_model(images.to(config.device))</code></pre>
-<p><strong>Tecnica 2: Mixed precision + channels_last memory format.</strong> Aproximadamente 1.5x speedup en GPUs modernas. Trade-off: logits en fp16 tienen ~3 decimales menos de precision; si necesitas medicion exacta de area en $cm^2$ para reportes regulatorios, quedate en fp32. Para segmentacion visual y overlay es mas que suficiente:</p>
+<p><strong>Tecnica 2: Mixed precision + channels_last memory format.</strong> Suele dar un speedup moderado en GPUs modernas (mide el tuyo). Trade-off: los logits en fp16 tienen bastante menos precision (~3 digitos significativos); si necesitas medicion exacta de area en $cm^2$ para reportes regulatorios, quedate en fp32. Para segmentacion visual y overlay es mas que suficiente:</p>
 <pre><code class="language-python">engine.model = engine.model.to(memory_format=torch.channels_last)
-with torch.amp.autocast(device=config.device, dtype=torch.float16):
+with torch.amp.autocast(device_type=config.device, dtype=torch.float16):
     logits = engine.model(images.to(memory_format=torch.channels_last))</code></pre>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><code>segmentation-models-pytorch</code> te entrega arquitectura <strong>probada por la literatura</strong> (U-Net, Ronneberger 2015; aun vigente 10 anos despues) con encoder preentrenado — no reinventes la rueda ni te quemes con bugs de shape mismatches.</li>
 </ul>
 <ul>
-  <li>El <strong>stack de loss</strong> <code>Dice + CE</code> combinado cubre el 95% de casos con desbalance; solo anade Focal Loss ($\gamma = 2$) si tienes clases raras extremo en datasets de inspeccion industrial.</li>
+  <li>El <strong>stack de loss</strong> <code>Dice + CE</code> combinado cubre la mayoria de los casos con desbalance; solo anade Focal Loss ($\gamma = 2$) si tienes clases raras extremo en datasets de inspeccion industrial.</li>
 </ul>
 <ul>
   <li><strong>Validacion numerica por clase, no solo el promedio.</strong> Una sola clase cayendo de $0.82$ a $0.41$ de $mIoU$ es indicador temprano de drift o de data shift — no lo dejes pasar.</li>
@@ -455,7 +462,7 @@ with torch.amp.autocast(device=config.device, dtype=torch.float16):
   <li><strong>Post-procesado minimo viable</strong>: umbral por clase ($p > 0.5$) + morphological closing (<code>cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)</code>). CRF o CRFasRNN solo si el budget de latencia lo justifica.</li>
 </ul>
 <ul>
-  <li>Antes de promover a produccion, <strong>exporta a ONNX o TorchScript</strong> y valida paridad numerica: $\max(|y_{torch} - y_{onnx}|) < 1 \times 10^{-3}$ sobre el mismo batch. Cualquier diferencia mayor esconde un bug en el tracing.</li>
+  <li>Antes de promover a produccion, <strong>exporta a ONNX o TorchScript</strong> y valida paridad numerica: $\max(|y_{torch} - y_{onnx}|) &lt; 1 \times 10^{-3}$ sobre el mismo batch. Cualquier diferencia mayor esconde un bug en el tracing.</li>
 </ul>
 <p>Pilas con esto: el vitralista no improvisa con el vidrio, mide cada corte, marca cada pieza. Tu pipeline de segmentacion tampoco deberia salir a produccion sin haber validado por clase, en numero, no en dibujo bonito sobre un JPEG.</p>
 <p>— <em>Hector Fabian, Dia 110/365.</em> 🧠</p>

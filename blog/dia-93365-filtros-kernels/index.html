@@ -141,10 +141,10 @@ nav {
 <p>La parte clave que casi nadie internaliza: el colador no distingue entre particulas utiles y ruido. El colador distingue entre particulas pequenas y grandes. Si tu ruido es chiquito y tu senal tambien, no hay colador magico que los separe. Ahi es donde entra disenar bien el kernel.</p>
 <h3>1.2 La matematica formal</h3>
 <p>Un filtro o kernel en procesamiento de imagenes es una matriz pequena (tipicamente 3x3, 5x5 o 7x7) cuyos valores se aplican a cada vecindad local de la imagen mediante una operacion llamada convolucion discreta en 2D.</p>
-<p>La operacion matematica fundamental es la convolucion 2D entre una imagen de entrada $I$ y un kernel $K$ de tamano $(2k+1) \times (2k+1)$:</p>
+<p>La operacion fundamental, la que se llama "convolucion" en procesamiento de imagenes (estrictamente es correlacion cruzada: el kernel no se invierte), entre una imagen de entrada $I$ y un kernel $K$ de tamano $(2k+1) \times (2k+1)$ es:</p>
 $$(I * K)(x, y) = \sum_{i=-k}^{k} \sum_{j=-k}^{k} I(x+i, y+j) \cdot K(i, j)$$
 <p>Donde cada simbolo significa: $(x, y)$ son las coordenadas del pixel de salida, $i$ y $j$ recorren el vecindario centrado en el kernel, $I(x+i, y+j)$ es el valor de intensidad (o canal de color) del pixel de entrada desplazado, $K(i, j)$ es el peso del kernel en la posicion $(i, j)$, y el producto $I \cdot K$ se suma sobre toda la vecindad para producir un unico escalar de salida.</p>
-<p>Una variante relacionada es la correlacion cruzada (que es lo que <code>cv2.filter2D</code> hace por defecto, kernel no invertido):</p>
+<p>La convolucion estricta de la teoria de senales invierte el kernel. La formula anterior es lo que <code>cv2.filter2D</code> hace por defecto (kernel no invertido); la convolucion estricta es:</p>
 $$(I \otimes K)(x, y) = \sum_{i=-k}^{k} \sum_{j=-k}^{k} I(x+i, y+j) \cdot K(-i, -j)$$
 <p>Para kernels simetricos (como el Gaussiano), convolucion y correlacion dan el mismo resultado, asi que en la practica se intercambian sin distincion. La diferencia aparece cuando el kernel es asimetrico, por ejemplo un motion blur diagonal.</p>
 <p>El kernel Gaussiano se define como:</p>
@@ -156,16 +156,16 @@ $$G_x = \begin{pmatrix} -1 & 0 & 1 \\ -2 & 0 & 2 \\ -1 & 0 & 1 \end{pmatrix}$$
 $$G_y = \begin{pmatrix} -1 & -2 & -1 \\ 0 & 0 & 0 \\ 1 & 2 & 1 \end{pmatrix}$$
 <p>La magnitud del gradiente en cada pixel se calcula como:</p>
 $$|G| = \sqrt{G_x^2 + G_y^2}$$
-<p>Con $\theta = \arctan\left(\frac{G_y}{G_x}\right)$ indicando la direccion del borde. Esta magnitud es lo que <code>cv2.Canny</code> usa internamente para decidir si un pixel es borde o no.</p>
+<p>Con $\theta = \arctan\left(\frac{G_y}{G_x}\right)$ indicando la direccion del gradiente (perpendicular al borde). Esta magnitud es lo que <code>cv2.Canny</code> usa internamente para decidir si un pixel es borde o no (por defecto la aproxima con $|G_x| + |G_y|$; con <code>L2gradient=True</code> usa la raiz).</p>
 <h2>2. Como <code>cv2.filter2D</code> resuelve esto por vos</h2>
 <p><code>cv2.filter2D(src, ddepth, kernel)</code> aplica el kernel que le pases a la imagen completa, sin que vos escribas el loop anidado sobre cada pixel. La funcion:</p>
 <ol>
-  <li>Convierte el kernel a una representacion interna optimizada. Si el kernel es separable (puede factorizarse como $K = k_x \cdot k_y^T$), usa dos pasadas 1D en lugar de una 2D, lo cual reduce el costo de $O(N^2)$ a $O(2N)$.</li>
-  <li>Itera sobre cada pixel $(x, y)$ de la imagen y calcula la suma ponderada del vecindario usando instrucciones SIMD (SSE/AVX en CPU, kernels CUDA si compilaste con soporte GPU).</li>
+  <li>Convierte el kernel a una representacion interna optimizada. Ojo: <code>filter2D</code> NO detecta si el kernel es separable ($K = k_x \cdot k_y^T$); aplica el kernel 2D tal cual (y con kernels grandes puede usar la DFT internamente). Para aprovechar la separabilidad hay que usar <code>cv2.sepFilter2D</code>.</li>
+  <li>Itera sobre cada pixel $(x, y)$ de la imagen y calcula la suma ponderada del vecindario usando instrucciones SIMD (SSE/AVX en CPU; CUDA solo con el modulo aparte <code>cv2.cuda</code>).</li>
   <li>Acumula en el buffer de salida con el tipo de dato <code>ddepth</code> indicado (puede ser <code>-1</code> para preservar el tipo de entrada, o <code>cv2.CV_64F</code> para precision extendida).</li>
   <li>Aplica el border mode especificado (<code>BORDER_REFLECT</code>, <code>BORDER_REPLICATE</code>, etc.) para los pixeles del borde donde el kernel se sale de la imagen.</li>
 </ol>
-<p>Cuando vos le pasas un kernel separable, por ejemplo un Gaussiano que puede escribirse como $K = k_x \cdot k_y^T$, <code>cv2.sepFilter2D</code> lo detecta y lo aplica como dos pasadas 1D en lugar de una 2D. Esto es $O(2N)$ en lugar de $O(N^2)$ para un kernel $N \times N$.</p>
+<p>Cuando tienes un kernel separable, por ejemplo un Gaussiano que puede escribirse como $K = k_x \cdot k_y^T$, le pasas los dos vectores 1D a <code>cv2.sepFilter2D</code> y los aplica como dos pasadas 1D en lugar de una 2D. Esto es $O(2N)$ en lugar de $O(N^2)$ para un kernel $N \times N$.</p>
 <p>Diagrama de flujo del procesamiento interno:</p>
 <pre><code class="language-text">Input Image (uint8/uint16/float32)
         |
@@ -180,10 +180,10 @@ $$|G| = \sqrt{G_x^2 + G_y^2}$$
             v
 +---------------------------+
 | Choose execution path:    |
-|  - Separable kernel -&gt;    |
-|    2x 1D passes           |
-|  - Non-separable -&gt;       |
-|    Direct 2D convolution  |
+|  - Kernel pequeno -&gt;      |
+|    correlacion directa    |
+|  - Kernel grande -&gt;       |
+|    DFT (internamente)     |
 +-----------+---------------+
             |
             v
@@ -221,7 +221,7 @@ kernel_sharpen = np.array([
 ], dtype=np.float32)
 
 salida = cv2.filter2D(img, ddepth=-1, kernel=kernel_sharpen)</code></pre>
-<p><code>cv2.Canny</code> en cambio es un detector de bordes completo de cuatro pasos: aplica un Gaussiano, calcula gradientes con Sobel, hace suppression no-maxima y aplica histeresis con doble umbral. Es optimo cuando queres "los bordes de la imagen" como output directo, sin controlar cada paso intermedio. Si queres tunear cada etapa por separado, mejor armar el pipeline a mano con Sobel + supresion no-maxima.</p>
+<p><code>cv2.Canny</code> en cambio es un detector de bordes completo: calcula gradientes con Sobel, hace supresion no-maxima y aplica histeresis con doble umbral (el suavizado Gaussiano previo NO lo hace por vos: aplicalo antes). Es optimo cuando queres "los bordes de la imagen" como output directo, sin controlar cada paso intermedio. Si queres tunear cada etapa por separado, mejor armar el pipeline a mano con Sobel + supresion no-maxima.</p>
 <h2>4. Implementacion Production-Ready: <code>KernelFilterEngine</code></h2>
 <h3>4.1 Tipos y protocolos</h3>
 <pre><code class="language-python">from __future__ import annotations
@@ -375,7 +375,7 @@ logger = logging.getLogger(__name__)</code></pre>
     def _kernel_sharpen(k: int, sigma: float) -&gt; np.ndarray:
         base = np.zeros((k, k), dtype=np.float32)
         center = k // 2
-        base[center, center] = k * k - 1.0
+        base[center, center] = k * k  # suma 1: identidad + pasa-altas
         for i in range(k):
             for j in range(k):
                 if i == center and j == center:
@@ -430,9 +430,9 @@ logger = logging.getLogger(__name__)</code></pre>
                  [ 0, -1,  0]],
                 dtype=np.float32,
             )
-        sample = np.zeros((k, k), dtype=np.uint8)
-        sample_lap = cv2.Laplacian(sample, ddepth=cv2.CV_32F, ksize=k)
-        return sample_lap.astype(np.float32)
+        raise KernelValidationError(
+            f"Laplaciano solo definido para k=3, recibido k={k}."
+        )
 
     @staticmethod
     def _kernel_edge_detect(k: int, sigma: float) -&gt; np.ndarray:
@@ -545,7 +545,7 @@ config = FilterConfig(
 # Calculo a mano del valor central:
 #   G(0,0) = exp(0) / (2 * pi * 1.0^2) = 1 / (2 * pi) ~= 0.1592
 # Pero como el kernel esta normalizado por su suma, el maximo real
-# es mayor (~0.4026). Lo verificamos numericamente:
+# es mayor (~0.1621). Lo verificamos numericamente:
 kernel = engine.build_kernel(config)
 stats = FilterInspector.kernel_stats(kernel)
 
@@ -594,16 +594,16 @@ edges = cv2.Canny(blurred, threshold1=80, threshold2=200)
 edge_density = float((edges &gt; 0).sum()) / edges.size
 print(f"Densidad de bordes: {edge_density:.4f}")
 
-# Verificacion numerica: una fachada tipica deberia tener entre
-# 0.05 y 0.20 de pixeles de borde. Si tienes &lt; 0.01, las imagenes
-# estan desenfocadas; si tienes &gt; 0.35, hay mucho ruido.
+# Verificacion numerica (orientativa, no medida: depende de la escena y de los
+# umbrales de Canny): si tienes &lt; 0.01 las imagenes pueden estar desenfocadas;
+# si tienes &gt; 0.35, probablemente hay mucho ruido.
 assert 0.01 &lt; edge_density &lt; 0.40, (
     f"Densidad {edge_density:.4f} fuera de rango esperable "
     f"para esta escena. Revisa iluminacion o parametros del suavizado."
 )</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>6.1 Bug: La imagen sale completamente negra o blanca</h3>
-<p><strong>Causa</strong>: dtype de salida incompatible con el rango del kernel. Si usas <code>cv2.CV_8U</code> con un kernel cuya suma es 9 (como el Laplacian puro), los valores se desbordan y se saturan a 0 o 255.</p>
+<p><strong>Causa</strong>: dtype de salida incompatible con el rango del kernel. Si usas <code>ddepth=-1</code> (uint8) con un kernel derivativo (suma 0, como el Laplaciano), los valores negativos se saturan a 0 y pierdes la mitad de la respuesta; con kernels de suma mayor a 1 (por ejemplo 9) los valores altos se saturan a 255.</p>
 <p>Codigo que reproduce:</p>
 <pre><code class="language-python">import cv2
 import numpy as np
@@ -612,7 +612,7 @@ img = cv2.imread("prueba.png", cv2.IMREAD_GRAYSCALE)
 laplacian_naive = cv2.filter2D(img, -1, np.array([
     [0, -1, 0], [-1, 4, -1], [0, -1, 0]
 ], dtype=np.float32))
-# Resultado: imagen casi toda en 0 y 255, perdiste toda la informacion.</code></pre>
+# Resultado: imagen casi toda negra (los negativos se saturan a 0): perdiste la mitad de la informacion.</code></pre>
 <p><strong>Deteccion numerica</strong>: Imprime <code>unique, counts = np.unique(filtered_image, return_counts=True)</code> y mira si mas del 80% de los pixeles estan en 0 o 255. Si es asi, estas saturado.</p>
 <p><strong>Soluciones concretas</strong>:</p>
 <ol>
@@ -622,19 +622,19 @@ laplacian_naive = cv2.filter2D(img, -1, np.array([
 </ol>
 <h3>6.2 Bug: Bordes detectados donde no deberian haber</h3>
 <p><strong>Causa</strong>: Parametros <code>threshold1</code> y <code>threshold2</code> de <code>cv2.Canny</code> demasiado bajos, o imagen sin suavizado previo amplificando el ruido hasta el nivel de gradiente real.</p>
-<p><strong>Deteccion numerica</strong>: Aplicar <code>cv2.Canny</code> y calcular <code>edge_density = (edges > 0).sum() / edges.size</code>. Si es mayor al 30%, hay falsos positivos masivos. Un buen detector sobre una escena natural deberia dar entre 5% y 20%.</p>
+<p><strong>Deteccion numerica</strong>: Aplicar <code>cv2.Canny</code> y calcular <code>edge_density = (edges > 0).sum() / edges.size</code>. Si es mayor al 30%, hay falsos positivos masivos. Sobre una escena natural suele dar entre unos pocos puntos porcentuales y ~20% (orientativo; depende de la escena).</p>
 <p><strong>Soluciones concretas</strong>:</p>
 <ol>
-  <li>Subir <code>threshold1</code> y <code>threshold2</code> proporcionalmente. Regla empirica: <code>threshold2 = 2 <em> threshold1</code> a <code>3 </em> threshold1</code>. Los pixeles con magnitud entre <code>threshold1</code> y <code>threshold2</code> se mantienen solo si estan conectados a pixeles arriba de <code>threshold2</code>.</li>
+  <li>Subir <code>threshold1</code> y <code>threshold2</code> proporcionalmente. Regla empirica: <code>threshold2 = 2 * threshold1</code> a <code>3 * threshold1</code>. Los pixeles con magnitud entre <code>threshold1</code> y <code>threshold2</code> se mantienen solo si estan conectados a pixeles arriba de <code>threshold2</code>.</li>
   <li>Aplicar <code>cv2.GaussianBlur(img, (5, 5), 1.0)</code> antes de <code>cv2.Canny</code>. Esto reduce ruido y deja solo los bordes reales.</li>
   <li>Si la iluminacion es desigual: ecualizar con <code>cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))</code> antes de pasar a Canny. Bordes con contraste local bajo se hacen visibles.</li>
-  <li>Para control fino donde Canny se queda corto, considera usar detectores basados en Hessian o Structured Edges de skimage, que son mas costosos pero estables.</li>
+  <li>Para control fino donde Canny se queda corto, considera usar detectores basados en Hessian o Structured Edges (<code>cv2.ximgproc</code>), que son mas costosos pero estables.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
-<h3>7.1 Grayscale antes de filtrar: 3x speedup gratis</h3>
-<p>Si tu pipeline downstream no necesita color, convierte a grises antes de filtrar con <code>cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)</code>. Reduces 3x el tamano de datos y 2-3x el tiempo de filtro en operaciones intensivas. Trade-off: pierdes informacion de color que ciertos kernels podrian explotar (deteccion de piel por diferencia cromatica, segmentacion por matiz). En general, color rara vez vale 3x mas procesamiento.</p>
+<h3>7.1 Grayscale antes de filtrar: 3x menos datos</h3>
+<p>Si tu pipeline downstream no necesita color, convierte a grises antes de filtrar con <code>cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)</code>. Reduces 3x el tamano de datos y el tiempo de filtro baja en una proporcion parecida (mide en tu caso). Trade-off: pierdes informacion de color que ciertos kernels podrian explotar (deteccion de piel por diferencia cromatica, segmentacion por matiz). En general, color rara vez vale 3x mas procesamiento.</p>
 <h3>7.2 Kernel separable para filtros grandes</h3>
-<p>Pre-calcular el kernel Gaussiano con <code>cv2.getGaussianKernel(ksize, sigma)</code> y usarlo con <code>cv2.sepFilter2D(img, -1, k1d, k1d)</code> en vez de construir un 2D completo. Para un kernel 15x15: pasas de $15^2 = 225$ multiplicaciones por pixel a $15 + 15 = 30$. Es aproximadamente 7x mas rapido. Trade-off: solo aplica a kernels separables. El Gaussiano lo es (porque $G(x, y) = G(x) \cdot G(y)$), pero Sobel, Laplacian, sharpen y emboss no lo son. Para esos, <code>cv2.filter2D</code> directo y no hay atajo.</p>
+<p>Pre-calcular el kernel Gaussiano con <code>cv2.getGaussianKernel(ksize, sigma)</code> y usarlo con <code>cv2.sepFilter2D(img, -1, k1d, k1d)</code> en vez de construir un 2D completo. Para un kernel 15x15: pasas de $15^2 = 225$ multiplicaciones por pixel a $15 + 15 = 30$. Es aproximadamente 7x menos multiplicaciones (el tiempo real depende del hardware). Trade-off: solo aplica a kernels separables. El Gaussiano lo es (porque $G(x, y) = G(x) \cdot G(y)$), igual que Sobel ($[1,2,1]^T \cdot [-1,0,1]$), pero Laplacian, sharpen y emboss no lo son. Para esos, <code>cv2.filter2D</code> directo y no hay atajo.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li>Si dominas kernels, puedes implementar preprocesamiento especifico para tu caso sin reentrenar modelos. Te ahorra GPU, tiempo de ingenieros y tickets cruzados.</li>

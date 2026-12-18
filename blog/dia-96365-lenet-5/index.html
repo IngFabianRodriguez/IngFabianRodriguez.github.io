@@ -123,7 +123,7 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: La abuela de todas las CNN</h2>
-<p>Hay un paper de 1998 que sigue siendo la primera diapositiva de cualquier curso decente de vision por computador. LeCun, Bottou, Bengio y Haffner lo publicaron en Proceedings of the IEEE (86(11): 2278-2324): "Gradient-Based Learning Applied to Document Recognition". Veintisiete anos despues, tu Vision Transformer de hace seis meses ya quedo obsoleto y este paper sigue ahi, inmutable, ensinando los mismos tres mecanismos que mueven todo lo que vino despues: convolucion, pooling y fully connected.</p>
+<p>Hay un paper de 1998 que sigue siendo la primera diapositiva de cualquier curso decente de vision por computador. LeCun, Bottou, Bengio y Haffner lo publicaron en Proceedings of the IEEE (86(11): 2278-2324): "Gradient-Based Learning Applied to Document Recognition". Veintisiete anos despues, tu Vision Transformer de hace seis meses ya quedo obsoleto y este paper sigue ahi, inmutable, ensenando los mismos tres mecanismos que mueven todo lo que vino despues: convolucion, pooling y fully connected.</p>
 <p>LeNet-5 nacio para resolver un problema concreto y nada academico: leer los digitos manuscritos en los cheques que pasaban por los bancos americanos a finales de los 90. El sistema comercial lo desarrollo NCR/AT&T y proceso millones de cheques reales. Platas reales, no benchmarks de ImageNet. Esa es la vara.</p>
 <p>Hoy vas a implementar LeNet-5 a mano en PyTorch. No con un <code>from torchvision.models import ...</code> magico. Con <code>nn.Conv2d</code>, <code>nn.AvgPool2d</code> y <code>nn.Linear</code> apilados uno por uno, con la forma de cada tensor verificada y los parametros contados a mano. Por que? Porque la unica forma de entender por que AlexNet anadio ReLUs y dropout, por que VGG apilo bloques de 3x3, por que ResNet invento el skip connection, es haber contado a mano los ~60K parametros de LeNet-5 y haber visto como la informacion fluye de un tensor <code>1x32x32</code> hasta un vector de 10 logits.</p>
 <p>Asi que hagale pues: abre el editor, y vamos a ver que se siente construir la red que fundo todo.</p>
@@ -545,7 +545,7 @@ def main() -&gt; None:
 
 if __name__ == "__main__":
     main()</code></pre>
-<p>En 10 epocas con CPU deberias pasar 99% de accuracy en test. En GPU, baja a <2 minutos totales.</p>
+<p>En 10 epocas deberias rondar 98.5-99% de accuracy en test (orden de magnitud esperado para esta arquitectura; mide en tu entorno). En GPU el tiempo total es de unos pocos minutos o menos.</p>
 <h3>Caso 2: Verificacion numerica de shapes</h3>
 <pre><code class="language-python">"""Verify layer-by-layer tensor shapes and parameter counts."""
 from lenet5 import LeNet5, LeNet5Config, verify_shapes
@@ -609,9 +609,9 @@ if __name__ == "__main__":
     digit, conf = predict_digit("test_digit.png", "lenet5_mnist.pt")
     print(f"Predicted digit: {digit} (confidence: {conf:.4f})")</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
-<h3>Problema 1: Shape mismatch en C1</h3>
-<p><strong>Sintoma</strong>: <code>RuntimeError: Calculated padded input size per channel: (1 x 28). Kernel size: (5 x 5).</code></p>
-<p><strong>Causa</strong>: estas pasando una imagen MNIST en su tamano nativo 28x28, pero LeNet-5 espera 32x32. El paper original redimensionaba las imagenes a 32x32 agregando padding de 2 pixeles por lado.</p>
+<h3>Problema 1: Shape mismatch (revienta en C5)</h3>
+<p><strong>Sintoma</strong>: <code>RuntimeError: Calculated padded input size per channel: (4 x 4). Kernel size: (5 x 5). Kernel size can't be greater than actual input size</code></p>
+<p><strong>Causa</strong>: estas pasando una imagen MNIST en su tamano nativo 28x28, pero LeNet-5 espera 32x32. Con 28x28: C1 da 24, el pooling 12, C3 da 8, el pooling 4, y el kernel de 5 de C5 no cabe en 4x4. El paper original redimensionaba las imagenes a 32x32 agregando padding de 2 pixeles por lado.</p>
 <pre><code class="language-python"># REPRODUCE EL BUG
 import torch
 from lenet5 import LeNet5, LeNet5Config
@@ -622,12 +622,12 @@ out = model(x)  # RuntimeError</code></pre>
 <p><strong>Soluciones</strong> (de mas fiel al paper a mas pragmaticas):</p>
 <ol>
   <li>Agregar <code>transforms.Resize((32, 32))</code> o <code>transforms.Pad(2)</code> en el pipeline de preprocesamiento. Esto es lo correcto historicamente.</li>
-  <li>Cambiar el primer <code>nn.Conv2d</code> a <code>kernel_size=3</code>, que mantiene el output espacial. Requiere re-calcular parametros de toda la red porque cambia el feature map de C3.</li>
+  <li>Cambiar el primer <code>nn.Conv2d</code> a <code>kernel_size=3, padding=1</code>, que mantiene 28x28 en C1 y deja el resto de la red con los mismos shapes que con 32x32. Cambian los parametros de C1: $(3 \cdot 3 \cdot 1 + 1) \cdot 6 = 60$ en vez de 156.</li>
   <li>Usar <code>padding=2</code> en el primer conv. Equivale matematicamente a la opcion 1, pero no requiere preprocesamiento.</li>
 </ol>
-<h3>Problema 2: Perdida se va a NaN en la primera epoca</h3>
-<p><strong>Sintoma</strong>: <code>loss=nan</code> despues de unos pocos batches. A veces <code>loss=inf</code> antes de pasar a NaN.</p>
-<p><strong>Causa</strong>: learning rate demasiado alto. LeNet-5 con tanh se satura rapido si el LR empuja los pesos a zonas donde tanh satura.</p>
+<h3>Problema 2: Perdida inestable o enorme en la primera epoca</h3>
+<p><strong>Sintoma</strong>: la loss salta a valores enormes despues de unos pocos batches (a veces <code>inf</code> o <code>NaN</code>).</p>
+<p><strong>Causa</strong>: learning rate demasiado alto. LeNet-5 con tanh se satura rapido si el LR empuja los pesos a zonas donde tanh satura, y los logits se vuelven enormes.</p>
 <pre><code class="language-python"># REPRODUCE EL BUG
 import torch
 from torch.optim import Adam
@@ -637,18 +637,21 @@ model = LeNet5(LeNet5Config(num_classes=10, in_channels=1))
 optimizer = Adam(model.parameters(), lr=1.0)  # Demasiado alto
 x = torch.randn(64, 1, 32, 32)
 y = torch.randint(0, 10, (64,))
-logits = model(x)
-loss = torch.nn.functional.cross_entropy(logits, y)
-loss.backward()  # Probables NaNs en los grads</code></pre>
+for _ in range(20):
+    optimizer.zero_grad()
+    loss = torch.nn.functional.cross_entropy(model(x), y)
+    loss.backward()
+    optimizer.step()
+    print(loss.item())  # inestable o muy alta con lr=1.0 (compara con lr=1e-3)</code></pre>
 <p><strong>Soluciones</strong>:</p>
 <ol>
   <li>Bajar el LR a <code>1e-3</code> o <code>5e-4</code>. Para LeNet-5 en MNIST, esto converge estable.</li>
   <li>Agregar <code>torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)</code> despues de <code>loss.backward()</code>. Esto recorta grads extremos antes del <code>optimizer.step()</code>.</li>
-  <li>Verificar que la inicializacion es la del paper (Kaiming con tanh). Si alguien cambio a default Xavier sin ajustar, LeNet-5 puede explotar.</li>
+  <li>Verificar la inicializacion: la del paper era uniforme en $[-2.4/F_i, 2.4/F_i]$; aqui usamos Kaiming (tanh) en conv y Xavier en lineales. Pesos iniciales enormes saturan tanh desde el primer paso.</li>
 </ol>
 <h3>Problema 3: Dimension del batch perdida</h3>
-<p><strong>Sintoma</strong>: <code>RuntimeError: Expected 4-dimensional input for 4-dimensional weight [6, 1, 5, 5], but got 3-dimensional input of size [32, 32]</code></p>
-<p><strong>Causa</strong>: olvidaste agregar la dimension de batch y/o canales. <code>nn.Conv2d</code> espera $(N, C, H, W)$ siempre.</p>
+<p><strong>Sintoma</strong>: <code>RuntimeError: Expected 3D (unbatched) or 4D (batched) input to conv2d, but got input of size: [32, 32]</code></p>
+<p><strong>Causa</strong>: olvidaste agregar la dimension de batch y/o canales. <code>nn.Conv2d</code> espera $(N, C, H, W)$ (o $(C, H, W)$ sin batch en versiones recientes).</p>
 <pre><code class="language-python"># REPRODUCE EL BUG
 import torch
 from lenet5 import LeNet5, LeNet5Config
@@ -662,8 +665,8 @@ out = model(x)  # RuntimeError</code></pre>
 elif x.ndim == 3:
     x = x.unsqueeze(0)  # (C, H, W) -&gt; (1, C, H, W)</code></pre>
 <h3>Problema 4: CrossEntropy con softmax</h3>
-<p><strong>Sintoma</strong>: losses consistentes en 0.0 o NaN. Accuracy estable en 10% (chance).</p>
-<p><strong>Causa</strong>: <code>nn.CrossEntropyLoss</code> ya aplica log-softmax internamente. Si le pasas probabilidades, haces doble softmax y el gradiente explota.</p>
+<p><strong>Sintoma</strong>: la loss se estanca por encima de ~1.46 y el entrenamiento es lento o plano.</p>
+<p><strong>Causa</strong>: <code>nn.CrossEntropyLoss</code> ya aplica log-softmax internamente. Si le pasas probabilidades, haces doble softmax: la probabilidad maxima posible tras el segundo softmax es $e/(e+9) \approx 0.23$ (con 10 clases), asi que la loss no baja de $-\ln(0.23) \approx 1.46$ y los gradientes se aplastan.</p>
 <pre><code class="language-python"># REPRODUCE EL BUG
 import torch
 import torch.nn.functional as F
@@ -674,11 +677,11 @@ x = torch.randn(4, 1, 32, 32)
 y = torch.randint(0, 10, (4,))
 logits = model(x)
 probs = F.softmax(logits, dim=1)  # Doble softmax entrante
-loss = F.cross_entropy(probs, y)  # Numericamente inestable</code></pre>
+loss = F.cross_entropy(probs, y)  # Gradientes aplastados: la loss no baja de ~1.46</code></pre>
 <p><strong>Solucion</strong>: pasar <code>logits</code> directamente, sin softmax. Para inferencia, hace <code>F.softmax(model(x), dim=1)</code> despues del forward pero sin meterlo al loss.</p>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>7.1 Mixed precision training con bfloat16</h3>
-<p>Con <code>bfloat16</code> (disponible en GPUs Ampere+), podes entrenar LeNet-5 ~2x mas rapido sin perder accuracy. Los pesos se mantienen en <code>float32</code> y solo las activaciones/gradientes van en <code>bfloat16</code> durante el forward/backward:</p>
+<p>Con <code>bfloat16</code> (disponible en GPUs Ampere+), podes reducir tiempo y memoria de entrenamiento en redes grandes (en LeNet-5 la ganancia es marginal). Los pesos se mantienen en <code>float32</code> y solo las activaciones/gradientes van en <code>bfloat16</code> durante el forward/backward:</p>
 <pre><code class="language-python">from torch.amp import autocast
 
 
@@ -709,7 +712,7 @@ def train_one_epoch_amp(
         total += data.size(0)
 
     return total_loss / total, correct / total</code></pre>
-<p><strong>Trade-off</strong>: en LeNet-5 la ganancia es marginal (la red es chiquita, el cuello de botella es data loading), pero en arquitecturas mas grandes vale oro. Si estas en CPU, esto no te sirve. Ademas, <code>bfloat16</code> puede perder precision en operaciones de reduccion (suma larga en matmul grande), asi que en redes gigantes se usa <code>GradScaler</code> con <code>float16</code>. Para LeNet-5 no es necesario.</p>
+<p><strong>Trade-off</strong>: en LeNet-5 la ganancia es marginal (la red es chiquita, el cuello de botella es data loading), pero en arquitecturas mas grandes vale oro. Si estas en CPU, esto no te sirve. Ademas, <code>bfloat16</code> tiene el rango de <code>float32</code> (no necesita <code>GradScaler</code>) pero menos precision; <code>float16</code> tiene mas precision pero rango corto, y por eso necesita <code>GradScaler</code>. Para LeNet-5 no es necesario nada de esto.</p>
 <h3>7.2 Export a TorchScript para inferencia</h3>
 <p>Si vas a desplegar LeNet-5 en un servicio de inferencia o en un dispositivo edge (Raspberry Pi, telefono via TorchMobile), queres un modelo que no dependa de Python:</p>
 <pre><code class="language-python">import torch
@@ -729,7 +732,7 @@ with torch.no_grad():
     x = torch.zeros(1, 1, 32, 32)
     logits = loaded(x)
     print(logits.shape)  # torch.Size([1, 10])</code></pre>
-<p><strong>Trade-off</strong>: TorchScript pierde flexibilidad (no podes cambiar la logica del forward en runtime sin re-scripting), pero el binario resultante es portable: corre en C++ sin Python, lo cual importa si despliegas en edge devices. Para LeNet-5 production-grade, este es el path recomendado.</p>
+<p><strong>Trade-off</strong>: TorchScript pierde flexibilidad (no podes cambiar la logica del forward en runtime sin re-scripting), pero el binario resultante es portable: corre en C++ sin Python, lo cual importa si despliegas en edge devices. TorchScript esta en modo mantenimiento: hoy considera tambien <code>torch.export</code> u ONNX segun tu runtime de destino.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Implementar LeNet-5 a mano en 2026 puede parecer nostalgico, pero hay tres razones concretas por las que vale la pena:</p>
 <ul>
@@ -743,10 +746,10 @@ with torch.no_grad():
   <li>Total params cuadra con la formula: 61706 para la version canonica</li>
   <li><code>model.eval()</code> antes de inferencia (apaga dropout, freeze BN si lo hubiera)</li>
   <li>Pesos guardados con <code>torch.save(model.state_dict(), path)</code> y cargados con <code>model.load_state_dict(...)</code>, no pickle del modelo completo</li>
-  <li>Inferencia envuelta en <code>torch.no_grad()</code> para ahorrar memoria y杜绝 grads</li>
+  <li>Inferencia envuelta en <code>torch.no_grad()</code> para ahorrar memoria y evitar construir el grafo de gradientes</li>
   <li>Si vas a edge: export a TorchScript o ONNX antes de desplegar</li>
 </ul>
-<p>Implementalo hoy. Mide cuanto tarda en entrenarse en MNIST hasta 99% (deberia ser <5 minutos en CPU). Despues corres <code>verify_shapes(model)</code> y contas los 61706 parametros uno por uno, capa por capa, hasta que la cuenta cuadre con la tabla de la seccion 1.2. Ese momento en que la cuenta cuadra, te queda claro por que esta red de 1998 sigue siendo la primera clase de cualquier curso serio de deep learning.</p>
+<p>Implementalo hoy. Mide cuanto tarda en entrenarse en MNIST hasta 99% (deberia tardar unos pocos minutos en CPU). Despues corres <code>verify_shapes(model)</code> y contas los 61706 parametros uno por uno, capa por capa, hasta que la cuenta cuadre con la tabla de la seccion 1.2. Ese momento en que la cuenta cuadra, te queda claro por que esta red de 1998 sigue siendo la primera clase de cualquier curso serio de deep learning.</p>
 <p>Hagale pues, parce: a desplegar, no a filosofar. ✋</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">

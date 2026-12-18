@@ -178,7 +178,7 @@ model = timm.create_model("resnet50", pretrained=True, num_classes=10)</code></p
 └─────────┬──────────┘    └──────────────────────┘
           │
           ▼
-    model (List[nn.Module])</code></pre>
+    model (nn.Module)</code></pre>
 <p>Lo crítico: la <strong>misma interfaz</strong> sirve para ResNet, EfficientNet, ViT, Swin o cualquier modelo que salió la semana pasada. Tu pipeline de entrenamiento no cambia cuando decides que ConvNeXt-Tiny rinde mejor que ResNet-50 para tu dominio.</p>
 <h2>3. <code>timm</code>: Uso Directo y Casos de Control Fino</h2>
 <p>Lo mínimo viable:</p>
@@ -317,6 +317,8 @@ class TimmClassifier:
         with torch.inference_mode():
             logits = self.model(x)
             probs = torch.softmax(logits, dim=-1)[0]
+        if self.device == "cuda":
+            torch.cuda.synchronize()  # sin esto mides solo el lanzamiento del kernel
         latency_ms = (time.perf_counter() - start) * 1000.0
 
         k = min(top_k, probs.shape[0])
@@ -467,8 +469,8 @@ for epoch in range(15):
         loss_sum += loss.item() * x.size(0)
         correct += (logits.argmax(1) == y).sum().item()
         total += x.size(0)
-    # Verificacion: con LR discriminativo, epoca 0 suele dar acc ~0.55-0.65
-    # Verificacion: epoca 8-12 deberia pasar 0.85 de accuracy en validacion
+    # Verificacion (orientativa, depende del dataset): la accuracy debe subir epoca a epoca
+    # y estabilizarse en validacion; si no sube, revisa preprocesamiento y labels
     print(f"epoch {epoch}: loss={loss_sum/total:.4f} acc={correct/total:.4f}")</code></pre>
 <h3>Caso 2: Feature extraction para búsqueda visual</h3>
 <pre><code class="language-python">import timm
@@ -493,19 +495,20 @@ def embed(path: str) -&gt; torch.Tensor:
 # Cosine similarity entre embeddings (base para retrieval, deduplicacion)
 a, b = embed("zapato_a.jpg"), embed("zapato_b.jpg")
 sim = F.cosine_similarity(a.unsqueeze(0), b.unsqueeze(0)).item()
-# Verificacion: &gt;0.7 si son el mismo producto, &lt;0.3 si no</code></pre>
+# Verificacion (orientativa): el mismo producto debe dar una similitud claramente mayor que uno distinto</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <p><strong>Problema 1 — Accuracy estancada cerca del azar</strong></p>
 <p>Síntoma: la red entrena, el loss baja, pero la accuracy se queda en $1/\text{num\_classes}$ (0.33 para 3 clases, 0.001 para 1000). Lo primero que sospecho: preprocesamiento mal alineado con el pre-entrenamiento.</p>
-<pre><code class="language-python"># Detector: compara la media/std de tu batch con la del modelo
+<pre><code class="language-python"># Detector: un batch bien normalizado debe tener media ~0 y std ~1 por canal
 cfg = timm.data.resolve_data_config({}, model=model)
 print("Expected mean/std:", cfg["mean"], cfg["std"])
 
 batch_mean = x.mean(dim=(0, 2, 3))
 batch_std = x.std(dim=(0, 2, 3))
 print("Actual batch mean/std:", batch_mean.tolist(), batch_std.tolist())
-# Verificacion: si batch_mean ≈ [0.485, 0.456, 0.406] y cfg["mean"] coincide, OK
-# Si batch_mean ≈ [0.5, 0.5, 0.5], estas normalizando dos veces o nunca</code></pre>
+# Verificacion: batch_mean ≈ 0 y batch_std ≈ 1 -> OK (normalizaste con cfg["mean"]/cfg["std"])
+# Si batch_mean ≈ [0.485, 0.456, 0.406] o ≈ [0.5, 0.5, 0.5], nunca normalizaste;
+# si los valores se van muy lejos de 0 y 1, normalizaste dos veces</code></pre>
 <p>Soluciones:</p>
 <ol>
   <li>Usar <code>timm.data.create_transform(**cfg)</code> en lugar de armar <code>transforms.Normalize</code> a mano.</li>
@@ -517,7 +520,7 @@ print("Actual batch mean/std:", batch_mean.tolist(), batch_std.tolist())
 <pre><code class="language-python">with torch.no_grad():
     logits = model(x_batch)
     print("logits stats:", logits.mean().item(), logits.std().item())
-    print("predicted dist:", torch.softmax(logits, -1).sum(0))</code></pre>
+    print("predicted dist:", torch.softmax(logits, -1).mean(0))</code></pre>
 <p>Si <code>logits.std() < 0.01</code> la red está colapsada. Si <code>predicted_dist</code> tiene una clase dominante >90% en todos los batches, el LR está mandando la cabeza a un mínimo degenerado.</p>
 <p>Soluciones:</p>
 <ol>
@@ -529,12 +532,12 @@ print("Actual batch mean/std:", batch_mean.tolist(), batch_std.tolist())
 <p>Sobrefit clásico. Detector numérico:</p>
 <pre><code class="language-python">train_loss, val_loss = 0.0, 0.0
 # ... despues de un epoch ...
-print(f"gap = {train_loss - val_loss:.4f}")
-# gap &gt; 0.3 → sobrefit severo</code></pre>
-<p>Soluciones: agregar <code>auto_augment="rand-m9-mstd0.5-inc1"</code> (de <code>timm.data</code>), <code>mixup=0.2</code>, <code>cutmix=1.0</code>, <code>drop_path</code> configurado en el modelo, y bajar épocas de 15 a 8. Si aún así el gap no baja, el problema es data quality, no arquitectura.</p>
+print(f"gap = {val_loss - train_loss:.4f}")
+# gap &gt; 0.3 → sobrefit severo (umbral orientativo)</code></pre>
+<p>Soluciones: agregar <code>auto_augment="rand-m9-mstd0.5-inc1"</code> (de <code>timm.data</code>), <code>timm.data.Mixup(mixup_alpha=0.2, cutmix_alpha=1.0)</code>, <code>drop_path</code> configurado en el modelo, y bajar épocas de 15 a 8. Si aún así el gap no baja, el problema es data quality, no arquitectura.</p>
 <h2>7. Optimizaciones de Producción</h2>
-<p><strong>Optimización 1 — TorchScript + fp16 para CPU serving</strong></p>
-<p>Trade-off: reduces latencia 2-3x y memoria 50%, pero pierdes flexibilidad (no puedes cambiar arquitectura en runtime).</p>
+<p><strong>Optimización 1 — TorchScript + fp16 para serving en GPU</strong></p>
+<p>Trade-off: fp16 reduce la memoria de los pesos a la mitad y en GPU suele bajar la latencia (cuánto depende del hardware: mídelo); en CPU muchas operaciones fp16 no están optimizadas y pueden ir más lento. Con TorchScript pierdes flexibilidad (no puedes cambiar arquitectura en runtime).</p>
 <pre><code class="language-python">import torch
 
 model_fp32 = timm.create_model("efficientnet_b0", pretrained=True).eval()
@@ -557,14 +560,16 @@ model_fp32 = timm.create_model("resnet18", pretrained=True).eval()
 model_int8 = q.quantize_dynamic(
     model_fp32, {torch.nn.Linear}, dtype=torch.qint8
 )
-# Tamaño: ~75% mas pequeño, latencia en CPU ~1.5-2x mas rapida</code></pre>
-<p>Trade-off: INT8 puede degradar accuracy 0.5-2pp en clases minoritarias. Mide siempre antes de desplegar.</p>
+# quantize_dynamic solo cuantiza las capas Linear: en resnet18 es solo la fc final
+# (~0.5M de ~11.7M parametros, ~4%), asi que el ahorro es minimo.
+# Para las convoluciones usa cuantizacion estatica (PTQ con calibracion) o QAT.</code></pre>
+<p>Trade-off: INT8 puede degradar accuracy, sobre todo en clases minoritarias. Mide siempre antes de desplegar.</p>
 <h2>8. Conclusión: Por Qué Esto te Salva el Pellejo en Producción</h2>
 <p>Resumen ejecutivo:</p>
 <ul>
-  <li><strong>No entrenes desde cero</strong>: usa <code>timm.create_model("...", pretrained=True)</code>. El costo marginal de un modelo pre-entrenado es ~5 minutos de descarga; el de entrenar ResNet-50 desde cero es 8 horas de GPU.</li>
-  <li><strong>Reutiliza la configuración de preprocesamiento</strong>: <code>timm.data.resolve_data_config()</code> y <code>create_transform()</code> son tu contrato con el modelo. Inventar tu propio <code>Normalize</code> es la primera causa de精度-basura en producción.</li>
-  <li><strong>Separa backbone y cabeza</strong> para transfer learning: LR bajo (<code>1e-5</code>) en el primero, alto (<code>1e-3</code>) en la segunda. Esta sola decisión duplica tu accuracy en datasets pequeños.</li>
+  <li><strong>No entrenes desde cero</strong>: usa <code>timm.create_model("...", pretrained=True)</code>. El costo marginal de un modelo pre-entrenado es ~5 minutos de descarga; el de entrenar ResNet-50 desde cero en ImageNet son decenas de horas de GPU como mínimo.</li>
+  <li><strong>Reutiliza la configuración de preprocesamiento</strong>: <code>timm.data.resolve_data_config()</code> y <code>create_transform()</code> son tu contrato con el modelo. Inventar tu propio <code>Normalize</code> es la primera causa de resultados basura en producción.</li>
+  <li><strong>Separa backbone y cabeza</strong> para transfer learning: LR bajo (<code>1e-5</code>) en el primero, alto (<code>1e-3</code>) en la segunda. Esta sola decisión suele mejorar bastante la estabilidad y el accuracy en datasets pequeños.</li>
   <li><strong>Verifica numéricamente antes de llorar</strong>: gradientes, logits std, gap train-val, cosine similarity de embeddings. Si los números no cuadran, escala antes de optimizar.</li>
   <li><strong>Empieza por ConvNeXt-Tiny o EfficientNet-B0</strong> para baselines nuevos: ambos ofrecen un balance notable entre accuracy y latencia para producción generalista.</li>
 </ul>
@@ -581,7 +586,7 @@ model_int8 = q.quantize_dynamic(
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-101365-data-augmentation/">Anterior</a>
     <a href="/blog/">Todos los articulos</a>
-    <a class="nav-next" href="/blog/dia-103365-bounding-boxes/" data-date="2026-04-13">Siguiente</a>
+    <a class="nav-next" href="/blog/dia-103365-callbacks-automatizando-el-entrenamiento-como-un-pro/" data-date="2026-04-13">Siguiente</a>
   </nav>
 
 

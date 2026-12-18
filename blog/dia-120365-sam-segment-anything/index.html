@@ -123,14 +123,14 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: El relojero, el martillo, y el segmentation que no sabes que necesitas</h2>
-<p>Te lo digo de una: el 90% de los proyectos de computer vision que llegan a produccion NO necesitan un modelo de segmentacion entrenado a medida. Necesitan SAM, y el equipo ni lo sabe. Llegan con datasets anotados a mano, miles de dolares en labeling, semanas de entrenamiento, y al final un modelo fragil que se rompe cuando el cliente cambia una clase o rota la imagen 30 grados.</p>
-<p>La razon es simple: la mayoria de los problemas de segmentacion son variaciones del mismo problema fundamental: "dame los pixeles que corresponden a este objeto". Si tuvieras un modelo fundacional que entiende el concepto de "objeto" y responde a instrucciones en forma de puntos, cajas o texto, todo el entrenamiento a medida sobra. SAM existe desde abril de 2023, es open source, corre en una GPU modesta y produce mascaras que rivalizan con modelos entrenados por meses para tareas especificas. La pregunta no es si deberias usarlo, sino si puedes permitirte seguir ignorandolo.</p>
+<p>Te lo digo de una: muchos proyectos de computer vision que llegan a produccion NO necesitan un modelo de segmentacion entrenado a medida. Les alcanza con SAM, y el equipo ni lo sabe. Llegan con datasets anotados a mano, miles de dolares en labeling, semanas de entrenamiento, y al final un modelo fragil que se rompe cuando el cliente cambia una clase o rota la imagen 30 grados.</p>
+<p>La razon es simple: la mayoria de los problemas de segmentacion son variaciones del mismo problema fundamental: "dame los pixeles que corresponden a este objeto". Si tuvieras un modelo fundacional que entiende el concepto de "objeto" y responde a instrucciones en forma de puntos, cajas o mascaras, buena parte del entrenamiento a medida sobra. SAM existe desde abril de 2023, es open source, corre en una GPU modesta y produce mascaras que rivalizan con modelos entrenados por meses para tareas especificas. La pregunta no es si deberias usarlo, sino si puedes permitirte seguir ignorandolo.</p>
 <p>Mira lo que pasa cuando integras SAM en un pipeline real: en lugar de anotar 10000 imagenes para tu caso particular, anotas 50 puntos o cajas en tiempo real, el modelo te devuelve mascaras, y tu ciclo de iteracion baja de semanas a minutos. El costo de oportunidad de seguir con el enfoque viejo es brutal cuando lo mides en sprints perdidos.</p>
 <p>Lo que voy a mostrarte hoy es la matematica detras del mask decoder (lo que de verdad importa, no el ViT que ya conoces), la API real de la libreria <code>segment-anything</code> de Meta, una implementacion production-ready con tipos explicitos y FP16, los errores mas comunes en despliegue con su deteccion numerica, y como exportar el decoder para que no te explote el costo en inferencia.</p>
 <h2>1. Que es SAM? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
 <p>Pensa en un relojero maestro. Llega un cliente con un reloj de bolsillo antiguo, lleno de engranajes diminutos, resortes y rubies. El relojero pone el reloj bajo la lupa y, en una sola mirada, ha memorizado donde esta cada componente: la visualizacion mental del reloj completo. Eso es el <strong>image encoder</strong> de SAM: un Vision Transformer (ViT) que examina la imagen una sola vez y produce un mapa denso de features de $64 \times 64$.</p>
-<p>Despues el cliente senala y dice: "este engranaje especifico esta roto". El relojero traza un contorno preciso alrededor SOLO de ese engranaje, sin tocar los vecinos. Eso es el <strong>mask decoder</strong>: recibe un prompt (punto, caja o texto), hace cross-attention con el mapa de features y emite una mascara binaria.</p>
+<p>Despues el cliente senala y dice: "este engranaje especifico esta roto". El relojero traza un contorno preciso alrededor SOLO de ese engranaje, sin tocar los vecinos. Eso es el <strong>mask decoder</strong>: recibe un prompt (punto, caja o mascara), hace cross-attention con el mapa de features y emite una mascara binaria.</p>
 <p>Pero a veces el cliente es vago: "encontrame lo que esta roto, no estoy seguro cual es". El relojero, porque sabe que el cliente no es claro, traza TRES contornos candidatos: el engranaje completo, una subdivision del engranaje y otra subdivision mas fina. Luego mide cual se ajusta mejor y devuelve el mejor. Eso es el <strong>multi-mask output + IoU prediction</strong>: cuando el prompt es ambiguo, SAM devuelve 3 mascaras con sus scores de confianza, y vos elegis la que prefieras.</p>
 <p>La pieza clave: este relojero puede hacer esto con CUALQUIER reloj sin haberlo visto antes, sea un cronometro suizo o un reloj de pulsera barato. SAM generaliza zero-shot a imagenes fuera de su distribucion de entrenamiento (el dataset SA-1B con mil millones de mascaras). Esto es lo que lo separa de un U-Net entrenado en COCO: no necesita que tu caso especifico estuviera en sus datos de entrenamiento.</p>
 <h3>1.2 La matematica formal</h3>
@@ -141,21 +141,21 @@ $$N = \left(\frac{1024}{16}\right)^2 = 4096 \text{ patches}$$
 <p>donde $N$ es el numero total de parches, $1024$ es la resolucion canonica de SAM y $16$ es el tamano del parche ViT.</p>
 <p>Cada parche se proyecta linealmente a dimension $D = 1280$ (especifica de ViT-H, la variante mas grande):</p>
 $$z_0 = \left[E \cdot x_{p}^{(1)} + p^{(1)}, \ldots, E \cdot x_{p}^{(N)} + p^{(N)}\right] \in \mathbb{R}^{N \times D}$$
-<p>donde $E \in \mathbb{R}^{768 \times 1280}$ es la proyeccion lineal del parche (768 = 16<em>16</em>3 canales), $x_{p}^{(i)}$ es el parche $i$-esimo aplanado y $p^{(i)}$ es el positional encoding aprendido.</p>
+<p>donde $E \in \mathbb{R}^{768 \times 1280}$ es la proyeccion lineal del parche (768 = 16·16·3 canales), $x_{p}^{(i)}$ es el parche $i$-esimo aplanado y $p^{(i)}$ es el positional encoding aprendido.</p>
 <p>Despues pasa por 32 bloques transformer con self-attention:</p>
 $$z'_i = \text{MSA}(\text{LN}(z_{i-1})) + z_{i-1}$$
 $$z_i = \text{MLP}(\text{LN}(z'_i)) + z'_i$$
 <p>donde $\text{MSA}$ es Multi-Head Self-Attention con 16 cabezas, $\text{LN}$ es LayerNorm, $\text{MLP}$ es un feed-forward de dos capas con GELU, y el residual se aplica en ambas sub-capas.</p>
-<p>El embedding final $z_{32} \in \mathbb{R}^{4096 \times 1280}$ se reordena a $64 \times 64 \times 1280$ y pasa por una proyeccion 1x1 que reduce la dimension a 256, dando $E_I \in \mathbb{R}^{64 \times 64 \times 256}$. Esta es la representacion densa que el relojero "memoriza". Costo: ~450ms en una A100 para ViT-H, y este es el 95% del tiempo de inferencia total.</p>
+<p>El embedding final $z_{32} \in \mathbb{R}^{4096 \times 1280}$ se reordena a $64 \times 64 \times 1280$ y pasa por una proyeccion 1x1 que reduce la dimension a 256, dando $E_I \in \mathbb{R}^{64 \times 64 \times 256}$. Esta es la representacion densa que el relojero "memoriza". Costo: del orden de ~0.15 s en una A100 para ViT-H segun el paper de SAM (depende de la GPU y la precision), y es la mayor parte del tiempo de inferencia total.</p>
 <p><strong>Prompt Encoder</strong></p>
 <p>Cada tipo de prompt se codifica a tokens:</p>
 <ul>
   <li><strong>Punto</strong> $(x, y)$: positional encoding sinusoidal de las coordenadas mas un token aprendido "point" que indica foreground (label=1) o background (label=0)</li>
   <li><strong>Caja</strong>: dos puntos esquineros $(x_1, y_1)$ y $(x_2, y_2)$ con tokens "box" aprendidos</li>
   <li><strong>Mascara</strong>: convoluciones con stride 2 y 4 que downsamplen el input mask</li>
-  <li><strong>Texto</strong>: embedding del texto usando el encoder de CLIP</li>
+  <li><strong>Texto</strong>: el paper lo explora con embeddings de CLIP, pero el modelo publicado no incluye prompts de texto (para texto, combina SAM con un detector como Grounding DINO)</li>
 </ul>
-<p>Todos los prompts se concatenan en una secuencia $T_p \in \mathbb{R}^{M \times 256}$ donde $M$ es la cantidad total de tokens (tipicamente $< 10$).</p>
+<p>Todos los prompts se concatenan en una secuencia $T_p \in \mathbb{R}^{M \times 256}$ donde $M$ es la cantidad total de tokens (tipicamente $&lt; 10$).</p>
 <p><strong>Mask Decoder</strong></p>
 <p>Es un transformer liviano de 2 capas con atencion bidireccional image-to-prompt y prompt-to-image:</p>
 $$\text{attn}_{I \to p} = \text{softmax}\left(\frac{Q_I K_p^\top}{\sqrt{d_k}}\right) V_p$$
@@ -170,7 +170,7 @@ $$\hat{iou}_k = \text{MLP}_{iou}(o_k) \in \mathbb{R}$$
 <p><strong>Loss</strong></p>
 <p>Combinacion ponderada:</p>
 $$\mathcal{L} = 20 \cdot \mathcal{L}_{\text{focal}}(m, m^*) + \mathcal{L}_{\text{dice}}(m, m^*) + \mathcal{L}_{iou}(\hat{iou}, iou^*)$$
-<p>donde $m^*$ es la mascara ground truth e $iou^*$ es el IoU real. Focal loss ($\gamma = 2$) maneja el desbalance clase-fondo (la mayoria de pixeles NO son objeto), dice loss mide overlap estructural ($1 - \frac{2|m \cap m^*|}{|m| + |m^*|}$) y L1 loss entrena el predictor de IoU. El factor 20 es para igualar magnitudes entre focal y dice.</p>
+<p>donde $m^*$ es la mascara ground truth e $iou^*$ es el IoU real. Focal loss ($\gamma = 2$) maneja el desbalance clase-fondo (la mayoria de pixeles NO son objeto), dice loss mide overlap estructural ($1 - \frac{2|m \cap m^*|}{|m| + |m^*|}$) y una loss MSE entrena el predictor de IoU. El factor 20 es la proporcion focal:dice que usa el paper.</p>
 <h2>2. Como segment-anything (Meta lib) resuelve esto por vos</h2>
 <p>La libreria oficial de Meta (<code>pip install segment-anything</code>) encapsula los tres componentes en dos clases principales:</p>
 <pre><code class="language-text">┌─────────────────────────────────────────────────────────────┐
@@ -243,7 +243,7 @@ mask_gen = SamAutomaticMaskGenerator(
 )
 masks = mask_gen.generate(image_rgb)
 # masks es lista de dicts con 'segmentation', 'area', 'bbox', 'predicted_iou'</code></pre>
-<p>Pilas con esto: cambiar <code>points_per_side</code> de 32 a 64 multiplica el tiempo por 4 (la complejidad es cuadratica en el numero de puntos de la grilla). Empieza con 32 y solo subi si tu caso especifico lo requiere, por ejemplo imagenes medicas donde la precision sub-pixel es critica.</p>
+<p>Pilas con esto: cambiar <code>points_per_side</code> de 32 a 64 multiplica el tiempo por 4 (el costo es lineal en el total de puntos, que crece con el cuadrado de <code>points_per_side</code>). Empieza con 32 y solo subi si tu caso especifico lo requiere, por ejemplo imagenes medicas donde la precision sub-pixel es critica.</p>
 <h2>4. Implementacion Production-Ready: SAM Inference Service</h2>
 <h3>4.1 Tipos y protocolos</h3>
 <pre><code class="language-python"># sam_types.py
@@ -290,6 +290,8 @@ class SegmentationEngine(Protocol):
 import logging
 import numpy as np
 import torch
+from typing import List, Optional
+
 from segment_anything import sam_model_registry, SamPredictor
 from sam_types import (
     SegmentationEngine, SegmentationRequest, MaskResult,
@@ -318,12 +320,12 @@ class SamEngine:
             device = "cpu"
 
         self.device = torch.device(device)
-        # FP16 para ViT-H reduce memoria ~40% sin perdida significativa de mIoU
         self.model = sam_model_registry[model_type](checkpoint=checkpoint_path)
         self.model.to(self.device)
         self.model.eval()
-        if self.device.type == "cuda":
-            self.model = self.model.half()
+        # FP16 via autocast (no model.half(): SamPredictor prepara la imagen en float32
+        # y un modelo en half daria un mismatch de dtypes). Valida la perdida de calidad.
+        self._use_amp = self.device.type == "cuda"
 
         self.predictor = SamPredictor(self.model)
         self._is_encoded = False
@@ -336,7 +338,9 @@ class SamEngine:
             raise ValueError("image_rgb debe tener shape (H, W, 3)")
 
         # set_image internamente: resize a 1024x1024, normaliza, ViT forward
-        self.predictor.set_image(image_rgb)
+        with torch.autocast(device_type=self.device.type, dtype=torch.float16,
+                            enabled=self._use_amp):
+            self.predictor.set_image(image_rgb)
         self._is_encoded = True
 
     @torch.inference_mode()
@@ -350,12 +354,14 @@ class SamEngine:
         if point_coords is None and box is None:
             raise ValueError("La request debe tener al menos un prompt")
 
-        masks, iou_preds, low_res = self.predictor.predict(
-            point_coords=point_coords,
-            point_labels=point_labels,
-            box=box,
-            multimask_output=request.multimask_output,
-        )
+        with torch.autocast(device_type=self.device.type, dtype=torch.float16,
+                            enabled=self._use_amp):
+            masks, iou_preds, low_res = self.predictor.predict(
+                point_coords=point_coords,
+                point_labels=point_labels,
+                box=box,
+                multimask_output=request.multimask_output,
+            )
 
         best = int(np.argmax(iou_preds))
         return MaskResult(
@@ -461,7 +467,7 @@ print(f"Mejor mascara cubre {verify_iou_consistency(result)['best_mask_area']:.3
     )
 
 # Patron real de uso: cargar imagen una vez, iterar cajas, devolver mascaras.
-# Sin el cache del encoder, esto seria 10x mas lento.</code></pre>
+# Sin el cache del encoder, cada caja pagaria el costo completo del ViT.</code></pre>
 <h3>Caso 3: Generacion automatica con filtrado</h3>
 <pre><code class="language-python">from segment_anything import SamAutomaticMaskGenerator
 
@@ -473,7 +479,7 @@ mask_gen = SamAutomaticMaskGenerator(
     min_mask_region_area=500,
 )
 
-masks = mask_gen.generate(image_rgb)
+masks = mask_gen.generate(image)
 # Filtrar por area y confianza
 high_conf = [m for m in masks if m["predicted_iou"] &gt; 0.9 and m["area"] &gt; 1000]
 print(f"Encontradas {len(high_conf)} mascaras de alta confianza")
@@ -485,7 +491,7 @@ print(f"Encontradas {len(high_conf)} mascaras de alta confianza")
 <p>Sintoma: SAM devuelve una mascara enorme que cubre toda la imagen en lugar del objeto, o una mascara vacia.</p>
 <p>Causa: confusion entre <code>(x_min, y_min, x_max, y_max)</code> y <code>(x_center, y_center, w, h)</code>, o uso de <code>(y, x)</code> en lugar de <code>(x, y)</code>.</p>
 <pre><code class="language-python"># Bug clasico: el usuario pasa (y_min, x_min, y_max, x_max)
-bad_box = np.array([100, 200, 400, 500])  # INVASION, no es xyxy
+bad_box = np.array([100, 200, 400, 500])  # si en realidad es (y_min, x_min, y_max, x_max), NO es xyxy
 
 # Verificacion: SAM requiere xyxy estricto
 def validate_box(box: np.ndarray, image_shape: tuple) -&gt; np.ndarray:
@@ -500,13 +506,13 @@ def validate_box(box: np.ndarray, image_shape: tuple) -&gt; np.ndarray:
 # siempre; te ahorra horas de debug.</code></pre>
 <h3>Problema 2: OOM con ViT-H en GPU pequena</h3>
 <p>Sintoma: <code>RuntimeError: CUDA out of memory</code> con ViT-H en GPU de 8GB.</p>
-<p>Causa: ViT-H con FP32 necesita ~6GB solo para el encoder, mas el decoder y los features intermedios.</p>
+<p>Causa: ViT-H en FP32 ocupa varios GB solo para el encoder (los pesos), mas el decoder y las activaciones intermedias.</p>
 <pre><code class="language-python"># Solucion 1: usar ViT-B (89M params vs 632M de ViT-H)
-# ~4x mas rapido, ~70% del mIoU en COCO
+# bastante mas rapido y liviano, con menor precision en bordes finos (mide en tu dominio)
 engine = SamEngine("sam_vit_b_01ec64.pth", model_type="vit_b")
 
-# Solucion 2: ViT-H en FP16 (ya incluido en SamEngine arriba)
-# Reduce memoria ~40%, mIoU baja &lt;1%
+# Solucion 2: ViT-H con FP16 via autocast (ya incluido en SamEngine arriba)
+# Reduce memoria de activaciones; valida la perdida de calidad en tu dominio
 
 # Solucion 3: batching con image embedding cacheado
 # procesar multiples prompts sobre la misma imagen sin re-codificar
@@ -538,9 +544,13 @@ result = engine.predict(SegmentationRequest(
 print(result.masks.shape)        # (M, H_orig, W_orig)  &lt;-- esto queres
 print(result.low_res_logits.shape)  # (M, 256, 256)       &lt;-- solo para debug/loss
 
-# Si necesitas exactamente 1024x1024 (la resolucion de input de SAM),
-# usa low_res_logits y aplica sigmoid manualmente:
-final_mask = torch.sigmoid(torch.from_numpy(result.low_res_logits)).numpy() &gt; 0.5</code></pre>
+# Si necesitas reescalar los logits a otra resolucion (por ejemplo 1024x1024, el
+# tamano interno de SAM), interpola low_res_logits y umbraliza en 0
+# (logit &gt; 0 equivale a sigmoid &gt; 0.5):
+import torch.nn.functional as F
+logits = torch.from_numpy(result.low_res_logits)[None]   # (1, M, 256, 256)
+up = F.interpolate(logits, size=(1024, 1024), mode="bilinear", align_corners=False)
+final_mask = (up[0] &gt; 0).numpy()                          # (M, 1024, 1024)</code></pre>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>Trade-off 1: ViT-B vs ViT-L vs ViT-H</h3>
 <table>
@@ -550,7 +560,7 @@ final_mask = torch.sigmoid(torch.from_numpy(result.low_res_logits)).numpy() &gt;
   <th>Params</th>
   <th>GPU mem (FP16)</th>
   <th>Latencia (1024x1024)</th>
-  <th>mIoU (COCO)</th>
+  <th>mIoU (ilustrativo)</th>
 </tr>
 </thead>
 <tbody>
@@ -577,11 +587,12 @@ final_mask = torch.sigmoid(torch.from_numpy(result.low_res_logits)).numpy() &gt;
 </tr>
 </tbody>
 </table>
+<p>Las cifras de latencia, memoria y mIoU de esta tabla son ilustrativas (no medidas aca): mide en tu hardware y en tu dominio.</p>
 <p><strong>Regla practica</strong>: empieza con ViT-B. Si tu caso requiere precision sub-pixel o bordes muy finos (imagenes medicas, satelitales), subi a ViT-L. ViT-H solo si estas procesando volumenes donde 200ms extra por imagen son rentables y ya tienes presupuesto de GPU (no es el caso comun).</p>
 <h3>Trade-off 2: Cachear el image embedding</h3>
-<p>El ViT encoder es el 95% del costo. Si vas a hacer multiples prompts sobre la misma imagen (escenario tipico en cualquier pipeline de deteccion→segmentacion), no lo re-codifiques:</p>
+<p>El ViT encoder es la mayor parte del costo. Si vas a hacer multiples prompts sobre la misma imagen (escenario tipico en cualquier pipeline de deteccion→segmentacion), no lo re-codifiques:</p>
 <pre><code class="language-python"># PATRON CORRECTO
-engine.encode(image)  # 1 ViT forward (~80-450ms segun modelo)
+engine.encode(image)  # 1 ViT forward (depende del modelo y la GPU)
 for box in detected_boxes:
     result = engine.predict(SegmentationRequest(
         image_rgb=image,
@@ -594,7 +605,7 @@ engine.reset()  # liberar memoria antes de la siguiente imagen
 for box in detected_boxes:
     engine.encode(image)  # &lt;-- re-codifica cada vez, multiplica latencia xN
     result = engine.predict(...)</code></pre>
-<p>Podes cachear hasta 5-8 embeddings simultaneos en una GPU de 24GB antes de quedarte sin memoria. Si tu pipeline procesa video, esto es la diferencia entre 30fps y 2fps.</p>
+<p>Cada embedding pesa unos 4 MB en float32 ($256 \times 64 \times 64$ valores), asi que guardar muchos cabe sin problema; lo que consume memoria es el encoder y sus activaciones, no los embeddings guardados. Si tu pipeline procesa video, cachear bien es la diferencia entre fluido y inutilizable.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Resumen rapido para que te lo lleves a tu proyecto hoy:</p>
 <ul>
@@ -602,7 +613,7 @@ for box in detected_boxes:
   <li><strong>El <code>SamPredictor</code> cachea el image embedding</strong>: encode una vez, predice muchas. Es el patron clave para latencia en produccion.</li>
   <li><strong>Multi-mask + IoU prediction</strong> manejan prompts ambiguos. Si tu prompt es claro (caja explicita), usa <code>multimask_output=False</code> para forzar una sola mascara consistente.</li>
   <li><strong>Tipos explicitos</strong> (<code>PointPrompt</code>, <code>BoxPrompt</code>, <code>SegmentationRequest</code>) eliminan los bugs mas comunes: formato de caja, dtype, dimensiones.</li>
-  <li><strong>FP16 en GPU</strong> reduce memoria de ViT-H ~40% con perdida de mIoU <1%.</li>
+  <li><strong>FP16 en GPU</strong> (via autocast) reduce memoria y suele acelerar el encoder; valida la perdida de calidad en tu dominio.</li>
 </ul>
 <p><strong>Mini-checklist de despliegue</strong>:</p>
 <ul>

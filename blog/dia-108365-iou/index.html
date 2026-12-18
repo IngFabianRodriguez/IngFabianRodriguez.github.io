@@ -136,7 +136,7 @@ nav {
 <p>Definimos dos cajas axis-aligned en formato xyxy (esquina superior-izquierda + esquina inferior-derecha):</p>
 $$A = (x_{1A}, y_{1A}, x_{2A}, y_{2A})$$
 $$B = (x_{1B}, y_{1B}, x_{2B}, y_{2B})$$
-<p>donde siempre se cumple $x_{1} < x_{2}$ y $y_{1} < y_{2}$.</p>
+<p>donde siempre se cumple $x_{1} &lt; x_{2}$ y $y_{1} &lt; y_{2}$.</p>
 <p><strong>Paso 1 — Rectángulo de intersección.</strong> Las esquinas del rectángulo que pertenece a ambas cajas son:</p>
 $$x_{1I} = \max(x_{1A}, x_{1B})$$
 $$y_{1I} = \max(y_{1A}, y_{1B})$$
@@ -148,7 +148,7 @@ $$y_{2I} = \min(y_{2A}, y_{2B})$$
 $$w_{I} = \max(0, x_{2I} - x_{1I})$$
 $$h_{I} = \max(0, y_{2I} - y_{1I})$$
 $$A_{I} = w_{I} \cdot h_{I}$$
-<p>El <code>max(0, ...)</code> es la protección contra coordenadas degeneradas: cajas con área cero, o coordenadas invertidas por bug. Sin ese clamp, el área saldría negativa y el IoU completo quedaría como NaN.</p>
+<p>El <code>max(0, ...)</code> es la protección contra coordenadas degeneradas: cajas con área cero, o coordenadas invertidas por bug. Sin ese clamp, cajas disjuntas en un solo eje darían un área de intersección negativa (y un IoU negativo), y disjuntas en ambos ejes darían un área positiva falsa (negativo por negativo).</p>
 <p><strong>Paso 3 — Áreas individuales y unión.</strong></p>
 $$A_{A} = (x_{2A} - x_{1A}) \cdot (y_{2A} - y_{1A})$$
 $$A_{B} = (x_{2B} - x_{1B}) \cdot (y_{2B} - y_{1B})$$
@@ -156,7 +156,7 @@ $$A_{U} = A_{A} + A_{B} - A_{I}$$
 <p>La resta de $A_{I}$ corrige el doble conteo: cuando sumás $A_{A} + A_{B}$, la intersección quedó contada dos veces.</p>
 <p><strong>Paso 4 — IoU.</strong></p>
 $$\text{IoU}(A, B) = \frac{A_{I}}{A_{U}}$$
-<p>El rango natural es $[0, 1]$. Vale 0 cuando no hay solapamiento y vale 1 cuando las cajas son idénticas. Por presencia de errores numéricos puede salir 1.0000001 o -0.0000001; los frameworks lo clampan implícitamente al calcularlo sobre áreas no-negativas.</p>
+<p>El rango natural es $[0, 1]$. Vale 0 cuando no hay solapamiento y vale 1 cuando las cajas son idénticas. Por errores numéricos puede salir 1.0000001; el clamp del área de intersección evita que salga negativo.</p>
 <h2>2. Cómo torchvision.ops.box_iou resuelve esto por vos</h2>
 <p><code>torchvision.ops.box_iou</code> es una operación CPU/CUDA que toma dos tensores <code>(N, 4)</code> y <code>(M, 4)</code> en formato xyxy y devuelve una matriz <code>(N, M)</code> con el IoU pairwise. Por cada par $(i, j)$ ejecuta exactamente los 4 pasos de la sección anterior, vectorizado.</p>
 <p><strong>Diagrama de flujo lógico:</strong></p>
@@ -175,9 +175,9 @@ boxes_b (M, 4) ─┘
 <p><strong>Garantías y caveats que la documentación no te grita:</strong></p>
 <ul>
   <li>Asume estrictamente xyxy. Si le pasás cxcywh (formato YOLO), los valores van a ser numéricos pero semánticamente incorrectos.</li>
-  <li>El tensor de entrada DEBE ser float (float32 o float16). Si pasás int64, te explota con un dtype mismatch.</li>
-  <li>No valida que $x_1 < x_2$; si invertís coordenadas, te devuelve un IoU "honesto" según tu input (probablemente 0 porque la intersección es negativa y se clampa).</li>
-  <li>Funciona en CPU, CUDA y MPS. En GPU con half precision tenés que vigilar el rango: para cajas muy grandes, fp16 puede perder resolución y darte IoU = 0 cuando debería ser ~1e-4.</li>
+  <li>Pasale tensores float (float32 es lo seguro). Con enteros puede funcionar por casualidad, pero el motor de abajo los rechaza para evitar sorpresas.</li>
+  <li>No valida que $x_1 &lt; x_2$; si invertís coordenadas, te devuelve un número sin avisarte (las áreas negativas pueden dar IoU absurdos, incluso negativos).</li>
+  <li>Funciona en CPU, CUDA y MPS. En GPU con half precision tenés que vigilar el rango: el área $w \cdot h$ se calcula en fp16, cuyo máximo es 65504, así que una caja de ~256x256 píxeles ya se desborda a inf y el IoU sale NaN.</li>
 </ul>
 <h2>3. torchvision.ops.box_iou: Uso Directo y Casos de Control Fino</h2>
 <p>El caso canónico, con verificación numérica manual al lado:</p>
@@ -191,7 +191,7 @@ boxes_a = torch.tensor([
 
 boxes_b = torch.tensor([
     [60.0, 10.0, 160.0, 110.0],    # B1: 100x100, solapa con A1
-    [260.0, 200.0, 360.0, 300.0],  # B2: 100x100, solapa con A2
+    [250.0, 200.0, 350.0, 300.0],  # B2: 100x100, solapa con A2
 ], dtype=torch.float32)
 
 iou_matrix = box_iou(boxes_a, boxes_b)
@@ -370,7 +370,7 @@ def match_predictions_to_gt(
 <pre><code class="language-python">import torch
 from bbox_iou_engine import to_xyxy, apply_nms
 
-# Salida cruda de YOLOv8: (cx, cy, w, h, score, class_id)
+# Salida cruda de un detector: (cx, cy, w, h, score, class_id)
 raw_detections = torch.tensor([
     [60.0, 60.0, 100.0, 100.0, 0.92, 0],  # candidata duplicada
     [62.0, 62.0, 100.0, 100.0, 0.85, 0],  # duplicada con IoU alto
@@ -439,10 +439,11 @@ gts = torch.tensor([
 
 iou_matrix = pairwise_iou(anchors, gts)
 stats = batch_iou_stats(anchors, gts, threshold=0.5)
-# IoUStats(mean=0.0833, median=0.0, max=0.4375, min=0.0,
+# IoUStats(mean=0.0, median=0.0, max=0.0, min=0.0,
 #          n_pairs=6, n_above_threshold=0)
 #
-# Verificación: ningún anchor llega a IoU &gt; 0.5 con estos GTs concretos.
+# Verificación: ningún anchor solapa con estos GTs (IoU = 0 en los 6 pares),
+# así que ninguno llega a IoU &gt; 0.5.
 # Si tu recall@0.5 en training es bajo, este diagnóstico te dice
 # el motivo exacto: la grilla de anchors está mal dimensionada para
 # este rango de tamaños.</code></pre>
@@ -482,7 +483,7 @@ print(f"wrong={wrong_iou.item():.4f}  correct={correct_iou.item():.4f}")
 <ul>
   <li>Convertir siempre con <code>to_xyxy(boxes, source_format=...)</code> ANTES de cualquier cálculo.</li>
   <li>Asentar el formato por convención en el equipo y validar en CI con un test que falle si llegan tensores con formato incorrecto.</li>
-  <li>Logging del formato detectado en el primer batch: <code>assert boxes[:, 2] > boxes[:, 0]</code> es tu smoke test barato.</li>
+  <li>Logging del formato detectado en el primer batch: <code>assert (boxes[:, 2] > boxes[:, 0]).all()</code> es tu smoke test barato.</li>
 </ul>
 <h3>Problema 2: Cajas degeneradas rompen el NMS</h3>
 <pre><code class="language-python"># Detector predice una caja "delgada" (sub-pixel de ancho)
@@ -493,8 +494,8 @@ iou = box_iou(degenerate, gt)
 #
 # Verificación: A_I = 0.5 * 100 = 50. A_degenerate = 50. A_gt = 10000.
 # A_U = 10000. IoU = 50 / 10000 = 0.005.
-# IoU ≈ 0 aunque el "centro" esté clavado. NMS no puede decidir nada útil.</code></pre>
-<p><strong>Detección numérica:</strong> corre <code>batch_iou_stats</code> y mirá el <code>min</code>. Si <code>min ≈ 0</code> y <code>max ≈ 0.9</code>, hay cajas degeneradas contaminando el batch.</p>
+# IoU ≈ 0 aunque la caja esté pegada al borde del objeto. NMS no puede decidir nada útil.</code></pre>
+<p><strong>Detección numérica:</strong> mirá el ancho y el alto mínimos del batch con <code>(boxes[:, 2:] - boxes[:, :2]).min()</code>. Si son ≈ 0, hay cajas degeneradas contaminando el batch.</p>
 <p><strong>Soluciones:</strong></p>
 <ul>
   <li>Pre-filtrar con <code>boxes[:, 2] - boxes[:, 0] > min_w</code> antes de invocar NMS o calcular IoU.</li>
@@ -503,7 +504,7 @@ iou = box_iou(degenerate, gt)
 </ul>
 <h2>7. Optimizaciones de Producción</h2>
 <h3>Técnica 1: Pre-filtrado por distancia de centros antes del IoU completo</h3>
-<p>En escenas con miles de detecciones candidatas, calcular IoU pairwise para TODO contra TODO es $O(N \cdot M)$ y muchas veces innecesario: si los centros están a 500 píxeles de distancia, el IoU es 0 seguro. Filtrar por distancia primero te ahorra la mayoría de las multiplicaciones.</p>
+<p>En escenas con miles de detecciones candidatas, calcular IoU pairwise para TODO contra TODO es $O(N \cdot M)$ y muchas veces innecesario: si las cajas son chicas y los centros están a 500 píxeles de distancia, el IoU es 0 seguro. Filtrar por distancia permite descartar esos pares.</p>
 <pre><code class="language-python">def fast_filtered_iou(
     boxes_a: Tensor,
     boxes_b: Tensor,
@@ -511,8 +512,10 @@ iou = box_iou(degenerate, gt)
 ) -&gt; Tensor:
     """IoU completo pero con 0 donde los centros están muy lejos.
 
-    Útil para escenas con miles de cajas: el filtrado previo hace que
-    la mayoría de los pares ni siquiera entren al cálculo pesado.
+    Ojo: esta versión vectorizada calcula igual el IoU de todos los pares
+    y luego enmascara, así que no ahorra cómputo. Para ahorrar de verdad,
+    filtra primero los pares candidatos (grilla espacial, KD-tree) y calcula
+    IoU solo sobre ellos.
     """
     ca = (boxes_a[:, :2] + boxes_a[:, 2:]) * 0.5  # centros A
     cb = (boxes_b[:, :2] + boxes_b[:, 2:]) * 0.5  # centros B
@@ -520,12 +523,12 @@ iou = box_iou(degenerate, gt)
     dist = diff.pow(2).sum(dim=-1).sqrt()          # (N, M)
     mask = (dist &lt;= center_distance_threshold).to(boxes_a.dtype)
     return pairwise_iou(boxes_a, boxes_b) * mask</code></pre>
-<p><strong>Trade-off:</strong> ahorrás cómputo en pares lejanos pero pagás la matriz de distancias (que es barata, $O(N \cdot M)$ con aritmética simple). El sweet spot es <code>center_distance_threshold ≈ 2 \times</code> el tamaño promedio de las cajas. Debajo de eso, el filtrado descarta pares útiles; muy por encima, ya no filtrás nada.</p>
-<h3>Técnica 2: Half precision para inferencia en GPU</h3>
-<pre><code class="language-python"># En GPU: pasar a fp16 antes de invocar box_iou
+<p><strong>Trade-off:</strong> la matriz de distancias es barata ($O(N \cdot M)$ con aritmética simple), pero solo ahorrás cómputo si usás el filtro para evitar calcular el IoU de los pares lejanos. El sweet spot es <code>center_distance_threshold</code> ≈ 2 veces el tamaño promedio de las cajas. Debajo de eso, el filtrado descarta pares útiles; muy por encima, ya no filtrás nada.</p>
+<h3>Técnica 2: Half precision para inferencia en GPU (con cuidado)</h3>
+<pre><code class="language-python"># En GPU: fp16 solo con coordenadas normalizadas a [0, 1]
 boxes_fp16 = boxes_xyxy.to(dtype=torch.float16, device="cuda")
 iou = pairwise_iou(boxes_fp16, boxes_fp16)</code></pre>
-<p><strong>Trade-off:</strong> medí ~1.8x speedup en A100 para batches de 10k cajas, pero fp16 empieza a perder resolución para coordenadas > 2048. Si tus imágenes son 4K, mantené fp32 para las cajas y convertí SOLO el resto del modelo. <strong>No hagas cast ciego</strong> — la métrica mAP puede caer 0.5 puntos por redondeo sin que lo notes en logs de loss.</p>
+<p><strong>Trade-off:</strong> el speedup es modesto y el riesgo es alto: fp16 solo representa enteros exactos hasta 2048 y el área $w \cdot h$ se desborda por encima de 65504 (una caja de ~256x256 píxeles ya lo supera) y da inf/NaN. Con coordenadas en píxeles, mantené fp32 para las cajas y convertí SOLO el resto del modelo. <strong>No hagas cast ciego</strong> — la métrica mAP puede degradarse por redondeo sin que lo notes en logs de loss.</p>
 <h2>8. Conclusión: Por Qué Esto te Salva el Pellejo en Producción</h2>
 <p>El IoU no es "una fórmula más" — es el contrato numérico que conecta predicción con ground truth. Si ese contrato está mal interpretado (formato cruzado, coordenadas normalizadas, fp16 agresivo), todo lo que se construye encima —NMS, mAP, tracking, Hungarian matcher— se cae en silencio.</p>
 <p><strong>Lo que te llevás:</strong></p>
@@ -533,7 +536,7 @@ iou = pairwise_iou(boxes_fp16, boxes_fp16)</code></pre>
   <li><code>box_iou</code> es vectorización pura de <code>intersect / union</code>, sin ML dentro. Su costo es $O(N \cdot M)$ y escala bien en GPU.</li>
   <li>Validá SIEMPRE el formato antes de invocar. <code>validate_xyxy</code> + <code>to_xyxy</code> no son opcionales, son la línea defensiva.</li>
   <li>Cajas degeneradas (área 0) reportan IoU ≈ 0 y rompen NMS. Filtrá por área mínima antes de métricas.</li>
-  <li>Para inferencia en GPU, fp16 da speedup real pero perdés resolución en cajas grandes.</li>
+  <li>Para IoU en GPU, fp16 solo con coordenadas normalizadas: en píxeles el área se desborda (máx 65504) y perdés resolución por encima de 2048.</li>
   <li>Si querés cobertura diagnóstica en un click, <code>batch_iou_stats</code> te resume el batch entero: media, mediana, max, min, % sobre threshold.</li>
 </ul>
 <p><strong>Mini-checklist antes de poner un detector en producción:</strong></p>
@@ -541,9 +544,9 @@ iou = pairwise_iou(boxes_fp16, boxes_fp16)</code></pre>
   <li>[ ] ¿Todas las cajas pasan por <code>to_xyxy</code> con un <code>source_format</code> explícito y documentado?</li>
   <li>[ ] ¿<code>validate_xyxy</code> está en el primer paso del pipeline (no después)?</li>
   <li>[ ] ¿Hay un test unitario que falle si <code>x2 < x1</code> o <code>y2 < y1</code>?</li>
-  <li>[ ] ¿El <code>iou_threshold</code> de NMS está fijo por convención (0.5 COCO, 0.6 stricter) y versionado?</li>
-  <li>[ ] ¿Estás midiendo mAP con el mismo threshold que usás en NMS? Si no, estás comparando peras con manzanas.</li>
-  <li>[ ] ¿Las cajas en fp16 no superan 2048 píxeles? Si pasan, mantené fp32.</li>
+  <li>[ ] ¿El <code>iou_threshold</code> de NMS está fijo por convención (típicamente entre 0.45 y 0.7 según el detector) y versionado?</li>
+  <li>[ ] ¿Tenés claro que el threshold de NMS y el IoU de matching del mAP son cosas distintas, y que ambos están fijados y documentados?</li>
+  <li>[ ] ¿Las cajas en fp16 están normalizadas a [0, 1]? Si están en píxeles, mantené fp32.</li>
 </ul>
 <p>Si tenés esos seis puntos cubiertos, tu pipeline de detección tiene el suelo firme. Y cuando el próximo dataset nuevo llegue con formato raro, <code>validate_xyxy</code> te grita al toque en vez de corromper silenciosamente las métricas por tres días. Esa es la diferencia entre un sistema que se debuggea y uno que te cobra la factura cuando ya estás en producción. Pilas con esto. ✓</p>
   </article>

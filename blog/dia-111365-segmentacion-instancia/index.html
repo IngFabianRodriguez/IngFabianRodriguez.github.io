@@ -149,10 +149,10 @@ $$L = L_{\text{cls}} + L_{\text{box}} + L_{\text{mask}}$$
   <li><strong>$L_{\text{mask}}$</strong>: entropia cruzada binaria promediada por pixel. A diferencia de U-Net (que produce una sola mascara multi-clase), Mask R-CNN produce $K$ mascaras (una por clase) y solo penaliza la mascara correspondiente a la clase ground-truth.</li>
 </ul>
 <p>Por que importa ese desacople? Por que durante entrenamiento evitas que la red "compita" entre clases por los pixeles. Cada canal aprende "como se ve una instancia de la clase $k$" sin importar si el pixel en cuestion es positivo o negativo.</p>
-<p>La cabeza de mascaras produce un tensor de forma $K \times m \times m$, donde $m$ es la resolucion del RoIAlign, tipicamente $m=28$. Para cada clase $k$, la perdida es:</p>
+<p>La cabeza de mascaras produce un tensor de forma $K \times m \times m$, donde $m$ es la resolucion de salida de la mascara, tipicamente $m=28$ (el RoIAlign de la cabeza de mascaras es de 14x14 y una deconvolucion lo sube a 28x28). Para cada clase $k$, la perdida es:</p>
 $$L_{\text{mask}}^k = -\frac{1}{m^2} \sum_{h,w} \left[ y_{k,h,w} \log \hat{y}_{k,h,w} + (1 - y_{k,h,w}) \log (1 - \hat{y}_{k,h,w}) \right]$$
 <p>donde $y_{k,h,w} = 1$ si el pixel $(h, w)$ del RoI pertenece a la clase ground-truth $k$ y el RoI es positivo. Si el RoI es negativo o la clase no es $k$, $L_{\text{mask}}^k = 0$.</p>
-<p>En inferencia, se toma $\hat{M}_i = \arg\max_k \hat{y}_k$ sobre el canal predicho por el clasificador y se binariza con umbral tipicamente $0.5$.</p>
+<p>En inferencia, se toma el canal $k^*$ de la clase que predijo el clasificador ($k^* = \arg\max_k p_k$), es decir $\hat{M}_i = \hat{y}_{k^*}$, y se binariza con umbral tipicamente $0.5$.</p>
 <p>La metrica de evaluacion, <strong>Average Precision con IoU de mascara</strong> (mask AP), usa:</p>
 $$\text{IoU}(M_{\text{pred}}, M_{\text{gt}}) = \frac{|M_{\text{pred}} \cap M_{\text{gt}}|}{|M_{\text{pred}} \cup M_{\text{gt}}|}$$
 <p>AP@0.5 cuenta como acierto si $\text{IoU} \geq 0.5$ entre la mascara predicha y la ground-truth. AP@[0.5:0.95] promedia sobre 10 umbrales equiespaciados, siendo la metrica principal de COCO.</p>
@@ -181,7 +181,7 @@ RoIAlign (extrae feature maps de tamano fijo 7x7 y 14x14)
 <p>Matematicamente, para un punto de muestreo $(x, y)$ en la grilla del RoI:</p>
 $$\text{feat}(x, y) = \sum_{i,j} V(i, j) \cdot \max(0, 1 - |x - i|) \cdot \max(0, 1 - |y - j|)$$
 <p>donde $V(i, j)$ es el valor en el pixel entero $(i, j)$ mas cercano al punto de muestreo. Esto preserva precision sub-pixel que RoIPool destruia con su snap a coordenadas enteras, y esa diferencia de precision es lo que hace que las mascaras salgan alineadas con los pixeles de la imagen original.</p>
-<p><strong>Cabezas (heads)</strong>: dos redes pequenas independientes que comparten la salida de RoIAlign. Box head termina en dos FC: uno para clasificacion ($C+1$ clases), otro para regresion de bbox ($4$ coords por clase). Mask head son cuatro <code>Conv2d 3x3</code> con 256 canales, una <code>ConvTranspose2d 2x2</code> para upsamplear a $14 \times 14$, y finalmente <code>Conv2d 1x1</code> que proyecta a $K$ canales, dando $K \times 28 \times 28$ por RoI.</p>
+<p><strong>Cabezas (heads)</strong>: dos redes pequenas independientes que comparten la salida de RoIAlign. Box head termina en dos FC: uno para clasificacion ($C+1$ clases), otro para regresion de bbox ($4$ coords por clase). Mask head son cuatro <code>Conv2d 3x3</code> con 256 canales, una <code>ConvTranspose2d 2x2</code> para upsamplear de $14 \times 14$ a $28 \times 28$, y finalmente <code>Conv2d 1x1</code> que proyecta a $K$ canales, dando $K \times 28 \times 28$ por RoI.</p>
 <h2>3. torchvision: Uso Directo y Casos de Control Fino</h2>
 <p>El caso mas basico: cargar pesos preentrenados en COCO y correr inferencia.</p>
 <pre><code class="language-python">import torch
@@ -193,7 +193,7 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 weights = MaskRCNN_ResNet50_FPN_Weights.DEFAULT
 model = maskrcnn_resnet50_fpn(weights=weights).to(device).eval()
 
-img = read_image("calle.jpg")  # (3, H, W) uint8
+img = read_image("calle.jpg").float() / 255.0  # (3, H, W) float en [0, 1]
 with torch.no_grad():
     preds = model([img.to(device)])[0]
 
@@ -210,11 +210,9 @@ from torchvision.models.detection.mask_rcnn import MaskRCNNPredictor
 
 def build_model(num_classes: int) -&gt; torch.nn.Module:
     """Devuelve Mask R-CNN con cabeza de clasificacion y mascara adaptadas."""
-    model = maskrcnn_resnet50_fpn(
-        weights=MaskRCNN_ResNet50_FPN_Weights.DEFAULT,
-        weights_backbone=None,  # ya viene en weights
-        num_classes=num_classes,
-    )
+    # Con weights=DEFAULT no se puede pasar num_classes: se cargan las 91 clases de COCO
+    # y despues se reemplazan las cabezas.
+    model = maskrcnn_resnet50_fpn(weights=MaskRCNN_ResNet50_FPN_Weights.DEFAULT)
     in_features = model.roi_heads.box_predictor.cls_score.in_features
     model.roi_heads.box_predictor = FastRCNNPredictor(in_features, num_classes)
     in_features_mask = model.roi_heads.mask_predictor.conv5_mask.in_channels
@@ -291,7 +289,7 @@ class MaskRCNNInferenceService:
     Pensado para servir por HTTP/gRPC o batch jobs nocturnos.
     """
 
-    _MODEL: torch.nn.Module | None = None  # singleton lazy
+    _MODELS: dict[tuple, torch.nn.Module] = {}  # cache lazy por (weights_path, num_classes)
 
     def __init__(
         self,
@@ -301,28 +299,30 @@ class MaskRCNNInferenceService:
         score_threshold: float = 0.7,
         mask_threshold: float = 0.5,
         max_image_size: int = 1600,
+        num_classes: int = 91,
     ) -&gt; None:
         self.device = torch.device(device if torch.cuda.is_available() else "cpu")
         self.use_amp = use_amp and self.device.type == "cuda"
         self.score_threshold = score_threshold
         self.mask_threshold = mask_threshold
         self.max_image_size = max_image_size
-        self.model = self._load_model(weights_path)
+        self.model = self._load_model(weights_path, num_classes).to(self.device)
 
     @classmethod
-    def _load_model(cls, weights_path: Path | None) -&gt; torch.nn.Module:
-        if cls._MODEL is not None:
-            return cls._MODEL
+    def _load_model(cls, weights_path: Path | None, num_classes: int) -&gt; torch.nn.Module:
+        key = (weights_path, num_classes)
+        if key in cls._MODELS:
+            return cls._MODELS[key]
         if weights_path is None:
             model = maskrcnn_resnet50_fpn(
                 weights=MaskRCNN_ResNet50_FPN_Weights.DEFAULT
             )
         else:
-            model = maskrcnn_resnet50_fpn(weights=None)
+            model = maskrcnn_resnet50_fpn(weights=None, weights_backbone=None, num_classes=num_classes)
             state = torch.load(weights_path, map_location="cpu")
             model.load_state_dict(state)
         model.eval()
-        cls._MODEL = model
+        cls._MODELS[key] = model
         return model
 
     def _resize_if_needed(self, img: torch.Tensor) -&gt; torch.Tensor:
@@ -347,7 +347,11 @@ class MaskRCNNInferenceService:
     ) -&gt; list[list[InstancePrediction]]:
         """Corre inferencia sobre un batch. Devuelve lista por imagen."""
         images = [self._resize_if_needed(img) for img in images]
-        images = [img.to(self.device) for img in images]
+        # torchvision espera float en [0, 1]; read_image devuelve uint8
+        images = [
+            (img.float() / 255.0 if img.dtype == torch.uint8 else img).to(self.device)
+            for img in images
+        ]
 
         amp_ctx = (
             torch.autocast("cuda", dtype=torch.float16)
@@ -427,10 +431,10 @@ preds = service.predict([img])[0]
 # COCO class 1 = person
 personas = [p for p in preds if p.class_id == 1]
 print(f"Personas detectadas: {len(personas)}")
-# Verificacion numerica: si la imagen es 1920x1080, esperamos
-# que cada persona cubra al menos 1.5% del frame (~31k pixeles)
-# y que el total de cobertura no supere el 40% (no es un sardinado humano)
-validas = [p for p in personas if 0.015 * 1920 * 1080 &lt; p.area_pixels]
+# Verificacion numerica: filtra detecciones diminutas con un area minima
+# (aca 0.1% del frame de 1920x1080, ~2k pixeles; ajustalo a la distancia de tu camara)
+# y revisa que la cobertura total sea plausible (no es un sardinado humano)
+validas = [p for p in personas if 0.001 * 1920 * 1080 &lt; p.area_pixels]
 cobertura = sum(p.area_pixels for p in personas) / (1920 * 1080)
 print(f"Personas validas: {len(validas)}, cobertura total: {cobertura:.2%}")</code></pre>
 <p><strong>Caso 2: deteccion de defectos en laminas de acero</strong></p>
@@ -439,7 +443,9 @@ service = MaskRCNNInferenceService(
     weights_path=Path("checkpoints/steel_defects_v3.pt"),
     score_threshold=0.6,
 )
-laminas = [read_image(p) for p in glob("data/laminas/*.jpg")]
+from glob import glob
+laminas_paths = sorted(glob("data/laminas/*.jpg"))
+laminas = [read_image(p) for p in laminas_paths]
 results = service.predict(laminas)
 
 for lamina_path, defects in zip(laminas_paths, results):
@@ -473,11 +479,11 @@ if diseased_area / total &gt; 0.6:
 <pre><code class="language-python">import torch
 
 raw = model([img.to(device)])[0]
-print(f"Min mask: {raw['masks'].min():.4f}, Max: {raw['masks'].max():.4f}")
-# Diagnostico numerico:
-# - Si min &gt; 0.5 y max &lt; 0.6: tu umbral de 0.5 elimina casi todo -&gt; bajalo a 0.3
-# - Si min &lt; 0.1 y max &lt; 0.3: el modelo no aprendio nada de masks -&gt; revisa labels
-# - Si min ~0.5 y max ~0.95: el umbral es correcto pero los datos estan mal anotados</code></pre>
+print("Max por mascara:", raw['masks'].flatten(1).max(1).values)
+# Diagnostico numerico (heuristico; las mascaras crudas son probabilidades por pixel):
+# - Si el max de cada mascara ronda 0.5: tu umbral de 0.5 corta casi todo -&gt; bajalo a 0.3
+# - Si ese max es &lt; 0.3: el modelo no aprendio las mascaras -&gt; revisa labels
+# - Si el max ronda 0.95 pero las areas no cuadran: el umbral esta bien y los datos estan mal anotados</code></pre>
 <p>Soluciones:</p>
 <ol>
   <li>Bajar <code>mask_threshold</code> a 0.3 y volver a evaluar AP.</li>
@@ -498,8 +504,8 @@ except torch.cuda.OutOfMemoryError:
 <ol>
   <li>Tiled inference: parte la imagen en parches $1024 \times 1024$ con overlap del 10%, predice cada uno y une las mascaras con <code>np.logical_or</code>. Sobrelap positivo se queda con el max score.</li>
   <li>Bajar <code>max_image_size</code> a 1280 y aceptar perdida de detalle en objetos pequenos.</li>
-  <li>Usar <code>torch.compile(model, mode="reduce-overhead")</code> para menor pico de memoria (PyTorch >= 2.0).</li>
-  <li>Si nada funciona: cambiar backbone a MobileNet via <code>maskrcnn_mobilenet_v3_large_fpn</code> (no incluido en el script base pero disponible en <code>torchvision.models.detection</code>).</li>
+  <li>Pasar los resultados a CPU apenas se producen para no acumular tensores en GPU. (<code>torch.compile</code> con <code>reduce-overhead</code> usa CUDA graphs y suele aumentar la memoria, no reducirla.)</li>
+  <li>Si nada funciona: cambiar de modelo. Torchvision no trae un Mask R-CNN con MobileNet (solo Faster R-CNN con <code>fasterrcnn_mobilenet_v3_large_fpn</code>); tendrias que armar el tuyo con <code>MaskRCNN(backbone=...)</code> o usar otra arquitectura de segmentacion de instancia mas liviana.</li>
 </ol>
 <p><strong>Problema 3: predicciones superpuestas, doble conteo</strong></p>
 <p>Diagnostico: para una sola persona el modelo devuelve 3 detecciones con IoU de mascara $>0.7$.</p>
@@ -516,12 +522,12 @@ for i, a in enumerate(personas):
 <ol>
   <li>Aplicar <code>remove_overlapping_masks</code> (de 4.3) en post-proceso.</li>
   <li>Si el modelo es tuyo, entrenar mas con <code>RandomIoUCrop</code> para que aprenda a separar instancias pegadas.</li>
-  <li>Subir <code>rpn_pre_nms_top_n_train</code> en la config para que el RPN vea mas propuestas negativas y aprenda a no duplicar.</li>
+  <li>Bajar <code>box_nms_thresh</code> (0.5 por defecto) en el constructor del modelo para que el NMS interno suprima mas duplicados.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>A) Export a ONNX para inferencia fuera de Python</strong></p>
-<pre><code class="language-python"># TorchScript falla en torchvision por control flow dinamico en NMS.
-# ONNX via tracing es el camino robusto.
+<pre><code class="language-python"># Los modelos de deteccion de torchvision se pueden exportar a ONNX
+# (tambien son scriptables con torch.jit.script). ONNX saca la inferencia de Python.
 dummy = torch.randn(1, 3, 800, 800, device=service.device)
 torch.onnx.export(
     service.model,
@@ -536,17 +542,17 @@ torch.onnx.export(
     },
     opset_version=17,
 )</code></pre>
-<p>Trade-off: ONNX te libera del overhead de Python pero rompe el NMS interno de torchvision. Tienes que reimplementarlo (caja NMS es trivial, mask NMS es mas feo) o usar TensorRT >= 8.6 que respeta los custom ops.</p>
+<p>Trade-off: ONNX te libera del overhead de Python, pero tienes que validar la paridad de salidas contra el modelo de PyTorch (cajas, scores y sobre todo las mascaras) con shapes dinamicos: el NMS de torchvision se exporta como el operador NonMaxSuppression de ONNX y puede comportarse distinto en el runtime destino.</p>
 <p><strong>B) TensorRT con dynamic shape</strong></p>
-<p>Compilar el ONNX anterior con <code>trtexec --minShapes=images:1x3x800x800 --optShapes=images:1x3x1200x1200 --maxShapes=images:4x3x1600x1600</code>. Latencia cae de ~80ms a ~25ms por imagen en A100. Trade-off: setup time de 10-15 min y bugfixing cuando una version de TensorRT cambia un op. No lo hagas en semana de demo.</p>
+<p>Compilar el ONNX anterior con <code>trtexec --minShapes=images:1x3x800x800 --optShapes=images:1x3x1200x1200 --maxShapes=images:4x3x1600x1600</code>. La latencia suele bajar de forma notable (mide en tu hardware: no hay una cifra universal). Trade-off: el build del engine puede tardar varios minutos y toca arreglar cosas cuando una version de TensorRT cambia un op. No lo hagas en semana de demo.</p>
 <h2>Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Resumen operativo, parce:</p>
 <ul>
   <li><strong>Usa <code>maskrcnn_resnet50_fpn</code> con <code>weights=DEFAULT</code></strong> para prototipo, fine-tunea a tu dominio antes de mandar a production. COCO tiene 80 clases pero probablemente tu caso tiene 3 a 12.</li>
   <li><strong>Post-procesa explicitamente</strong> con tu <code>MaskPostProcessor</code>. No confies en los thresholds por defecto, vienen ajustados para COCO, no para tu distribucion.</li>
-  <li><strong>Limita tamano de entrada</strong> con <code>_resize_if_needed</code>. El 90% de los OOM en inference son imagenes de 8K que nadie necesita. Nadie imprime 8K.</li>
-  <li><strong>AMP con <code>torch.float16</code></strong> te da ~1.8x speedup gratis en GPU Ampere o mas nueva. En CPU no lo actives, solo agrega precision loss sin ganancia.</li>
-  <li><strong>Verifica numericamente</strong> las mascaras: <code>coverage_ratio</code> debe estar entre 0.3 y 0.85 para objetos solidos. Si te da $&lt;0.1$ o $>0.95$, hay drift entre bbox head y mask head que NMS no te va a salvar.</li>
+  <li><strong>Limita tamano de entrada</strong> con <code>_resize_if_needed</code>. Muchos OOM en inference son imagenes de 8K que nadie necesita. Nadie imprime 8K.</li>
+  <li><strong>AMP con <code>torch.float16</code></strong> suele dar un speedup apreciable en GPU Ampere o mas nueva (mide el tuyo). En CPU no lo actives, solo agrega precision loss sin ganancia.</li>
+  <li><strong>Verifica numericamente</strong> las mascaras: <code>coverage_ratio</code> suele estar entre 0.3 y 0.85 para objetos de forma irregular (un objeto rectangular puede acercarse a 1.0 legitimamente). Si te da $&lt;0.1$ o $>0.95$ en objetos irregulares, puede haber drift entre bbox head y mask head que NMS no te va a salvar.</li>
 </ul>
 <p>Mini-checklist antes de mandar a produccion:</p>
 <ul>

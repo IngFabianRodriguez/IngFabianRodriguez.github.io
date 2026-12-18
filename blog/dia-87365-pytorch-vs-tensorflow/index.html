@@ -125,7 +125,7 @@ nav {
 <h2>Introduccion: Cuando el modelo "ya estaba entrenado" y nadie sabe por que falla</h2>
 <p>Era un martes a las 11 de la noche. Tenia un paper que reproducir para una submission de un cliente financiero, y el autor original habia publicado su implementacion en TensorFlow 2.x con Keras. Mi pipeline interno estaba todo en PyTorch. "Lo porto y listo" — me dije. Tarea sencilla: copiar la arquitectura, mover los pesos, correr.</p>
 <p>Dos dias despues, mi modelo estaba dando 2.1% menos de accuracy que el paper. Mismo dataset, mismas semillas, mismos hiperparametros. La gerencia respirandome en la nuca.</p>
-<p>Cuando destripe el asunto, encontre que <strong>PyTorch y TensorFlow no calculan la misma convolucion 2D de la misma manera</strong>. La diferencia es sutil, del orden de $10^{-5}$ por elemento, pero cuando apilas 50 capas convolucionales con BatchNorm y ReLU, esos $10^{-5}$ se acumulan y la frontera de decision termina corrida varios pixeles. En clasificacion con 10 clases balanceadas, eso son los 2% que me faltaban.</p>
+<p>Cuando destripe el asunto, encontre que <strong>PyTorch y TensorFlow no calculan la misma convolucion 2D de la misma manera</strong>. Parte de la diferencia es numerica (del orden de $10^{-5}$ por elemento), pero lo que pesaba de verdad eran los defaults distintos (epsilon y momentum de BatchNorm, padding, inicializacion): cuando apilas 50 capas convolucionales con BatchNorm y ReLU, esas diferencias se acumulan y la frontera de decision se corre. En clasificacion con 10 clases balanceadas, eso son los 2% que me faltaban.</p>
 <p>Eso es lo que te voy a contar hoy, parce. No un "PyTorch es mejor que TensorFlow" — esa vaina no la va a encontrar aca, porque los dos son excelentes y los dos te pueden morder. Lo que te voy a dar es el modelo mental matematico para entender que pasa adentro de cada uno, y como escribir codigo que se porta igual en los dos frameworks.</p>
 <h2>1. Que es PyTorch vs TensorFlow? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
@@ -133,7 +133,7 @@ nav {
 <p>Asi funcionan PyTorch y TensorFlow cuando "traducen" tu modelo matematico a operaciones de GPU. Tu defines una capa convolucional con kernel $3 \times 3$, padding "same", stride 1. Los dos frameworks <strong>deberian</strong> darte el mismo tensor de salida. Pero:</p>
 <ul>
   <li><strong>PyTorch</strong> puede elegir entre GEMM, Winograd, FFT o implicit GEMM segun el tamano del input y el flag <code>torch.backends.cudnn.benchmark</code>.</li>
-  <li><strong>TensorFlow</strong> por defecto usa <code>tf.nn.conv2d</code> que mapea a cuDNN con un algoritmo de padding diferente (<code>EXPLICIT</code> vs <code>SAME_UPPER</code>).</li>
+  <li><strong>TensorFlow</strong> usa <code>tf.nn.conv2d</code>, que tambien mapea a cuDNN, pero su padding <code>"SAME"</code> con stride mayor que 1 puede repartir el padding de forma asimetrica (el sobrante va abajo y a la derecha), mientras que PyTorch aplica padding simetrico explicito.</li>
 </ul>
 <p>El mapeo conceptual es:</p>
 <table>
@@ -173,16 +173,16 @@ nav {
 <tr>
   <td>Compilador JIT</td>
   <td><code>torch.compile</code> (TorchInductor)</td>
-  <td><code>tf.function</code> + XLA</td>
+  <td><code>tf.function</code> (XLA opcional con <code>jit_compile=True</code>)</td>
 </tr>
 </tbody>
 </table>
 <h3>1.2 La matematica formal</h3>
 <p>Un <strong>tensor</strong> es la generalizacion n-dimensional de un escalar (0D), un vector (1D) y una matriz (2D). Formalmente:</p>
-$$`T \in \mathbb{R}^{d_1 \times d_2 \times \ldots \times d_n}`$$
+$$T \in \mathbb{R}^{d_1 \times d_2 \times \ldots \times d_n}$$
 <p>Donde $d_i$ es el tamano de la dimension $i$. Para una imagen RGB de 224x224 pixeles, el tensor es de forma $[3, 224, 224]$ (canales, alto, ancho) en PyTorch o $[224, 224, 3]$ (alto, ancho, canales) en TensorFlow. Esa diferencia de orden de dimensiones se llama <strong>NHWC vs NCHW</strong> y es la primera fuente de bugs silenciosos al portar modelos.</p>
 <p>La <strong>convolucion discreta 2D</strong> que ambas librerias implementan es:</p>
-$$`(I * K)[i, j] = \sum_{m=0}^{M-1} \sum_{n=0}^{N-1} I[i + m - p_h,\, j + n - p_w] \cdot K[m, n]`$$
+$$(I * K)[i, j] = \sum_{m=0}^{M-1} \sum_{n=0}^{N-1} I[i + m - p_h,\, j + n - p_w] \cdot K[m, n]$$
 <p>Donde:</p>
 <ul>
   <li>$I$ es el tensor de entrada (input)</li>
@@ -190,15 +190,15 @@ $$`(I * K)[i, j] = \sum_{m=0}^{M-1} \sum_{n=0}^{N-1} I[i + m - p_h,\, j + n - p_
   <li>$p_h, p_w$ son los paddings verticales y horizontales</li>
   <li>$(I * K)[i,j]$ es la salida en la posicion $(i,j)$</li>
 </ul>
-<p>El <strong>algoritmo de Winograd</strong> $F(2 \times 2, 3 \times 3)$ reduce esta operacion de 6 multiplicaciones por pixel a 4, usando la identidad:</p>
-$$`Y = A^T \left[ (G\, g) \odot (B^T d) \right] A`$$
-<p>Donde $G, B, A$ son matrices de transformacion precalculadas, $g$ es el kernel, $d$ es el tile de input y $\odot$ es producto elemento a elemento. PyTorch puede usar Winograd o no segun el tamano del input. TensorFlow por defecto usa GEMM directo (im2col + multiplicacion de matrices). <strong>Mismo resultado matematico, diferente ruta numerica, diferente error de punto flotante acumulado</strong>.</p>
+<p>El <strong>algoritmo de Winograd</strong> $F(2 \times 2, 3 \times 3)$ reduce esta operacion de 9 multiplicaciones por pixel de salida a 4 (16 por tile de salida $2 \times 2$), usando la identidad:</p>
+$$Y = A^T \left[ (G\, g) \odot (B^T d) \right] A$$
+<p>Donde $G, B, A$ son matrices de transformacion precalculadas, $g$ es el kernel, $d$ es el tile de input y $\odot$ es producto elemento a elemento. Tanto PyTorch como TensorFlow (via cuDNN) pueden usar Winograd, FFT o GEMM (im2col + multiplicacion de matrices) segun el tamano del input y la heuristica o el autotuning de cada uno, y la eleccion puede diferir. <strong>Mismo resultado matematico, diferente ruta numerica, diferente error de punto flotante acumulado</strong>.</p>
 <p>El <strong>autograd</strong> (gradientes automaticos) se basa en la regla de la cadena:</p>
-$$`\frac{\partial L}{\partial \theta_i} = \frac{\partial L}{\partial y_N} \cdot \prod_{k=i}^{N-1} \frac{\partial y_{k+1}}{\partial y_k} \cdot \frac{\partial y_i}{\partial \theta_i}`$$
+$$\frac{\partial L}{\partial \theta_i} = \frac{\partial L}{\partial y_N} \cdot \prod_{k=i}^{N-1} \frac{\partial y_{k+1}}{\partial y_k} \cdot \frac{\partial y_i}{\partial \theta_i}$$
 <p>Donde $L$ es la perdida, $\theta_i$ es el parametro $i$, y $y_k$ es la salida de la capa $k$. La diferencia entre PyTorch y TensorFlow no es la formula, sino <strong>cuando se evalua</strong>:</p>
 <ul>
   <li><strong>PyTorch (eager)</strong>: Cada operacion construye un nodo en el grafo dinamicamente. Cuando llamas <code>loss.backward()</code>, el grafo se recorre en orden inverso inmediatamente.</li>
-  <li><strong>TensorFlow (eager por defecto en TF2)</strong>: Igual que PyTorch, pero si decoras con <code>@tf.function</code>, se hace tracing la primera vez y las siguientes llamadas usan el grafo estatico compilado con XLA.</li>
+  <li><strong>TensorFlow (eager por defecto en TF2)</strong>: Igual que PyTorch, pero si decoras con <code>@tf.function</code>, se hace tracing la primera vez y las siguientes llamadas usan el grafo estatico (compilado con XLA solo si pasas <code>jit_compile=True</code>).</li>
 </ul>
 <h2>2. Como PyTorch y TensorFlow resuelven esto por vos</h2>
 <p><strong>Flujo interno de PyTorch (eager + autograd):</strong></p>
@@ -214,7 +214,7 @@ Backward pass:
 Memory: el grafo se libera cuando se llama .backward() o se hace .detach()</code></pre>
 <p><strong>Flujo interno de TensorFlow (con <code>tf.function</code>):</strong></p>
 <pre><code class="language-text">Primera llamada:
-  tracing: Python ops --&gt; grafo tf.Graph --&gt; optimizaciones XLA --&gt; kernel CUDA
+  tracing: Python ops --&gt; grafo tf.Graph --&gt; optimizaciones del grafo (XLA solo con jit_compile=True) --&gt; kernel CUDA
   Se compila y se cachea por firma de input
 
 Llamadas siguientes:
@@ -224,7 +224,7 @@ Llamadas siguientes:
 GradientTape:
   graba operaciones en una "cinta" magnetica
   tape.gradient(loss, params) recorre la cinta</code></pre>
-<p>La diferencia clave: <strong>PyTorch recompila el grafo en cada forward (es gratis porque es Python puro), TensorFlow lo compila una vez y lo reutiliza</strong>. Esto hace que TF sea mas rapido en produccion para modelos estaticos, y PyTorch sea mas flexible para modelos dinamicos (RNNs con longitud variable, grafos condicionales).</p>
+<p>La diferencia clave: <strong>PyTorch construye el grafo en cada forward (el overhead de Python es chico pero no es cero), TensorFlow con <code>tf.function</code> lo traza una vez y lo reutiliza</strong>. Esto da a TF una ventaja potencial en produccion para modelos estaticos, y a PyTorch mas flexibilidad para modelos dinamicos (RNNs con longitud variable, grafos condicionales); <code>torch.compile</code> cierra buena parte de esa brecha.</p>
 <h2>3. import torch, import tensorflow: Uso Directo y Casos de Control Fino</h2>
 <p>El caso directo: definir una capa convolucional. Pero a veces necesitas control fino, por ejemplo cuando estas escribiendo una perdida custom con operaciones que <code>tf.nn</code> no tiene, necesitas acceso a gradientes intermedios para gradient penalty (WGAN-GP), o vas a hacer quantization aware training.</p>
 <pre><code class="language-python">import torch
@@ -305,7 +305,7 @@ class FrameworkAgnosticTrainer:
     """Entrena el mismo modelo logico en PyTorch o TensorFlow
     y verifica que los resultados numericos sean consistentes."""
 
-    NUMERICAL_TOLERANCE = 1e-4   # mas alla de esto, hay un bug real
+    NUMERICAL_TOLERANCE = 1e-4   # umbral de ejemplo: mas alla, investiga (ajustalo a tu red)
 
     def __init__(self, config: TrainingConfig) -&gt; None:
         if config.epochs &lt;= 0:
@@ -330,9 +330,10 @@ class FrameworkAgnosticTrainer:
             torch.backends.cudnn.deterministic = True
             torch.backends.cudnn.benchmark = False
         else:
+            # TF_DETERMINISTIC_OPS debe estar seteada ANTES de importar TF
+            os.environ["TF_DETERMINISTIC_OPS"] = "1"
             import tensorflow as tf
             tf.random.set_seed(self._config.seed)
-            os.environ["TF_DETERMINISTIC_OPS"] = "1"
 
     @contextmanager
     def _mixed_precision_context(self) -&gt; Iterator[None]:
@@ -364,7 +365,9 @@ class FrameworkAgnosticTrainer:
         tf_model.training = False
 
         x_torch = torch.from_numpy(x_test).float()
-        x_tf = tf.constant(x_test, dtype=tf.float32)
+        # Para imagenes: x_test llega en NCHW (PyTorch); TF espera NHWC
+        x_tf_np = np.transpose(x_test, (0, 2, 3, 1)) if x_test.ndim == 4 else x_test
+        x_tf = tf.constant(x_tf_np, dtype=tf.float32)
 
         with torch.no_grad():
             y_torch = torch_model(x_torch).numpy()
@@ -455,8 +458,13 @@ def build_tf_cnn() -&gt; tf.keras.Model:
     return tf.keras.Model(inputs, outputs)
 
 
-# Verificacion manual: con pesos default (Kaiming init en PyTorch, Glorot en TF),
-# la salida no es cero, pero la DIFERENCIA entre frameworks debe ser pequena.
+# Ojo: cada modelo se inicializa por separado (PyTorch: Kaiming uniform; TF: Glorot),
+# asi que las salidas NO coinciden. Para comparar de verdad hay que copiar los pesos:
+#   conv: PyTorch [out,in,kh,kw] -> TF [kh,kw,in,out]
+#   Linear/Dense: transponer y permutar las filas (Flatten recorre C,H,W en PyTorch
+#   y H,W,C en TF)
+#   BatchNorm: gamma, beta, running_mean, running_var, y epsilon 1e-5 (PyTorch)
+#   vs 1e-3 (Keras por defecto)
 x_test = np.random.randn(2, 3, 32, 32).astype(np.float32)             # NCHW
 x_test_nhwc = np.transpose(x_test, (0, 2, 3, 1))                      # NHWC
 
@@ -469,12 +477,12 @@ y_tf = tf_model(tf.constant(x_test_nhwc), training=False).numpy()
 
 print(f"PyTorch output mean: {y_torch.mean():.6f}")
 print(f"TensorFlow output mean: {y_tf.mean():.6f}")
-print(f"Max abs diff: {np.abs(y_torch - y_tf).max():.6f}")             # esperado: &lt; 1e-3</code></pre>
+print(f"Max abs diff: {np.abs(y_torch - y_tf).max():.6f}")             # &lt; 1e-3 solo despues de copiar los pesos y alinear el epsilon de BatchNorm</code></pre>
 <h3>5.2 Dropout: la trampa del train/eval mode</h3>
 <pre><code class="language-python"># PyTorch: .eval() desactiva dropout, .train() lo activa
 torch_model.train()
-y_train_1 = torch_model(torch.from_numpy(x_test))                     # ruido activo
-y_train_2 = torch_model(torch.from_numpy(x_test))                     # ruido distinto
+y_train_1 = torch_model(torch.from_numpy(x_test))                     # BatchNorm con stats del batch (con dropout en el modelo, aqui habria ruido)
+y_train_2 = torch_model(torch.from_numpy(x_test))                     # igual a la anterior en este modelo (sin dropout); con dropout cambiaria
 torch_model.eval()
 y_eval_1 = torch_model(torch.from_numpy(x_test))                      # sin ruido
 y_eval_2 = torch_model(torch.from_numpy(x_test))                      # IDENTICO a y_eval_1
@@ -537,8 +545,9 @@ class WGANGPCritic(nn.Module):
 <pre><code class="language-python"># TensorFlow (funcionaba)
 loss = tf.reduce_mean(tf.nn.softmax_cross_entropy_with_logits(logits=logits, labels=y))
 
-# PyTorch port directo (revienta con NaN en logit ranges altos)
-loss = torch.nn.functional.softmax_cross_entropy_with_logits(logits, y)   # deprecated</code></pre>
+# PyTorch port directo (softmax y log por separado: NaN con logits grandes)
+# y_onehot: etiquetas one-hot, igual que en la version TF
+loss = -(y_onehot * torch.log(torch.softmax(logits, dim=-1))).sum(dim=-1).mean()</code></pre>
 <p><strong>Como detectarlo numericamente:</strong></p>
 <pre><code class="language-python">import torch
 loss_value = loss.item()
@@ -551,7 +560,7 @@ if torch.isnan(loss) or torch.isinf(loss):
   <li><strong>Usar la API moderna con log_softmax incluida</strong> (numericamente estable):</li>
 </ol>
 <pre><code class="language-python">   loss = torch.nn.functional.cross_entropy(logits, y)</code></pre>
-<p><em>Justificacion:</em> <code>cross_entropy</code> aplica log_softmax internamente en float32, evita el underflow de calcular softmax primero.</p>
+<p><em>Justificacion:</em> <code>cross_entropy</code> aplica log_softmax internamente (log-sum-exp estable) y evita el underflow de calcular softmax primero. Recibe indices de clase en <code>y</code>, no one-hot.</p>
 <ol>
   <li><strong>Chequear rango de logits antes del loss:</strong></li>
 </ol>
@@ -563,15 +572,15 @@ if torch.isnan(loss) or torch.isinf(loss):
 <pre><code class="language-python">   torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)</code></pre>
 <p><em>Justificacion:</em> Previene explosion de gradientes durante Backprop.</p>
 <ol>
-  <li><strong>Inicializar BatchNorm con <code>track_running_stats=False</code></strong> si estas haciendo fine-tuning con batch size 1, sino la estadistica acumulada se corrompe.</li>
+  <li><strong>Congelar BatchNorm (esas capas en <code>eval()</code>) o cambiarlo por GroupNorm</strong> si haces fine-tuning con batch size 1: con un solo ejemplo las estadisticas del batch no sirven y corrompen las acumuladas.</li>
 </ol>
 <h3>6.2 Problema: Dos corridas del mismo modelo dan resultados diferentes</h3>
 <p><strong>Codigo que reproduce:</strong></p>
-<pre><code class="language-python"># Sin semilla sembrada
-model = TorchCNN()
-y1 = model(x)
-y2 = model(x)
-print(torch.allclose(y1, y2))      # False!</code></pre>
+<pre><code class="language-python"># Sin semilla sembrada: dos instancias del "mismo" modelo
+x = torch.from_numpy(x_test)
+y1 = TorchCNN().eval()(x)
+y2 = TorchCNN().eval()(x)
+print(torch.allclose(y1, y2))      # False: pesos iniciales distintos</code></pre>
 <p><strong>Soluciones:</strong></p>
 <ol>
   <li><strong>Sembrar todas las semillas (Python, NumPy y framework):</strong></li>
@@ -587,7 +596,7 @@ print(torch.allclose(y1, y2))      # False!</code></pre>
    torch.backends.cudnn.benchmark = False</code></pre>
 <p><em>Justificacion:</em> <code>benchmark=True</code> elige el algoritmo mas rapido segun la forma del input, pero la eleccion depende del estado del cache interno de cuDNN.</p>
 <ol>
-  <li><strong>TensorFlow: setear <code>TF_DETERMINISTIC_OPS=1</code></strong> como variable de entorno <strong>antes</strong> de importar TF. Las ops no deterministas como <code>tf.reduce_sum</code> sobre ciertos ejes quedan forzadas a la version determinista.</li>
+  <li><strong>TensorFlow: setear <code>TF_DETERMINISTIC_OPS=1</code></strong> como variable de entorno <strong>antes</strong> de importar TF (en TF 2.9 o superior, usa <code>tf.config.experimental.enable_op_determinism()</code>). Las ops con version no determinista en GPU, como el backward de convoluciones o de bias add, quedan forzadas a la version determinista.</li>
 </ol>
 <ol>
   <li><strong>Validar con <code>compare_predictions</code> de la seccion 4.2</strong> que ambas implementaciones dan el mismo output en el mismo input antes de hacer deploy.</li>
@@ -605,8 +614,8 @@ print(torch.allclose(y1, y2))      # False!</code></pre>
 <tbody>
 <tr>
   <td>Que ganas</td>
-  <td>1.5x a 3x speedup en modelos con muchas capas pequenas</td>
-  <td>2x a 5x speedup eliminando overhead de Python</td>
+  <td>Speedup variable segun el modelo (mas notorio con muchas capas pequenas); mide</td>
+  <td>Speedup variable al eliminar overhead de Python; mide</td>
 </tr>
 <tr>
   <td>Que sacrificas</td>
@@ -616,7 +625,7 @@ print(torch.allclose(y1, y2))      # False!</code></pre>
 <tr>
   <td>Cuando usarlo</td>
   <td>Inferencia estable con batch size fijo</td>
-  <td>Servidor de inferencia con shapes dinamicos</td>
+  <td>Shapes estables o declarados con <code>input_signature</code> (evita el retracing)</td>
 </tr>
 </tbody>
 </table>
@@ -640,18 +649,18 @@ y_fast = compiled_model(torch.from_numpy(x_test))</code></pre>
 <tbody>
 <tr>
   <td>Memoria</td>
-  <td>~50% menos VRAM</td>
-  <td>~50% menos VRAM</td>
+  <td>Hasta ~50% menos VRAM en activaciones</td>
+  <td>Hasta ~50% menos VRAM en activaciones</td>
 </tr>
 <tr>
   <td>Velocidad</td>
-  <td>1.5x a 2x en GPU modernas (A100, V100)</td>
+  <td>Aceleracion tipica en GPUs con Tensor Cores (V100, A100); depende del modelo</td>
   <td>Igual</td>
 </tr>
 <tr>
   <td>Riesgo</td>
-  <td>Loss spike si no hay loss scaling</td>
-  <td>Loss spike igual</td>
+  <td>Underflow de gradientes si no hay loss scaling</td>
+  <td>Igual</td>
 </tr>
 </tbody>
 </table>
@@ -661,7 +670,7 @@ with torch.autocast(device_type="cuda", dtype=torch.float16):
     loss = criterion(y, target)
 
 # GradScaler es necesario para evitar underflow de gradientes en FP16
-scaler = torch.cuda.amp.GradScaler()
+scaler = torch.amp.GradScaler("cuda")
 scaler.scale(loss).backward()
 scaler.step(optimizer)
 scaler.update()</code></pre>

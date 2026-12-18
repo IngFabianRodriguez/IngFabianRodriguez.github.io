@@ -178,7 +178,7 @@ AdamW (decoupled, con weight_decay):
   adam_update = m / (sqrt(v) + eps)
   w = w - lr * adam_update - lr * lambda * w        # weight decay DIRECTO</code></pre>
 <p>La diferencia es brutal. En Adam clasico, el termino $\lambda w$ se normaliza por $\sqrt{v}$, asi que cuando $v$ es chico (gradientes estables), el L2 se divide por algo chico y se amplifica. Cuando $v$ es grande (gradientes ruidosos), se atenua. Eso no es lo que queremos.</p>
-<p>En AdamW, el weight decay se aplica DESPUES del update, escalado solo por $\eta \lambda$. Eso es matematicamente consistente con el SGD original. Por eso desde 2019 casi todos los papers de transformers usan AdamW.</p>
+<p>En AdamW, el weight decay se aplica aparte del update de Adam (no pasa por la normalizacion de $\sqrt{v}$), escalado solo por $\eta \lambda$. Eso es matematicamente consistente con el SGD original. Por eso desde 2019 casi todos los papers de transformers usan AdamW.</p>
 <h2>3. weight_decay: Uso Directo y Casos de Control Fino</h2>
 <p>Uso basico:</p>
 <pre><code class="language-python">import torch
@@ -199,7 +199,7 @@ optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)</c
 <tr>
   <td>Transformers desde cero</td>
   <td>0.1</td>
-  <td>GPT/BERT usan esto</td>
+  <td>GPT-3 usa esto (BERT usa 0.01)</td>
 </tr>
 <tr>
   <td>ResNet fine-tuning</td>
@@ -209,7 +209,7 @@ optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)</c
 <tr>
   <td>LoRA fine-tuning</td>
   <td>0</td>
-  <td>Solo se regulariza el adaptador, los pesos base ya estan entrenados</td>
+  <td>Los pesos base estan congelados y el adaptador es chico; se suele dejar en 0 o muy bajo</td>
 </tr>
 <tr>
   <td>Vision small models</td>
@@ -312,7 +312,9 @@ class SupportsStep(Protocol):
     def _split_parameters(
         model: nn.Module,
     ) -&gt; tuple[list[Tensor], list[Tensor]]:
-        """Separa pesos de biases/normas. Heuristica robusta."""
+        """Separa pesos de biases/normas. Heuristica simple: depende del nombre.
+        Ojo: en un nn.Sequential, LayerNorm se llama "1.weight" (sin "norm"),
+        asi que su weight NO se excluye; usa modulos con nombre."""
         decay, no_decay = [], []
         for name, param in model.named_parameters():
             if not param.requires_grad:
@@ -330,9 +332,9 @@ class SupportsStep(Protocol):
 
     def step(self) -&gt; None:
         """Aplica L1 (proximal) + L2 (via optimizador) en un solo step."""
+        self._optimizer.step()
         if self._config.l1_lambda &gt; 0:
             self._apply_l1_proximal()
-        self._optimizer.step()
         self._step_count += 1
 
     def _apply_l1_proximal(self) -&gt; None:
@@ -438,8 +440,8 @@ for _ in range(200):
     opt_none.zero_grad(); loss.backward(); opt_none.step()
 
 print("SIN regularizacion:", analyze_regularization(model_overfit).summary())
-# Verificacion manual esperada: L2_norm grande, sparsity=0%, max|w| alto.
-# Lo que se observa en la realidad: L2 entre 6 y 10, sparsity=0.00%.
+# Esperado: sparsity=0.00% (AdamW no produce ceros exactos). Las normas
+# dependen de tu seed y version de PyTorch: corre el script y mide.
 
 # Run 2: CON regularizacion L2 moderada
 torch.manual_seed(42)
@@ -454,9 +456,10 @@ for _ in range(200):
     opt_reg.zero_grad(); loss.backward(); opt_reg.step()
 
 print("CON regularizacion:", analyze_regularization(model_reg).summary())
-# Verificacion manual esperada: L2_norm entre 30% y 60% menor que sin reg.
-# Lo que se observa: L2 entre 3 y 5, max|w| mas controlado.</code></pre>
-<p>La loss de train deberia ser similar en ambos casos, pero el modelo regularizado tendra norma L2 visiblemente menor y maximo absoluto mas bajo. Eso es exactamente lo que queremos: el modelo se controla sin perder capacidad.</p>
+# Ojo: el encogimiento por step es lr * weight_decay = 1e-3 * 1e-3 = 1e-6;
+# en 200 steps los pesos se encogen ~0.02%, asi que la diferencia con el
+# run anterior sera minima. Para verla, sube weight_decay (p. ej. 1e-1 a 1).</code></pre>
+<p>Con estos valores la diferencia sera casi imperceptible: el encogimiento por step es $\eta \lambda = 10^{-6}$. Con un <code>weight_decay</code> mayor (1e-1 o mas) el modelo regularizado tiene norma L2 menor y maximo absoluto mas bajo, que es lo que queremos: controlar los pesos sin perder capacidad.</p>
 <h3>5.2 Caso 2: Elastic Net (L1 + L2 simultaneo) para feature selection</h3>
 <pre><code class="language-python">torch.manual_seed(7)
 # Simulamos: solo 5 features son relevantes, las otras 45 son ruido
@@ -482,8 +485,8 @@ for _ in range(300):
     opt.zero_grad(); loss.backward(); opt.step()
 
 print("Elastic Net:", analyze_regularization(model).summary())
-# Verificacion manual esperada: sparsity &gt; 0% (algunos pesos en 0).
-# El operador proximal empuja w_i a 0 cuando |w_i| &lt; eta * lambda = 1e-6.</code></pre>
+# Con threshold = lr * l1_lambda = 1e-6 es posible que la sparsity salga ~0%:
+# el operador proximal solo anula w_i cuando |w_i| &lt; 1e-6. Sube l1_lambda para verla.</code></pre>
 <p>Verificacion: con $\eta = 1 \times 10^{-3}$ y $\lambda = 1 \times 10^{-3}$, el threshold es $1 \times 10^{-6}$. Pesos que caigan por debajo de ese umbral despues de un step se hacen cero exactos via soft-thresholding.</p>
 <h3>5.3 Caso 3: Verificacion de que bias NO recibe weight decay</h3>
 <pre><code class="language-python">torch.manual_seed(0)
@@ -506,11 +509,13 @@ bias_drift = (model[0].bias - initial_bias).norm().item()
 weight_drift = (model[0].weight - initial_weight).norm().item()
 print(f"||delta bias||  = {bias_drift:.4f}")
 print(f"||delta weight|| = {weight_drift:.4f}")
-# Verificacion manual esperada: weight_drift &gt;&gt; bias_drift.
-# El bias solo cambia por el gradiente puro, sin shrinkage.</code></pre>
+# El bias esta en el grupo con weight_decay=0: solo lo mueve el gradiente.
+# El weight de model[0] ademas pierde ~lr*wd = 1% por step. No asumas
+# weight_drift &gt;&gt; bias_drift: depende del gradiente.
+# Ojo: el LayerNorm de este Sequential se llama "1.weight" y SI recibe decay.</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: weight_decay en bias y norm</h3>
-<p>Sintoma: el bias se va a valores absurdos (decenas o centenas) o el <code>running_mean</code> de <code>BatchNorm</code> oscila erraticamente.</p>
+<p>Sintoma: el bias se va a valores absurdos (decenas o centenas) o el <code>weight</code> de <code>BatchNorm</code> se va a valores raros (el <code>running_mean</code> es un buffer, no lo toca el weight decay).</p>
 <p>Deteccion:</p>
 <pre><code class="language-python">for name, param in model.named_parameters():
     if "bias" in name or "norm" in name:
@@ -529,7 +534,7 @@ print(f"||delta weight|| = {weight_drift:.4f}")
 <p>Soluciones:</p>
 <ol>
   <li><strong>Cambiar a <code>torch.optim.AdamW</code></strong>. Es el fix del 90% de los casos y no cuesta nada.</li>
-  <li><strong>Si necesitas Adam puro por alguna razon</strong>, aplica L2 manual agregando <code>0.5 <em> wd </em> (w**2).sum()</code> a la loss. Asi el termino L2 no se normaliza.</li>
+  <li><strong>Si necesitas Adam puro por alguna razon</strong>, aplica L2 manual agregando <code>0.5 * wd * (w**2).sum()</code> a la loss. Asi el termino L2 no se normaliza.</li>
   <li><strong>Monitorear <code>param.norm()</code> durante las primeras epochs</strong>: si salta erraticamente (factor 2x entre steps), es senal de que el L2 esta siendo normalizado por la varianza de Adam.</li>
 </ol>
 <h3>Problema 3: L1 manual rompe la sparsity esperada</h3>
@@ -559,7 +564,9 @@ print(report.summary())
     base_wd: float,
     decay_rate: float = 0.9,
 ) -&gt; list[dict]:
-    """Layer-wise LR decay + weight decay para transformers tipo BERT."""
+    """Layer-wise LR decay + weight decay para transformers tipo BERT.
+    Ojo: solo cubre encoder.layer; embeddings y cabeza de clasificacion
+    deben agregarse como grupos aparte o no se entrenan."""
     groups: list[dict] = []
     layers = getattr(model, "encoder", getattr(model, "transformer", None))
     if layers is None or not hasattr(layers, "layer"):
@@ -576,7 +583,7 @@ print(report.summary())
             "weight_decay": base_wd * depth_factor,
         })
     return groups</code></pre>
-<p>Trade-off: ganas 0.5% a 2% de accuracy en fine-tuning con datasets chicos. Perdes simplicidad: cada capa tiene su propio grupo, lo cual complica el logging y el checkpointing. Solo vale la pena si tenes un dataset lo suficientemente pequeno como para que el overfitting sea visible.</p>
+<p>Trade-off: puedes ganar algo de accuracy en fine-tuning con datasets chicos (orden de magnitud ilustrativo: de unas decimas a un par de puntos; depende del caso). Perdes simplicidad: cada capa tiene su propio grupo, lo cual complica el logging y el checkpointing. Solo vale la pena si tenes un dataset lo suficientemente pequeno como para que el overfitting sea visible.</p>
 <h3>Schedule de weight decay</h3>
 <p>Algunos entrenamientos largos usan <code>weight_decay</code> que se reduce siguiendo un cosine schedule igual que el LR. Esto permite explorar pesos mas libres al principio y consolidar al final.</p>
 <p>Trade-off: implementacion extra y riesgo de olvidar resettear el <code>weight_decay</code> entre epochs si guardas y reanudas el optimizer state. Lo uso solo en fine-tunings largos (mas de 10 epochs) donde el modelo tiende a sobreajustarse en la segunda mitad.</p>

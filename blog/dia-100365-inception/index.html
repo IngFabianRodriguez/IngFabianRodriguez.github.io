@@ -126,7 +126,7 @@ nav {
 <p>En 2014 los investigadores de Google publicaron "Going Deeper with Convolutions" y rompieron una suposicion que parecia sagrada en CNN: que habia que elegir UN solo tamano de filtro por capa. VGG se habia ido por 3x3 puro y apilaba profundidad como muneca rusa. AlexNet ya habia mostrado que los 11x11 servian para capturar contexto global. La pregunta obvia era: por que no usar ambos al mismo tiempo, sobre el mismo feature map, y dejar que la red aprendiera cual le convenia?</p>
 <p>Eso es Inception: una capa que ejecuta filtros de 1x1, 3x3, 5x5 y pooling EN PARALELO sobre la misma entrada y concatena los resultados. Suena simple hasta que te das cuenta del problema: el costo computacional explota. La version naive de un modulo Inception cuesta varias veces mas que una capa VGG equivalente. La genialidad del paper no fue la idea del multi-escala, fue la botella de 1x1 antes de cada filtro caro para reducir dimensionalidad antes de gastar FLOPs.</p>
 <p>Y aqui es donde te muerde a vos en produccion. Si tu pipeline de inferencia tiene latencia comprometida (digamos, un SLA de 80ms por imagen), no podes simplemente "agregar mas ramas al Inception" para ganar accuracy. Cada rama nueva tiene costo multiplicativo, no aditivo. Necesitas entender la matematica de cuanto cuesta cada filtro en FLOPs y parametros antes de tocar la arquitectura, sino te vas a quemar con un modelo que clasifica divino pero no cabe en tu GPU de inference.</p>
-<p>Ademas: Inception v3 introduce tres trucos que viven contigo hasta el dia de hoy en arquitecturas modernas: factorizacion de convoluciones (5x5 a dos 3x3, 3x3 a 3x1 + 1x3), clasificadores auxiliares para que el gradiente no se muera en redes profundas, y label smoothing para que el modelo no se vuelva arrogante. Los tres los vas a ver en produccion mas alla de Inception.</p>
+<p>Ademas: Inception v3 introduce tres trucos que viven contigo hasta el dia de hoy en arquitecturas modernas: factorizacion de convoluciones (5x5 a dos 3x3, 3x3 a 3x1 + 1x3), clasificadores auxiliares (que el paper de v3 encontro utiles sobre todo como regularizador), y label smoothing para que el modelo no se vuelva arrogante. Los tres los vas a ver en produccion mas alla de Inception.</p>
 <h2>1. Que es Inception? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
 <p>Imaginate un Puesto de Mando Unificado (PMU) durante una emergencia en Bogota: hay un temblor, un incendio y una fuga de gas simultaneos. No podes tener UN solo analista mirando todo. Entonces montas cuatro mesas de trabajo operando en paralelo:</p>
@@ -151,21 +151,21 @@ $$\text{FLOPs} = H' \cdot W' \cdot C_{out} \cdot k^2 \cdot C_{in}$$
 <p>Ahora, el modulo Inception NAIVE (sin bottlenecks 1x1) tiene cuatro ramas operando en paralelo sobre la misma entrada. Si cada rama produce $C$ filtros de salida:</p>
 $$\text{FLOPs}_{\text{naive}} = H' \cdot W' \cdot C_{in} \cdot C \cdot (1 + 9 + 25 + 1) = 36 \cdot H' \cdot W' \cdot C_{in} \cdot C$$
 <p>Con bottlenecks 1x1, las ramas 3x3 y 5x5 tienen primero una proyeccion que reduce $C_{in}$ a un valor menor $C_{red}$, y solo despues se aplica el filtro caro. La rama 3x3 pasa de costo $k^2 \cdot C_{in}$ a $C_{in} \cdot C_{red} + 9 \cdot C_{red} \cdot C$:</p>
-$$\text{FLOPs}_{\text{Inception}} = H' \cdot W' \cdot \left[ C_{1} + C_{in} \cdot C_{2r} + 9 \cdot C_{2r} \cdot C_{2} + C_{in} \cdot C_{3r} + 25 \cdot C_{3r} \cdot C_{3} + C_{p} \right] \cdot C_{in}$$
-<p>Con la eleccion que hace el paper (reductoras pequenas como $C_{2r}=32$, $C_{3r}=16$), el costo total cae a casi un tercio del naive, sin perdida de accuracy. Esa cifra, alrededor de 3x de reduccion, es la que justifica toda la arquitectura.</p>
+$$\text{FLOPs}_{\text{Inception}} = H' \cdot W' \cdot \left[ C_{in} C_{1} + C_{in} C_{2r} + 9 \cdot C_{2r} C_{2} + C_{in} C_{3r} + 25 \cdot C_{3r} C_{3} + C_{in} C_{p} \right]$$
+<p>Con reductoras pequenas (como $C_{2r}=32$, $C_{3r}=16$) el costo total cae varias veces respecto al naive, y el factor depende de los canales: en el bloque del Caso 2 (entrada de 256 canales, salidas 64/128/32/32) baja de 524,288 a 86,528 multiplicaciones por pixel (~6x), y en el modulo 3a de GoogLeNet (entrada de 192) ~2.4x. Esa reduccion es la que justifica toda la arquitectura.</p>
 <p>Hay un segundo ahorro que Inception v3 explota: factorizacion. Un filtro 5x5 cuesta 25 operaciones por pixel. Dos filtros 3x3 consecutivos cuestan $9 + 9 = 18$. El ahorro es:</p>
 $$\frac{25 - 18}{25} = 28\%$$
 <p>Y todavia hay un tercero: factorizacion asimetrica. Un 3x3 se descompone en un 3x1 seguido de un 1x3, con costo $3 + 3 = 6$ versus $9$. Eso es un 33% de ahorro adicional, pero solo funciona bien en feature maps de tamano intermedio (donde la informacion no es ni muy local ni muy global).</p>
 <h2>2. Como torchvision.models.inception_v3 resuelve esto por vos</h2>
 <p>El modulo de torchvision te entrega una implementacion production-ready con pesos preentrenados en ImageNet. Lo que hace por debajo:</p>
 <ol>
-  <li><strong>Stem (pre-procesamiento)</strong>: tres modulos convolucionales + max pool que llevan la entrada de $3 \times 299 \times 299$ a $192 \times 35 \times 35$. Usa stride agresivo al inicio para reducir dimensionalidad rapido sin quemar FLOPs.</li>
-  <li><strong>Bloques InceptionA/B/C</strong>: diez modulos Inception apilados, alternando con bloques de reduccion que duplican canales y reducen a la mitad la dimension espacial.</li>
-  <li><strong>AuxLogits</strong>: una rama lateral que sale del bloque InceptionA intermedio (despues de unos 7 modulos) y produce una salida de clasificacion auxiliar. Solo se usa durante entrenamiento (<code>model.aux_logits=True</code>), se descarta en inferencia (<code>model.aux_logits=False</code>).</li>
+  <li><strong>Stem (pre-procesamiento)</strong>: cinco convoluciones y dos max pool que llevan la entrada de $3 \times 299 \times 299$ a $192 \times 35 \times 35$. Usa stride agresivo al inicio para reducir dimensionalidad rapido sin quemar FLOPs.</li>
+  <li><strong>Bloques InceptionA/B/C</strong>: nueve modulos Inception (3 tipo A, 4 tipo B, 2 tipo C) separados por dos bloques de reduccion que reducen la dimension espacial a la mitad aproximadamente.</li>
+  <li><strong>AuxLogits</strong>: una rama lateral que sale de <code>Mixed_6e</code> (el ultimo modulo de 17x17, tipo B) y produce una salida de clasificacion auxiliar. Solo se usa durante entrenamiento (<code>model.aux_logits=True</code>), se descarta en inferencia (<code>model.aux_logits=False</code>).</li>
   <li><strong>Clasificador final</strong>: average pool global + dropout + fully connected de 1000 clases.</li>
 </ol>
 <p>Un detalle que te ahorra horas de debug: durante entrenamiento la forward pass devuelve una TUPLA <code>(logits, aux_logits)</code>. Durante inferencia, una sola condicion interna cambia el comportamiento. Si olvidas poner <code>model.eval()</code> antes de inferir, vas a ver dos outputs y vas a perder una hora buscando el bug.</p>
-<p>El input esperado es $299 \times 299$ (no $224 \times 224$ como VGG o ResNet). Si le mandas otra resolucion, las dimensiones espaciales no cierran al final y explota con un error criptico de tamano. Mira siempre esto primero.</p>
+<p>El input esperado es $299 \times 299$ (no $224 \times 224$ como VGG o ResNet). torchvision usa un average pool adaptativo, asi que otras resoluciones corren sin error, pero el modelo se entreno a 299 y el accuracy baja en silencio. Mira siempre esto primero.</p>
 <h2>3. torchvision.models.inception_v3: Uso Directo y Casos de Control Fino</h2>
 <pre><code class="language-python">import torch
 import torchvision
@@ -177,7 +177,7 @@ model = torchvision.models.inception_v3(
     aux_logits=True,        # True para training, False para inferencia
     init_weights=False,    # False porque ya tenemos pesos preentrenados
 )
-model.eval()  # CRITICO: desactiva dropout y apaga aux_logits
+model.eval()  # CRITICO: desactiva dropout; en eval no se calcula ni devuelve la rama auxiliar
 
 # Preprocesamiento oficial (normalizacion ImageNet)
 preprocess = Inception_V3_Weights.IMAGENET1K_V1.transforms()
@@ -376,13 +376,13 @@ if confidence &lt; config.threshold:
 else:
     print(f"OK: clase {predicted_class} con confianza {confidence:.2f}")
 
-# Benchmark: en una RTX 3090, Inception v3 en eval corre ~7ms por imagen
+# Benchmark: la latencia depende de la GPU y del batch; mide con benchmark_inference
 stats = benchmark_inference(classifier._model, device="cuda")
 print(f"Latencia: {stats['avg_latency_ms']:.1f}ms, FPS: {stats['throughput_fps']:.0f}")</code></pre>
 <h3>Caso 2: Clasificador multi-escala custom (cuando necesitas control fino)</h3>
 <p>A veces los pesos de ImageNet no te sirven (por ejemplo, imagenes satelitales o microscopicas con texturas atipicas). Construir tu propio modulo Inception desde cero te da control total sobre las ramas.</p>
 <pre><code class="language-python">class InceptionBlockV3(nn.Module):
-    """Bloque Inception con bottlenecks 1x1 (factorizacion 5x5 -&gt; 2x 3x3)."""
+    """Bloque Inception v1 con bottlenecks 1x1 (la rama 5x5 va sin factorizar; en v3 se reemplaza por dos 3x3)."""
 
     def __init__(
         self,
@@ -448,9 +448,9 @@ out = block(x)
 print(out.shape)  # torch.Size([1, 64+128+32+32, 14, 14]) = [1, 256, 14, 14]
 assert out.shape == (1, 256, 14, 14), "Output channels mismatch"</code></pre>
 <h3>Caso 3: Modulo Inception factorizado asimetricamente</h3>
-<p>Este es el truco estrella del paper: descomponer 3x3 en 3x1 + 1x3 cuando el feature map es de tamano intermedio (alrededor de 17x17). Reduce costo en 33% sin perder accuracy.</p>
+<p>Este es el truco estrella de v3: descomponer un $k \times k$ en $1 \times k$ seguido de $k \times 1$ cuando el feature map es de tamano intermedio (alrededor de 17x17). El ahorro es $1 - 2/k$: 33% para $k=3$ y ~71% para $k=7$, que es lo que usa el codigo de abajo (1x7 + 7x1); el paper no reporta perdida apreciable de accuracy.</p>
 <pre><code class="language-python">class AsymmetricInceptionBlock(nn.Module):
-    """Bloque Inception con factorizacion asimetrica 3x3 -&gt; 3x1 + 1x3."""
+    """Bloque Inception con factorizacion asimetrica 7x7 -&gt; 1x7 + 7x1."""
 
     def __init__(self, in_channels: int, out_channels: int) -&gt; None:
         super().__init__()
@@ -471,16 +471,17 @@ assert out.shape == (1, 256, 14, 14), "Output channels mismatch"</code></pre>
     def forward(self, x: torch.Tensor) -&gt; torch.Tensor:
         return self.branch(x)</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
-<h3>Problema 1: Shape mismatch al final de la red</h3>
-<p>Sintoma: <code>RuntimeError: mat1 and mat2 shapes cannot be multiplied</code>.</p>
+<h3>Problema 1: Resolucion de entrada distinta de 299x299</h3>
+<p>Sintoma: accuracy peor de lo esperado y ningun error. Un <code>RuntimeError: mat1 and mat2 shapes cannot be multiplied</code> solo aparece si cambiaste el clasificador final o la rama auxiliar.</p>
 <p>Causa: cambiaste <code>input_size</code> a algo distinto de 299x299, o modificaste el stride de algun bloque Inception sin ajustar el clasificador final.</p>
 <p>Reproduccion:</p>
 <pre><code class="language-python">model = torchvision.models.inception_v3(weights=Inception_V3_Weights.IMAGENET1K_V1)
+model.eval()
 bad_input = torch.randn(1, 3, 224, 224)  # MAL: Inception quiere 299x299
-try:
-    _ = model(bad_input)
-except RuntimeError as e:
-    print(f"Error detectado: {e}")</code></pre>
+with torch.inference_mode():
+    out = model(bad_input)
+print(out.shape)  # torch.Size([1, 1000]): corre sin error (average pool adaptativo),
+                  # pero fuera de la resolucion de entrenamiento</code></pre>
 <p>Deteccion numerica con hooks:</p>
 <pre><code class="language-python">def shape_hook(module, input, output):
     print(f"{module.__class__.__name__}: {output.shape}")
@@ -489,21 +490,21 @@ handle = model.Conv2d_1a_3x3.register_forward_hook(shape_hook)
 model.eval()
 with torch.inference_mode():
     _ = model(torch.randn(1, 3, 299, 299))  # OK
-    _ = model(torch.randn(1, 3, 224, 224))  # revienta
+    _ = model(torch.randn(1, 3, 224, 224))  # corre, pero con feature maps mas chicos
 handle.remove()</code></pre>
 <p>Soluciones:</p>
 <ol>
   <li>Cambiar a <code>transforms.Resize((299, 299))</code> en vez de center crop variable.</li>
-  <li>Si necesitas otra resolucion, recalcular manualmente las dimensiones en cada bloque de reduccion. Inception v3 fue disenado en torno a 299x299, no vale la pena.</li>
+  <li>Si necesitas otra resolucion, haz fine-tuning a esa resolucion (el modelo corre, pero sus pesos asumen 299x299). Inception v3 fue disenado en torno a 299x299: lo mas simple es respetarlo.</li>
   <li>La solucion limpia: stick to 299x299 y usa resize, no center crop variable.</li>
 </ol>
 <h3>Problema 2: Loss infinita o NaN durante training</h3>
 <p>Sintoma: <code>loss.item()</code> devuelve <code>nan</code> o <code>inf</code> despues de unas pocas epocas.</p>
-<p>Causa: learning rate muy alto para el clasificador auxiliar, o falta de label smoothing cuando tienes clases ruidosas.</p>
+<p>Causa: learning rate muy alto (por ejemplo, lr=0.1 con momentum sobre una cabeza recien inicializada, tambien en la rama auxiliar) o inputs/etiquetas con NaN.</p>
 <p>Reproduccion:</p>
 <pre><code class="language-python"># Si arrancas con lr=0.1 sobre una cabeza recien inicializada, diverge rapido
 optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
-criterion = torch.nn.CrossEntropyLoss()  # SIN label smoothing
+criterion = torch.nn.CrossEntropyLoss()
 
 for img, label in dataloader:
     optimizer.zero_grad()
@@ -515,12 +516,12 @@ for img, label in dataloader:
 <p>Soluciones:</p>
 <ol>
   <li>Reducir lr a 0.01 o 0.001 cuando haces fine-tune sobre pesos preentrenados.</li>
-  <li>Agregar label smoothing: <code>nn.CrossEntropyLoss(label_smoothing=0.1)</code>.</li>
+  <li>Opcional: label smoothing (<code>nn.CrossEntropyLoss(label_smoothing=0.1)</code>) regulariza, pero no arregla un NaN causado por el lr.</li>
   <li>Gradient clipping: <code>torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)</code>.</li>
   <li>Warmup: lr lineal de 0 a lr_max en las primeras 2 epocas.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
-<h3>Optimizacion 1: TorchScript + CUDA graphs</h3>
+<h3>Optimizacion 1: TorchScript (trace)</h3>
 <p>Si tu servidor de inferencia corre siempre el mismo batch size, compilar el modelo con <code>torch.jit.trace</code> elimina overhead de Python.</p>
 <pre><code class="language-python">import torch
 
@@ -543,7 +544,7 @@ with torch.inference_mode():
 print(f"Diferencia maxima: {diff:.6f}")  # debe ser &lt;1e-5</code></pre>
 <p>Trade-off: trace funciona si tu modelo no tiene control flow dependiente del input. Si usas <code>if self.training</code> dentro del forward, tenes que tracear con <code>model.eval()</code> ANTES de tracetar (asi aux_logits no aparece).</p>
 <h3>Optimizacion 2: Quantization INT8 con calibration</h3>
-<p>Para deployments en CPU o edge, quantization reduce el modelo ~4x en memoria y ~2-3x en latencia con caida de accuracy menor al 1% en ImageNet.</p>
+<p>Para deployments en CPU o edge, quantization reduce el modelo ~4x en memoria y suele bajar la latencia en CPU (cuanto, depende del hardware: mide), con una caida de accuracy que debes medir en tu dataset.</p>
 <pre><code class="language-python">import torch.ao.quantization as q
 import os
 
@@ -552,6 +553,8 @@ model = torchvision.models.inception_v3(
 )
 model.eval()
 
+# OJO: el modo eager exige QuantStub/DeQuantStub (o prepare_fx / torchvision.models.quantization);
+# sin eso convert() produce un modelo que no corre.
 # Preparar para cuantizacion estatica
 model.qconfig = q.get_default_qconfig("qnnpack")  # optimizado para CPU
 q.prepare(model, inplace=True)
@@ -564,7 +567,7 @@ with torch.inference_mode():
 # Convertir a INT8
 q.convert(model, inplace=True)
 
-# Verificacion numerica: tamano cae de ~96MB a ~24MB en disco
+# Verificacion numerica: 27.2M parametros -&gt; ~109 MB en FP32, ~27 MB en INT8 (aprox.)
 torch.save(model.state_dict(), "inception_int8.pth")
 size_mb = os.path.getsize("inception_int8.pth") / 1e6
 print(f"Modelo cuantizado: {size_mb:.1f} MB")</code></pre>
@@ -573,7 +576,7 @@ print(f"Modelo cuantizado: {size_mb:.1f} MB")</code></pre>
 <ul>
   <li><strong>Inception te obliga a razonar sobre costo computacional desde el diseno.</strong> Cada rama nueva que agregas al modulo tiene costo multiplicativo, no aditivo. Si no podes justificar el FLOPs extra con un salto de accuracy medible en tu val set, no lo pongas.</li>
   <li><strong>Los bottlenecks 1x1 son el truco que vive contigo.</strong> Los veras en MobileNet (depthwise separable), EfficientNet (MBConv) y cualquier arquitectura moderna que quiera eficiencia. Entendelos aca y los reconoceras en todas partes.</li>
-  <li><strong>El clasificador auxiliar no es decorativo.</strong> En redes profundas (>20 capas), el gradiente se diluye. La rama lateral agrega una segunda via de retropropagacion que estabiliza training. Si tienes una red profunda y tu loss oscila, agrega una aux head.</li>
+  <li><strong>El clasificador auxiliar no es decorativo.</strong> En Inception v3 el paper encontro que la rama auxiliar actua sobre todo como regularizador (no acelera la convergencia temprana). Para el gradiente en redes muy profundas lo que funciona es BatchNorm y las skip connections del dia 99.</li>
   <li><strong>Label smoothing funciona.</strong> Reduce el overconfidence del modelo, mejora calibration y regulariza sin dropout adicional. <code>nn.CrossEntropyLoss(label_smoothing=0.1)</code> es el default sensato.</li>
 </ul>
 <p>Mini-checklist antes de deployar un Inception v3:</p>
@@ -585,7 +588,7 @@ print(f"Modelo cuantizado: {size_mb:.1f} MB")</code></pre>
   <li>[ ] Si es CPU/edge, modelo cuantizado a INT8 con calibration adecuado</li>
   <li>[ ] Logging de distribucion de confidence para detectar drift</li>
 </ul>
-<p>Hagale pues, hoy fue Inception y su PMU de cuatro mesas. Manana vamos con DenseNet, donde el truco es conectar TODAS las capas con todas en vez de apilarlas como escalera. Al toque 🔥</p>
+<p>Hagale pues, hoy fue Inception y su PMU de cuatro mesas. Manana arrancamos con data augmentation. Al toque 🔥</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-99365-resnet/">Anterior</a>

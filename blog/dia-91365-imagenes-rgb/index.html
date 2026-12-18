@@ -123,7 +123,7 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: El clasificador de productos que se volvio sinonimo de "todo es azul"</h2>
-<p>Te cuento una historia real (con los nombres cambiados por el contrato de confidencialidad). Un equipo de ML en una empresa de retail en Mexico entreno un clasificador de productos con 200,000 imagenes descargadas de la web. Cuando lo desplegaron a su portal B2B, los proveedores empezaron a subir fotos de catalogo. Resultado: el modelo clasifico mal un 18% de los productos. El caso mas doloroso: una linea de ropa de lujo cuya firma es el rojo intenso — el modelo la clasificaba como "producto azul oscuro" porque las imagenes que los proveedores subian llegaban en orden BGR (el formato historico de Windows BMP, todavia usado por algunos estudios fotograficos) y la red neuronal convolucional habia aprendido sobre RGB.</p>
+<p>Te cuento una historia real (con los nombres cambiados por el contrato de confidencialidad). Un equipo de ML en una empresa de retail en Mexico entreno un clasificador de productos con 200,000 imagenes descargadas de la web. Cuando lo desplegaron a su portal B2B, los proveedores empezaron a subir fotos de catalogo. Resultado: el modelo clasifico mal un 18% de los productos. El caso mas doloroso: una linea de ropa de lujo cuya firma es el rojo intenso — el modelo la clasificaba como "producto azul oscuro" porque el servicio de inferencia decodificaba las fotos de catalogo con <code>cv2.imread</code> (que entrega orden BGR, herencia del formato BMP de Windows) y la red neuronal convolucional habia aprendido sobre RGB.</p>
 <p>Dos semanas de debugging. Tres data scientists sin dormir. El fix final fue agregar una capa de normalizacion de orden de canal al inicio del pipeline de inferencia. Ese dia aprendi algo que deberia haber sabido desde el primer dia: <strong>cuando cargues imagenes con <code>cv2.imread</code> y <code>PIL.Image</code>, no estas haciendo "lo mismo"</strong>. Cada libreria tiene su propio sesgo sobre como se almacenan los canales, y si no lo controlas explicitamente, te explota en produccion.</p>
 <p>El tema de hoy es el mas basico de vision por computador — la imagen RGB — pero con la rigurosidad que merece. Parce, si pensabas que <code>cv2.imread</code> y <code>Image.open</code> eran intercambiables, quedate leyendo.</p>
 <h2>1. Que es una imagen RGB? (Y por que deberia importarte)</h2>
@@ -182,7 +182,7 @@ $$
   <li><strong><code>cv2.imread</code></strong> (OpenCV, 2000+) carga las imagenes en orden <strong>BGR</strong> (azul, verde, rojo). Esto es herencia de Windows y el formato BMP de Microsoft, donde los canales se almacenaban en orden BGR. OpenCV mantuvo el orden por compatibilidad con su base de usuarios historica.</li>
   <li><strong><code>PIL.Image.open</code></strong> (Pillow, ex Python Imaging Library) carga las imagenes en orden <strong>RGB</strong>, que es el orden "natural" desde la perspectiva del usuario final.</li>
 </ul>
-<p>Pillow ademas aplica automaticamente la correccion de orientacion EXIF (la rotacion que indica la camara cuando tomas una foto en vertical), mientras que OpenCV ignora completamente el flag EXIF. Esto es un segundo punto de divergencia que muerde a quien no lo sabe.</p>
+<p>Hay un segundo punto de divergencia: la orientacion EXIF (la rotacion que indica la camara cuando tomas una foto en vertical). <code>cv2.imread</code> la aplica por defecto (salvo con <code>cv2.IMREAD_IGNORE_ORIENTATION</code> o <code>IMREAD_UNCHANGED</code>), mientras que <code>Image.open</code> de Pillow NO la aplica: hay que llamar <code>ImageOps.exif_transpose(img)</code>. Esto muerde a quien no lo sabe.</p>
 <p><strong>Flujo de decodificacion (diagrama en texto plano):</strong></p>
 <pre><code class="language-text">Archivo .jpg en disco
         |
@@ -205,7 +205,7 @@ $$
 [Permutacion de canales] -&gt; BGR si cv2, RGB si PIL
         |
         v
-[EXIF transpose] -&gt; Solo si PIL
+[EXIF transpose] -&gt; cv2 lo aplica por defecto; PIL solo con ImageOps.exif_transpose
         |
         v
 np.ndarray shape (H, W, 3), dtype uint8</code></pre>
@@ -235,11 +235,11 @@ img_pil = Image.open("foto.jpg")  # type: PIL.Image.Image
 img_rgb = np.array(img_pil)        # shape (H, W, 3), dtype uint8
 
 # Acceso a metadatos EXIF
-exif = img_pil._getexif()
+exif = img_pil.getexif()
 
 # Resize bilinear
 img_resized = img_pil.resize((224, 224), Image.BILINEAR)</code></pre>
-<p>Conviene usar <code>PIL.Image</code> cuando: (1) necesitas acceder a metadatos EXIF, (2) quieres rotacion automatica por orientacion EXIF, (3) vas a integrar con torchvision (que espera tensores RGB), o (4) necesitas formatos exoticos (WebP animado, TIFF de 16 bits, PSD).</p>
+<p>Conviene usar <code>PIL.Image</code> cuando: (1) necesitas acceder a metadatos EXIF, (2) quieres control explicito de la orientacion EXIF (<code>ImageOps.exif_transpose</code>), (3) vas a integrar con torchvision (que espera tensores RGB), o (4) necesitas formatos exoticos (WebP animado, TIFF de 16 bits, PSD).</p>
 <p><strong>El punto crucial</strong>: nunca asumas que un tensor cargado por una libreria esta en el mismo orden de canales que un tensor cargado por la otra. Si en algun punto del pipeline las mezclas (por ejemplo, <code>cv2.imread</code> para cargar y <code>PIL.Image</code> para resize, o viceversa), tienes que hacer la conversion explicita.</p>
 <h2>4. Implementacion Production-Ready: <code>ProductionImageLoader</code></h2>
 <h3>4.1 Tipos y protocolos</h3>
@@ -380,6 +380,7 @@ class SupportsImageRead(Protocol):
 
     def _decode(self, p: Path) -&gt; np.ndarray:
         if self._backend is ImageBackend.OPENCV:
+            # OJO: IMREAD_UNCHANGED conserva el alpha pero ignora la orientacion EXIF
             arr = cv2.imread(str(p), cv2.IMREAD_UNCHANGED)
             if arr is None:
                 raise CorruptedImageError("cv2.imread retorno None")
@@ -389,7 +390,10 @@ class SupportsImageRead(Protocol):
             img = ImageOps.exif_transpose(img)  # Honra orientacion EXIF
             if img.mode not in ("RGB", "RGBA"):
                 img = img.convert("RGB")
-            return np.asarray(img)
+            arr = np.array(img)
+        # Pillow entrega RGB(A); lo llevamos a BGR(A) para que _normalize_channels
+        # (que parte siempre de BGR, como cv2) sea correcto con ambos backends
+        return arr[..., [2, 1, 0, 3]] if arr.shape[2] == 4 else arr[..., ::-1]
 
     @staticmethod
     def _normalize_channels(
@@ -413,9 +417,9 @@ class SupportsImageRead(Protocol):
     def verify_rgb_order(img: np.ndarray, expected: ColorChannelOrder) -&gt; bool:
         """Comprueba que el orden de canales sea el esperado.
 
-        Truco: si la imagen tiene un sesgo de canal claro (e.g. fondo
-        verdoso en una foto de bosque), el canal con media mas alta debe
-        coincidir con el orden esperado.
+        Heuristica debil: solo tiene sentido con imagenes de color dominante
+        conocido (p. ej. productos rojos, donde R debe superar a G). En una
+        foto de bosque, G domina y esta prueba daria falso negativo.
         """
         if expected is ColorChannelOrder.RGB:
             r_channel = img[..., 0]
@@ -442,18 +446,19 @@ class SupportsImageRead(Protocol):
 
     @staticmethod
     def detect_gamma_encoding(img: DecodedImage) -&gt; str:
-        """Heuristica para distinguir sRGB (gamma) de linear.
+        """Heuristica debil para distinguir sRGB (gamma) de linear.
 
-        Las imagenes sRGB concentran pixeles en los extremos (0 y 255).
-        Las imagenes lineales distribuyen valores en el rango medio.
+        Una imagen en luz lineal, mostrada tal cual, se ve oscura: la mayoria
+        de sus pixeles cae cerca de 0. Los JPEG/PNG de camara casi siempre son
+        sRGB; confirma con el perfil ICC cuando importe.
         """
         gray = (
             0.299 * img.pixels[..., 0]
             + 0.587 * img.pixels[..., 1]
             + 0.114 * img.pixels[..., 2]
         )
-        extremos = ((gray &lt; 16) | (gray &gt; 240)).mean()
-        return "sRGB (gamma)" if extremos &gt; 0.15 else "linear"</code></pre>
+        oscuros = (gray &lt; 16).mean()
+        return "posiblemente linear" if oscuros &gt; 0.5 else "sRGB (gamma)"</code></pre>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <h3>5.1 Carga consistente para entrenamiento e inferencia</h3>
 <pre><code class="language-python"># train.py
@@ -474,9 +479,9 @@ tomato = np.array([
 # Simulamos que cv2 lo cargo y queremos normalizar a RGB
 loaded = loader._normalize_channels(tomato[..., ::-1].copy(), ColorChannelOrder.RGB)
 # tomato[..., ::-1] invierte canales: [[30, 30, 220], ...] simula carga BGR
-# Tras la normalizacion: loaded[0,0,0]=30 (R original), loaded[0,0,2]=220 (B original)
-assert loaded[0, 0, 0] == 30   # R
-assert loaded[0, 0, 2] == 220  # B
+# Tras la normalizacion se recupera el original: loaded[0,0,0]=220 (R), loaded[0,0,2]=30 (B)
+assert loaded[0, 0, 0] == 220  # R
+assert loaded[0, 0, 2] == 30   # B
 print("OK: canales correctamente permutados a RGB")</code></pre>
 <h3>5.2 Pipeline hibrido cv2 + PIL</h3>
 <pre><code class="language-python"># Caso: resize con Pillow (mejor interpolacion) + augmentation con cv2
@@ -559,17 +564,17 @@ print(f"Diferencia tras invertir: {diff_fixed:.2f}")  # deberia ser ~0</code></p
   <li><strong>Bloquea el orden en el contrato de inferencia</strong>: el wrapper de inferencia debe aceptar siempre <code>ColorChannelOrder.RGB</code> y normalizar internamente, como hace el <code>ProductionImageLoader</code> de la seccion 4.</li>
 </ol>
 <h3>6.2 dtype incorrecto en la entrada del modelo</h3>
-<p><strong>Sintoma</strong>: NaNs en la primera epoca, loss = inf, o predicciones degeneradas (todas la misma clase).</p>
+<p><strong>Sintoma</strong>: loss enorme o inestable (a veces NaN/inf) en la primera epoca, o predicciones degeneradas (todas la misma clase).</p>
 <p><strong>Codigo que reproduce el problema:</strong></p>
 <pre><code class="language-python">img = np.array(Image.open("foto.jpg"))  # uint8, [0, 255]
 img_float = img.astype(np.float32)       # sigue en [0, 255], NO en [0, 1]
 tensor = torch.from_numpy(img_float).permute(2, 0, 1).unsqueeze(0)
 # Si el modelo fue entrenado con torchvision.ToTensor() que divide por 255,
-# recibira valores 255x mas grandes de lo esperado -&gt; salida saturada -&gt; NaN</code></pre>
+# recibira valores 255x mas grandes de lo esperado -&gt; salida saturada o inestable</code></pre>
 <p><strong>Como detectarlo numericamente:</strong></p>
 <pre><code class="language-python">tensor = ...  # el batch que va a entrar al modelo
 print(f"dtype: {tensor.dtype}, min: {tensor.min()}, max: {tensor.max()}")
-# Esperado: float32, valores en [0, 1] (pre-normalizacion) o en [-2.12, 2.16] (post-ImageNet)
+# Esperado: float32, valores en [0, 1] (pre-normalizacion) o en [-2.12, 2.64] (post-ImageNet)
 # Si ves uint8 o float32 con max &gt; 10 sin normalizar, hay un bug</code></pre>
 <p><strong>Soluciones:</strong></p>
 <ol>
@@ -580,7 +585,7 @@ print(f"dtype: {tensor.dtype}, min: {tensor.min()}, max: {tensor.max()}")
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>7.1 Lectura paralela con thread pool</h3>
-<p><code>cv2.imread</code> libera el GIL durante la decodificacion JPEG/PNG, asi que puedes paralelizar la carga con <code>concurrent.futures.ThreadPoolExecutor</code>. Ganas: 4-8x speedup en I/O-bound pipelines. Sacrificas: mayor uso de memoria pico (todas las imagenes en vuelo a la vez), y necesitas controlar el <code>max_workers</code> para no saturar el disco.</p>
+<p><code>cv2.imread</code> libera el GIL durante la decodificacion JPEG/PNG, asi que puedes paralelizar la carga con <code>concurrent.futures.ThreadPoolExecutor</code>. Ganas: un speedup considerable en pipelines limitados por I/O (depende del disco y de los nucleos: mide). Sacrificas: mayor uso de memoria pico (todas las imagenes en vuelo a la vez), y necesitas controlar el <code>max_workers</code> para no saturar el disco.</p>
 <pre><code class="language-python">from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -589,17 +594,17 @@ def load_batch(paths: list[Path], max_workers: int = 8) -&gt; list[DecodedImage]
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
         return list(ex.map(loader.read, paths))</code></pre>
 <h3>7.2 Decodificacion con <code>turbojpeg</code> o <code>libjpeg-turbo</code></h3>
-<p>La libreria <code>PyTurboJPEG</code> reemplaza la decodificacion JPEG de Pillow/OpenCV con una version enlazada a <code>libjpeg-turbo</code> (compilado en C con SIMD). En mi experiencia en pipelines de video: 3-5x speedup en decode, ~40% menos CPU. El trade-off: pierdes portabilidad (requiere libreria nativa instalada), y solo aplica a JPEG (no PNG/WebP).</p>
-<pre><code class="language-python"># Bench: 1000 imagenes JPEG de 1920x1080 en disco SSD
-# cv2.imread:      4.2s  (baseline)
-# PyTurboJPEG:     1.1s  (3.8x speedup)
-# Pillow:          3.8s</code></pre>
+<p>La libreria <code>PyTurboJPEG</code> reemplaza la decodificacion JPEG de Pillow/OpenCV con una version enlazada a <code>libjpeg-turbo</code> (compilado en C con SIMD). En pipelines de video suele dar un speedup notable en decode (el factor depende del hardware y de la resolucion: mide; ojo, las ruedas modernas de OpenCV y Pillow ya enlazan libjpeg-turbo, asi que la ganancia puede ser menor). El trade-off: pierdes portabilidad (requiere libreria nativa instalada), y solo aplica a JPEG (no PNG/WebP).</p>
+<pre><code class="language-python"># Bench para correr en tu hardware: 1000 imagenes JPEG de 1920x1080 en SSD
+# cv2.imread:      mide  (baseline)
+# PyTurboJPEG:     mide
+# Pillow:          mide</code></pre>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
-  <li><strong>Si dominas el orden de canales</strong>, tu modelo no se degrada silenciosamente entre train y serve, que es el bug #1 de sistemas de vision en produccion.</li>
+  <li><strong>Si dominas el orden de canales</strong>, tu modelo no se degrada silenciosamente entre train y serve, que es uno de los bugs mas comunes de sistemas de vision en produccion.</li>
   <li><strong>Si usas un loader con tipos explicitos</strong> (<code>DecodedImage</code> con <code>channel_order</code> como <code>Enum</code>), tu codigo es self-documenting y los nuevos miembros del equipo no se queman con el switch BGR/RGB.</li>
   <li><strong>Si validas dtype y shape en el dataset</strong>, los NaNs y explosiones de loss aparecen en la primera iteracion de entrenamiento, no despues de 3 horas de GPU quemada.</li>
-  <li><strong>Si haces el <code>plt.imshow</code> del primer batch antes de entrenar</strong>, detectas el 80% de los bugs de preprocesamiento en 5 minutos en vez de 2 dias de debugging.</li>
+  <li><strong>Si haces el <code>plt.imshow</code> del primer batch antes de entrenar</strong>, detectas buena parte de los bugs de preprocesamiento en 5 minutos en vez de 2 dias de debugging.</li>
   <li><strong>Si separas la lectura (I/O) de la augmentacion (CPU) y el forward (GPU)</strong>, tu pipeline escala a millones de imagenes sin colapsar la GPU por espera de I/O.</li>
 </ul>
 <p>El codigo que te mostre hoy es el mismo que uso en produccion para sistemas de clasificacion y segmentacion. No es pseudocodigo, no es toy example. Corre tal cual.</p>
