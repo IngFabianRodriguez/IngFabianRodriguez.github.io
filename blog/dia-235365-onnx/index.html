@@ -140,8 +140,8 @@ $$v = (\text{op\_type}, \text{inputs}, \text{outputs}, \text{attributes})$$
 <p>donde <code>op_type</code> es un string que identifica la operacion segun el opset (por ejemplo <code>Conv</code>, <code>Relu</code>, <code>MatMul</code>, <code>Softmax</code>), <code>inputs</code> y <code>outputs</code> son listas de nombres de tensores, y <code>attributes</code> son parametros fijos del operador (por ejemplo <code>kernel_shape</code> para una convolucion, o <code>axis</code> para una reduccion). Lo clave: cada operador tiene una especificacion matematica formal en el repositorio de ONNX, lo que elimina ambiguedades entre frameworks.</p>
 <p>La inferencia es el forward pass sobre este grafo. Si $x_0$ es el tensor de entrada, la salida se calcula como composicion de operadores:</p>
 $$y = f_L \circ f_{L-1} \circ \cdots \circ f_1(x_0)$$
-<p>donde cada $f_i$ es la funcion matematica que implementa el nodo $i$ segun la especificacion del opset. Por ejemplo, una capa <code>Conv</code> 2D implementa:</p>
-$$\text{Conv}(X, W, b)_{i,j,k} = \sum_{m,n} X_{i,j+m,k+n} \cdot W_{m,n,k} + b_k$$
+<p>donde cada $f_i$ es la funcion matematica que implementa el nodo $i$ segun la especificacion del opset. Por ejemplo, una capa <code>Conv</code> 2D (sin padding ni stride; $c$ es el canal de entrada, $k$ el de salida, y en realidad es correlación cruzada) implementa:</p>
+$$\text{Conv}(X, W, b)_{k,i,j} = \sum_{c,m,n} X_{c,i+m,j+n} \cdot W_{k,c,m,n} + b_k$$
 <p>y una <code>Relu</code>:</p>
 $$\text{Relu}(x) = \max(0, x)$$
 <p>Los pesos del modelo se almacenan como <strong>inicializadores</strong> del grafo, tensores constantes embebidos en el archivo <code>.onnx</code>. Cuando exportas un modelo de PyTorch a ONNX, los parametros entrenables ($W$, $b$, etc.) se serializan como <code>initializers</code> que quedan fijos en el grafo y separados de los inputs variables en runtime.</p>
@@ -175,13 +175,13 @@ $$\text{Relu}(x) = \max(0, x)$$
 <p>Lo importante aqui son los <strong>Execution Providers (EPs)</strong>: ONNX Runtime no ejecuta todo el modelo en un solo backend. Internamente parte el grafo en subgrafos que pueden correr en diferentes hardwares. Por ejemplo, una capa <code>Reshape</code> se queda en CPU pero una <code>Conv</code> se mueve a CUDA. Los EPs disponibles incluyen <code>CPUExecutionProvider</code>, <code>CUDAExecutionProvider</code>, <code>TensorrtExecutionProvider</code>, <code>DmlExecutionProvider</code> (DirectML para Windows), <code>CoreMLExecutionProvider</code> y <code>NNAPIExecutionProvider</code> para Android.</p>
 <p>Las <strong>optimizaciones de grafo</strong> son donde ONNX Runtime ahorra latencia real. Tres son las mas importantes:</p>
 <ol>
-  <li><strong>Constant folding</strong>: si un operador tiene como input un initializer constante, se calcula en tiempo de carga y se reemplaza por su resultado. Por ejemplo, <code>Sub(x, Constant)</code> donde <code>Constant = 3.0</code> se precomputa como un nuevo initializer <code>Constant' = -3.0</code> y un <code>Add</code> (mas barato que un <code>Sub</code>).</li>
+  <li><strong>Constant folding</strong>: si <strong>todos</strong> los inputs de un nodo son initializers constantes, el nodo se calcula en tiempo de carga y se reemplaza por su resultado como un nuevo initializer. Por ejemplo, <code>Add(A, B)</code> con <code>A</code> y <code>B</code> constantes se evalúa una vez al cargar, no en cada inferencia.</li>
 </ol>
 <ol>
-  <li><strong>Operator fusion</strong>: operaciones consecutivas se fusionan en una sola. El caso clasico es <code>Conv</code> + <code>BatchNormalization</code> + <code>Relu</code>, que en frameworks eager se ejecutan como tres kernels separados con sus respectivas lecturas y escrituras a memoria. ONNX Runtime las fusiona en un solo kernel <code>FusedConvBNRelu</code> que mantiene los datos en registros. Lo mismo pasa con <code>MatMul</code> + <code>Add</code> fusionado a <code>FusedMatMul</code>, y <code>Gemm</code> + <code>Relu</code>.</li>
+  <li><strong>Operator fusion</strong>: operaciones consecutivas se fusionan en una sola. El caso clasico es <code>Conv</code> + <code>BatchNormalization</code> + <code>Relu</code>, que en frameworks eager se ejecutan como tres kernels separados con sus respectivas lecturas y escrituras a memoria. ONNX Runtime pliega la <code>BatchNormalization</code> dentro de los pesos de la <code>Conv</code> y fusiona la <code>Relu</code> en un <code>FusedConv</code>. Algo parecido pasa con <code>MatMul</code> + <code>Add</code>, que se convierte en un <code>Gemm</code>.</li>
 </ol>
 <ol>
-  <li><strong>Layout optimization</strong>: tensores en formato NCHW (PyTorch) se transforman a NHWC (preferido por TensorRT/CUDA) cuando hay suficientes operaciones que se benefician. Esto es transparente para el usuario.</li>
+  <li><strong>Layout optimization</strong>: tensores en formato NCHW (PyTorch) se transforman a NHWC (preferido por varios EPs, por ejemplo CUDA con Tensor Cores) cuando hay suficientes operaciones que se benefician. Esto es transparente para el usuario.</li>
 </ol>
 <p>Hay cuatro niveles de optimizacion configurables, ordenados por agresividad: <code>ORT_DISABLE_ALL</code>, <code>ORT_ENABLE_BASIC</code>, <code>ORT_ENABLE_EXTENDED</code> (incluye complex node fusion como <code>FusedConv</code> y <code>FusedMatMul</code>) y <code>ORT_ENABLE_ALL</code> (lo anterior + layout optimization NCHW a NHWC).</p>
 <p>En produccion, casi siempre queres <code>ORT_ENABLE_ALL</code>, con una salvedad importante: layout optimization puede introducir cambios sutiles en el orden de operaciones de reduccion. Si tu validacion downstream es sensible a eso, quedate en <code>ORT_ENABLE_EXTENDED</code>.</p>
@@ -282,9 +282,17 @@ import onnx
 import onnxruntime as ort
 from onnxruntime import SessionOptions, GraphOptimizationLevel
 
-from tipos import InferenceRequest, InferenceResponse, TensorSpec, DTypeONNX
+from tipos import InferenceRequest, InferenceResponse, TensorSpec
 
 logger = logging.getLogger(__name__)
+
+# inp.type de ONNX Runtime es un string como "tensor(float)", no un entero
+_ORT_DTYPES = {
+    "tensor(float)": np.float32, "tensor(double)": np.float64,
+    "tensor(float16)": np.float16, "tensor(int64)": np.int64,
+    "tensor(int32)": np.int32, "tensor(int8)": np.int8,
+    "tensor(uint8)": np.uint8, "tensor(bool)": np.bool_,
+}
 
 
 class ONNXInferenceEngine:
@@ -353,7 +361,7 @@ class ONNXInferenceEngine:
                 d if isinstance(d, int) else -1
                 for d in inp.shape
             )
-            dtype = DTypeONNX(inp.type).to_numpy()
+            dtype = _ORT_DTYPES[inp.type]
             specs.append(
                 TensorSpec(name=inp.name, shape=shape, dtype=dtype)
             )
@@ -366,7 +374,7 @@ class ONNXInferenceEngine:
                 d if isinstance(d, int) else -1
                 for d in out.shape
             )
-            dtype = DTypeONNX(out.type).to_numpy()
+            dtype = _ORT_DTYPES[out.type]
             specs.append(
                 TensorSpec(name=out.name, shape=shape, dtype=dtype)
             )
@@ -537,7 +545,7 @@ torch.onnx.export(
     "clasificador.onnx",
     input_names=["imagen"],
     output_names=["logits"],
-    # CRITICO: opset &gt;= 13 para soportar shapes dinamicas correctamente
+    # opset moderno: mejor cobertura de operadores y de shapes dinamicas
     opset_version=17,
     dynamic_axes={
         "imagen": {0: "batch_size"},
@@ -577,12 +585,14 @@ from onnxruntime.quantization import (
     quantize_static,
     CalibrationDataReader,
     QuantType,
+    QuantFormat,
     CalibrationMethod,
 )
 
 
 class LectorCalibracion(CalibrationDataReader):
-    """Provee batches representativos para calibrar la cuantizacion."""
+    """Provee batches para calibrar la cuantizacion. Aqui es ruido sintetico
+    solo para que el ejemplo corra; en produccion usa datos reales."""
 
     def __init__(
         self,
@@ -612,7 +622,7 @@ quantize_static(
     model_input="clasificador.onnx",
     model_output="clasificador_int8.onnx",
     calibration_data_reader=LectorCalibracion(num_samples=200),
-    quant_format=QuantType.QDQ,
+    quant_format=QuantFormat.QDQ,
     per_channel=True,
     weight_type=QuantType.QInt8,
     activation_type=QuantType.QUInt8,
@@ -623,7 +633,8 @@ quantize_static(
     },
 )
 
-# Verificar degradacion: esperado max_abs_diff ~0.02-0.08 para INT8
+# Verificar degradacion: la diferencia ya no sera ~0; su magnitud depende
+# del modelo y de la calibracion, asi que mide contra tu golden set
 def predict_int8(inputs: dict) -&gt; dict:
     sess_int8 = ort.InferenceSession("clasificador_int8.onnx")
     out = sess_int8.run(None, inputs)[0]
@@ -674,7 +685,7 @@ for bs in [1, 8, 32]:
     )</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: Opset incompatible</h3>
-<p><strong>Sintoma</strong>: <code>onnxruntime.capi.onnxruntime_pybind11_state.Fail: [ONNXRuntimeError] : 1 : FAIL : Load model from modelo.onnx failed:This is an invalid model. Error in Node(...) : Op(Sqrt) [Op type: Sqrt] is not implemented in CPUExecutionProvider.</code></p>
+<p><strong>Sintoma</strong>: <code>onnxruntime.capi.onnxruntime_pybind11_state.Fail: [ONNXRuntimeError] : 1 : FAIL : Load model from modelo.onnx failed:Fatal error: com.example:MiOpCustom(1) is not a registered function/op</code></p>
 <p><strong>Causa</strong>: Tu modelo usa operadores de un opset reciente que tu version de ONNX Runtime no soporta, o un operador custom que no esta registrado.</p>
 <p><strong>Deteccion</strong>:</p>
 <pre><code class="language-python">import onnx
@@ -692,7 +703,7 @@ print(
 <ol>
   <li>Actualizar <code>onnxruntime</code>: <code>pip install --upgrade onnxruntime</code> (o <code>onnxruntime-gpu</code> si usas CUDA).</li>
   <li>Bajar el opset al exportar: <code>torch.onnx.export(..., opset_version=13)</code>.</li>
-  <li>Si necesitas operadores custom, registrarlos via <code>onnxruntime.register_custom_ops_module(...)</code> o reimplementarlos en el grafo con operadores primitivos.</li>
+  <li>Si necesitas operadores custom, registrarlos via <code>SessionOptions.register_custom_ops_library(...)</code> o reimplementarlos en el grafo con operadores primitivos.</li>
 </ol>
 <h3>Problema 2: Outputs NaN o Inf despues de exportar</h3>
 <p><strong>Sintoma</strong>: El modelo PyTorch da outputs razonables, pero ONNX Runtime devuelve <code>nan</code> o <code>inf</code>.</p>
@@ -719,8 +730,8 @@ for node in model.graph.node:
         model.graph.output.append(
             onnx.helper.make_tensor_value_info(
                 output,
-                onnx.TensorProto.FLOAT,
-                [None],
+                onnx.TensorProto.FLOAT,  # asume tensores float
+                None,
             )
         )
 onnx.save(model, "modelo_con_intermedios.onnx")</code></pre>
@@ -728,7 +739,7 @@ onnx.save(model, "modelo_con_intermedios.onnx")</code></pre>
   <li>Usar <code>float32</code> explicito en operaciones sensibles, no <code>float16</code> sin mixed precision.</li>
 </ol>
 <h3>Problema 3: Shape mismatch en runtime</h3>
-<p><strong>Sintoma</strong>: <code>Got input dimensions [1, 3, 224, 224] but the node expects [N, 3, 224, 224] compatible dimensions.</code></p>
+<p><strong>Sintoma</strong>: <code>INVALID_ARGUMENT : Got invalid dimensions for input: imagen for the following indices index: 0 Got: 8 Expected: 1</code></p>
 <p><strong>Causa</strong>: Cuando exportas con shapes estaticas y luego mandas un batch diferente al que esperabas.</p>
 <p><strong>Soluciones</strong>:</p>
 <ol>
@@ -738,7 +749,7 @@ onnx.save(model, "modelo_con_intermedios.onnx")</code></pre>
 <pre><code class="language-python">import onnxruntime as ort
 sess = ort.InferenceSession("modelo.onnx")
 for inp in sess.get_inputs():
-    print(f"{inp.name}: {inp.shape}")  # Debe tener -1 en la dim variable</code></pre>
+    print(f"{inp.name}: {inp.shape}")  # La dim variable sale como nombre ('batch_size') o None, no como -1</code></pre>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>Optimizacion 1: Seleccion del nivel de optimizacion segun el caso</h3>
 <pre><code class="language-python"># optimizacion_niveles.py
@@ -784,13 +795,14 @@ def benchmark_niveles(
 
 
 # Trade-off real:
-# - ORT_ENABLE_ALL: maxima latencia minima, pero puede romper equivalencia
+# - ORT_ENABLE_ALL: la menor latencia posible, pero puede romper equivalencia
 #   numerica en modelos con operadores Reduce* o normalizaciones raras.
-# - ORT_ENABLE_EXTENDED: ~95% del beneficio de ALL sin los riesgos de layout.
+# - ORT_ENABLE_EXTENDED: suele capturar buena parte del beneficio de ALL sin
+#   los riesgos de layout (mide cuanto en tu modelo).
 # Recomendacion: medir contra un golden set antes de cambiar ALL en prod.</code></pre>
 <h3>Optimizacion 2: Threading tuning para CPU</h3>
 <p>El numero optimo de threads depende del workload: CPU-bound (matmul grande) o memory-bound (element-wise). ONNX Runtime por default usa todos los cores disponibles, lo cual casi siempre es suboptimo para inferencia con batch pequeno.</p>
-<pre><code class="language-python"># threading.py
+<pre><code class="language-python"># threads_ort.py  (no lo llames threading.py: taparia el modulo de la stdlib)
 import os
 import onnxruntime as ort
 
@@ -808,9 +820,9 @@ opts.inter_op_num_threads = 1</code></pre>
 <p>ONNX no es glamour. No es el transformer nuevo que sale cada tres meses. Es infraestructura, y la infraestructura es lo que determina si tu modelo vive o muere en produccion. Te resumo lo que importa:</p>
 <ul>
   <li><strong>Portabilidad real</strong>: exportas una vez, deployas en CPU x86, ARM, GPU, edge, navegador. Sin ONNX, cada target es un proyecto aparte.</li>
-  <li><strong>Latencia predecible</strong>: ONNX Runtime aplica operator fusion y graph optimization automaticamente. En benchmarks reales sobre CPU, modelos ResNet-50 van de unos 80ms (PyTorch eager) a unos 30ms (<code>ORT_ENABLE_ALL</code>).</li>
+  <li><strong>Latencia predecible</strong>: ONNX Runtime aplica operator fusion y graph optimization automaticamente. Como orden de magnitud ilustrativo (no medido aqui; depende de CPU, batch y modelo), en CPU un ResNet-50 puede bajar su latencia de forma notable frente a PyTorch eager con <code>ORT_ENABLE_ALL</code>: mide en tu hardware.</li>
   <li><strong>Validacion built-in</strong>: <code>onnx.checker</code> te dice si el modelo esta bien formado antes de deployar. <code>onnxruntime</code> te dice si el modelo corre antes de gastar dinero en infraestructura.</li>
-  <li><strong>Cuantizacion integrada</strong>: 4x compresion y 2-4x speedup en CPU con cuantizacion estatica INT8, sin reentrenar.</li>
+  <li><strong>Cuantizacion integrada</strong>: hasta ~4x menos tamano de pesos con cuantizacion estatica INT8 sin reentrenar y, en CPUs con instrucciones INT8, menor latencia (mide en tu hardware).</li>
 </ul>
 <pre><code class="language-python"># checklist_ejecutable.py
 # Correr antes de cada deploy a produccion.
@@ -838,7 +850,7 @@ def main(model_path: str) -&gt; None:
 
     def f2():
         # Opset minimo 13
-        ops = [v for d, v in model.opset_import if d == "" or d == "ai.onnx"]
+        ops = [o.version for o in model.opset_import if o.domain in ("", "ai.onnx")]
         assert ops and max(ops) &gt;= 13, f"Opset {ops} &lt; 13"
 
     def f3():
@@ -846,7 +858,7 @@ def main(model_path: str) -&gt; None:
         sess = ort.InferenceSession(model_path)
         for inp in sess.get_inputs():
             assert any(
-                (isinstance(d, str) and d != "") or d == -1
+                not isinstance(d, int) or d == -1
                 for d in inp.shape
             ), f"{inp.name} sin batch dinamico"
 
@@ -854,7 +866,7 @@ def main(model_path: str) -&gt; None:
         # Warmup exitoso
         sess = ort.InferenceSession(model_path)
         for inp in sess.get_inputs():
-            shape = tuple(1 if d in (-1, "") else d for d in inp.shape)
+            shape = tuple(d if isinstance(d, int) and d &gt; 0 else 1 for d in inp.shape)
             x = np.random.randn(*shape).astype(np.float32)
             sess.run(None, {inp.name: x})
 

@@ -124,7 +124,7 @@ nav {
   <article class="article-body">
 <h2>Introduccion: La cicatriz del deploy a ciegas</h2>
 <p>Mira, todos nos hemos quemado con esto. Lanzas el modelo nuevo, todo se ve verde en staging, los tests pasan, las métricas de validación están dentro del SLA. Le das merge a las 4pm del viernes porque "qué puede salir mal". El lunes a las 9am el dashboard de errores arde: drift brutal en los inputs de producción que nunca viste en tu dataset de evaluación, latencia P99 de 2.4 segundos en un endpoint que prometiste de 200ms, y un cliente enterprise escribiéndote al Slack preguntando por qué su predicción cambió.</p>
-<p>El problema es fundamental, no operacional: <strong>nunca testeaste tu modelo con tráfico real</strong>. El dataset offline es una foto estática; producción es un flujo con distribución desconocida, con adversarios mezclados entre usuarios legítimos, con payloads patológicos que tu pipeline de validación ni imaginó. Por eso los frameworks de MLOps maduros no confían en validación offline para promover modelos a producción: confían en evidencia收集ada sobre tráfico real, pero sin poner en riesgo a los usuarios.</p>
+<p>El problema es fundamental, no operacional: <strong>nunca testeaste tu modelo con tráfico real</strong>. El dataset offline es una foto estática; producción es un flujo con distribución desconocida, con adversarios mezclados entre usuarios legítimos, con payloads patológicos que tu pipeline de validación ni imaginó. Por eso los frameworks de MLOps maduros no confían en validación offline para promover modelos a producción: confían en evidencia recolectada sobre tráfico real, pero sin poner en riesgo a los usuarios.</p>
 <p>Aquí entra Shadow Deployment: tu modelo nuevo recibe una copia exacta de cada request que llega al modelo viejo, ejecuta la inferencia, devuelve su predicción... pero esa predicción <strong>se descarta</strong>. El usuario final solo ve la respuesta del modelo viejo. Tu modelo nuevo corre en paralelo, en silencio, acumulando evidencia estadística de qué tan bueno (o malo) sería si lo promovieras. Es ensayo general con público de verdad, pero el elenco titular sigue en escena.</p>
 <h2>1. Que es Shadow Deployment? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
@@ -142,14 +142,14 @@ $$d = \frac{1}{N} \sum_{i=1}^{N} \mathbb{1}\!\left[\hat{y}_i^{(p)} \neq \hat{y}_
 <p>Para distribuciones de probabilidad (no argmax), usamos <strong>KL divergence</strong> entre los softmax de ambos modelos:</p>
 $$D_{KL}\!\left(P^{(p)} \| P^{(s)}\right) = \sum_{c=1}^{C} P^{(p)}(c) \log \frac{P^{(p)}(c)}{P^{(s)}(c)}$$
 <p>donde $P^{(p)}(c)$ es la probabilidad asignada por el primario a la clase $c$, $P^{(s)}(c)$ la del sombra, y $C$ el número de clases. Si $D_{KL} = 0$ los modelos son idénticos. Si diverge, hay drift en las calibraciones aunque argmax coincida.</p>
-<p>Para decidir promoción usamos <strong>two-proportion z-test</strong> one-sided. Bajo hipótesis nula $H_0: d \leq d_0$ (la tasa real de desacuerdo es aceptable):</p>
+<p>Para decidir promoción usamos un <strong>z-test de una proporción</strong> one-sided (la tasa observada contra un umbral fijo $d_0$). Bajo hipótesis nula $H_0: d \leq d_0$ (la tasa real de desacuerdo es aceptable):</p>
 $$z = \frac{\hat{d} - d_0}{\sqrt{\dfrac{d_0(1 - d_0)}{N}}}$$
 <p>donde $\hat{d} = d_{\text{observada}}$, $d_0$ es el threshold máximo permitido, y $N$ el tamaño muestral. Promovemos si $p_{\text{value}} = 1 - \Phi(z) > \alpha_{\text{significancia}}$ (típicamente $\alpha_{\text{significancia}} = 0.05$, donde $\Phi(\cdot)$ es la CDF de la normal estándar).</p>
 <p>El tamaño muestral mínimo para detectar una diferencia $\Delta = d_1 - d_0$ con poder $1 - \beta = 0.8$ es:</p>
 $$N_{\min} = \left(\frac{Z_{\alpha/2}\sqrt{2\bar{p}(1-\bar{p})} + Z_{\beta}\sqrt{p_1(1-p_1) + p_0(1-p_0)}}{\Delta}\right)^2$$
-<p>donde $\bar{p} = (p_0 + p_1)/2$, $Z_{\alpha/2}$ es el cuantil de la normal estándar (1.96 para $\alpha = 0.05$), y $Z_{\beta} = 0.84$ para poder 0.8. Con $d_0 = 0.05$, $\Delta = 0.01$, te da $N_{\min} \approx 15{,}300$ requests. Por eso Shadow corre durante días, no horas.</p>
+<p>donde $\bar{p} = (p_0 + p_1)/2$, $Z_{\alpha/2}$ es el cuantil de la normal estándar (1.96 para $\alpha = 0.05$), y $Z_{\beta} = 0.84$ para poder 0.8. Con $p_0 = 0.05$, $p_1 = 0.06$ ($\Delta = 0.01$), te da $N_{\min} \approx 8{,}150$ requests por grupo. Por eso Shadow corre durante días, no horas.</p>
 <h2>2. Como Istio resuelve esto por vos</h2>
-<p>Istio implementa shadow a nivel del sidecar Envoy. Cuando declarás <code>mirror</code> en un <code>VirtualService</code>, el sidecar intercepta la request antes de mandarla al upstream, hace una copia binaria exacta de los headers y body, y la inyecta como nueva request al subset sombra con <code>x-request-id</code> distinto y flag <code>x-envoy-internal: true</code>. El response del subset sombra <strong>se ignora completamente</strong> ni bien llega al sidecar; nunca toca el código de aplicación del upstream ni el response que verá el usuario.</p>
+<p>Istio implementa shadow a nivel del sidecar Envoy. Cuando declarás <code>mirror</code> en un <code>VirtualService</code>, el sidecar intercepta la request antes de mandarla al upstream, hace una copia exacta de los headers y body, y la inyecta como nueva request al subset sombra con el header <code>Host</code>/authority con sufijo <code>-shadow</code> (así el sombra puede distinguir el tráfico espejo). El response del subset sombra <strong>se ignora completamente</strong> ni bien llega al sidecar; nunca toca el código de aplicación del upstream ni el response que verá el usuario.</p>
 <p>El flujo, paso por paso:</p>
 <ol>
   <li>Request llega al ingress gateway de Istio (<code>istio-ingressgateway</code>).</li>
@@ -378,7 +378,7 @@ class ShadowEvaluationEngine:
         window_hours: int = 24,
         alpha: float = 0.05,
     ) -&gt; tuple[bool, dict]:
-        """Two-proportion z-test + mean KL + latency regression check."""
+        """One-proportion z-test + mean KL + latency regression check."""
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
@@ -533,7 +533,7 @@ async def daily_promotion_check():
             alpha=0.05,
         )
         # Verificacion numerica manual:
-        # n = 24h * 600 txn/min en horario pico ≈ 14,400 (&gt; min_samples)
+        # n = 24h * 600 txn/hora ≈ 14,400 (&gt; min_samples)
         # Si disagreement_rate = 0.022, mean_kl = 0.045:
         #   se = sqrt(0.03 * 0.97 / 14400) ≈ 0.00142
         #   z = (0.022 - 0.03) / 0.00142 ≈ -5.63
@@ -570,15 +570,16 @@ def mirror_rag_query(query: str, top_k: int = 5):
     ).json()
 
     # Sombra: el nuevo retriever con embeddings diferentes.
-    # Istio ya duplico el request al subset v3-rc; el sidecar empuja
-    # la telemetria a Kafka via el puerto 15090 del envoy sidecar.
+    # Istio ya duplico el request al subset v3-rc; el servicio sombra
+    # publica su resultado a Kafka (el puerto 15090 del sidecar solo
+    # expone metricas Prometheus).
     return primary_resp</code></pre>
 <p>Después, en el consumer de Kafka, comparás los top-k IDs y calculás <strong>NDCG@5</strong> entre ambos retrievers sobre el mismo query, sin que el usuario final haya visto jamás la respuesta del nuevo retriever.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>6.1 El sombra OOMKilla porque nadie dimensiono el doble de carga</h3>
 <p>Sintoma: <code>kubectl get pods -n ml-prod</code> muestra pods del subset sombra reiniciando con <code>OOMKilled</code>. Los pods del primario corren felices.</p>
 <p>Deteccion numerica:</p>
-<pre><code class="language-bash">kubectl describe pod -l version=v3.0.0-rc1 -n ml-prod | Select-String -Pattern "Restart|Reason"
+<pre><code class="language-bash">kubectl describe pod -l version=v3.0.0-rc1 -n ml-prod | grep -E "Restart|Reason"
 # Salida tipica:
 #   Last State:     Terminated
 #   Reason:         OOMKilled
@@ -586,7 +587,7 @@ def mirror_rag_query(query: str, top_k: int = 5):
 <p>Causa raiz: el sombra recibe $\alpha \cdot R$ requests adicionales (con $\alpha = 1.0$, $R = 100\%$ del tráfico primario). Si el primario tiene 3 réplicas con <code>requests.memory: 4Gi</code>, el sombra necesita las mismas 3 réplicas <strong>pero dimensionadas para su propio consumo</strong>. No las recicla del primario.</p>
 <p>Soluciones:</p>
 <ol>
-  <li><strong>HPA específico para el subset sombra</strong> basado en tráfico paralelo:</li>
+  <li><strong>HPA específico para el subset sombra</strong> basado en tráfico paralelo (la tasa de requests por pod, no el contador crudo; requiere un adaptador de métricas como Prometheus Adapter):</li>
 </ol>
 <pre><code class="language-yaml">   apiVersion: autoscaling/v2
    kind: HorizontalPodAutoscaler
@@ -610,7 +611,7 @@ def mirror_rag_query(query: str, top_k: int = 5):
        - type: Pods
          pods:
            metric:
-             name: istio_requests_total
+             name: istio_requests_per_second
            target:
              type: AverageValue
              averageValue: "200"</code></pre>
@@ -621,11 +622,11 @@ def mirror_rag_query(query: str, top_k: int = 5):
   <li><strong>Setear <code>maxRequestsPerConnection</code> bajo</strong> en el <code>DestinationRule</code> del sombra para que cada pod no se sature con cola.</li>
 </ol>
 <h3>6.2 La latencia P99 del primario se duplico misteriosamente</h3>
-<p>Sintoma: <code>histogram_quantile(0.99, envoy_http_downstream_rq_time)</code> se duplica de 200ms a 400ms justo después de activar el mirror.</p>
-<p>Causa: el sombra no responde, pero Envoy <strong>espera hasta el <code>timeout</code></strong> configurado en el <code>VirtualService</code> antes de descartar. Si el sombra está bloqueado en una cola de inferencia, el sidecar del primario bloquea el event loop intentando cerrar la conexión TCP.</p>
+<p>Sintoma: <code>histogram_quantile(0.99, sum(rate(envoy_http_downstream_rq_time_bucket[5m])) by (le))</code> se duplica de 200ms a 400ms justo después de activar el mirror.</p>
+<p>Causa: el mirror es fire-and-forget y su respuesta no está en la ruta del usuario, pero el sombra <strong>duplica la carga sobre recursos compartidos</strong>: CPU del ingress gateway y del sidecar, nodos, y dependencias comunes como el feature store o la base de datos. Si el sombra se atasca en una cola de inferencia, acumula conexiones colgadas hasta el <code>timeout</code> y le quita recursos al proxy.</p>
 <p>Deteccion:</p>
-<pre><code class="language-bash">kubectl exec -n istio-system deploy/istiod -- pilot-cli proxy-config endpoints deploy/ml-inference-v2.4-1.ml-prod | Select-String "subset"</code></pre>
-<p>Solucion: bajá <code>timeout</code> y <code>connectTimeout</code> agresivamente:</p>
+<pre><code class="language-bash">istioctl proxy-config endpoints deploy/ml-inference-v2.4-1 -n ml-prod | grep v3-canary</code></pre>
+<p>Solucion: bajá el <code>timeout</code> del <code>VirtualService</code> y el <code>connectTimeout</code> del <code>DestinationRule</code> agresivamente, y limitá <code>mirrorPercentage</code> mientras dimensionás las dependencias compartidas:</p>
 <pre><code class="language-yaml">http:
   - route:
       - destination:
@@ -634,11 +635,12 @@ def mirror_rag_query(query: str, top_k: int = 5):
     mirror:
       host: ml-inference.ml-prod.svc.cluster.local
       subset: v3-canary
-    timeout: 5s
-    connectTimeout: 500ms</code></pre>
+    timeout: 5s</code></pre>
 <p>Y en el <code>DestinationRule</code>:</p>
 <pre><code class="language-yaml">trafficPolicy:
   connectionPool:
+    tcp:
+      connectTimeout: 500ms
     http:
       h2UpgradePolicy: DEFAULT
       maxRequestsPerConnection: 50
@@ -648,37 +650,37 @@ def mirror_rag_query(query: str, top_k: int = 5):
     baseEjectionTime: 30s</code></pre>
 <h3>6.3 Las respuestas del sombra se filtran al usuario (esto pasa, parce)</h3>
 <p>Sintoma: usuarios reportan respuestas del modelo nuevo. Pensaste que Istio garantizaba aislamiento.</p>
-<p>Causa: bug en versiones de Istio anteriores a 1.18, o un <code>VirtualService</code> mal configurado con <code>appendHeaders</code> que se filtra al primario. Tambien pasa si el modelo sombra hace <code>return response</code> en un custom EnvoyFilter Lua.</p>
+<p>Causa: un bug de la versión de Istio que usas (revisá sus release notes), o un <code>VirtualService</code> mal configurado con <code>headers</code> que se filtran al primario. Tambien pasa si el modelo sombra hace <code>return response</code> en un custom EnvoyFilter Lua.</p>
 <p>Deteccion:</p>
-<pre><code class="language-bash">kubectl logs -n ml-prod -l version=v2.4.1 --tail=100 | Select-String "x-envoy-internal"
-# Si ves false positives, tenes fuga</code></pre>
+<pre><code class="language-bash">kubectl logs -n ml-prod -l version=v2.4.1 --tail=100 | grep "x-shadow-response"
+# Si aparece en respuestas servidas al cliente, tenes fuga</code></pre>
 <p>Solucion: validá la versión de Istio (<code>istioctl version</code>), revisá los <code>EnvoyFilter</code> Lua, y agregá un filtro que rechace responses con header <code>x-shadow-response: true</code> antes de llegar al cliente.</p>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>7.1 Sampling deterministico por hash de usuario</h3>
 <p>Mirror 100% no escala para LLMs. La opción es muestrear pero <strong>sin sesgar</strong> la distribución. Si muestreás los últimos N requests, capturás bursts pero perdés usuarios únicos. Si muestreás el primer request de cada sesión, perdés longitudinalidad.</p>
 <p>La forma correcta es <strong>hash determinístico de user_id</strong>:</p>
-$$b(u) = \frac{H(\text{user\_id}) \bmod 10^4}{10^4}, \quad \text{shadow if } b(u) < \alpha$$
-<p>donde $H(\cdot)$ es SHA-256, $b(u)$ es el bucket normalizado en $[0, 1)$, y $\alpha$ es el sampling rate. Esto garantiza: misma persona siempre cae en el mismo bucket, distribución uniforme sobre el espacio de usuarios, $\alpha \cdot |\text{users}|$ siempre cae en shadow.</p>
-<p>Trade-off: si tu base de usuarios tiene colas largas (pocos power users con mucho tráfico), terminás con shadow coverage desigual. La solución es <strong>doble hashing</strong>: $H(\text{user\_id}) \oplus H(\text{tenant\_id})$ para estabilizar entre tenants grandes y chicos.</p>
+$$b(u) = \frac{H(\text{user\_id}) \bmod 10^4}{10^4}, \quad \text{shadow if } b(u) &lt; \alpha$$
+<p>donde $H(\cdot)$ es SHA-256, $b(u)$ es el bucket normalizado en $[0, 1)$, y $\alpha$ es el sampling rate. Esto garantiza: misma persona siempre cae en el mismo bucket, distribución uniforme sobre el espacio de usuarios, en promedio $\alpha \cdot |\text{users}|$ cae en shadow.</p>
+<p>Trade-off: si tu base de usuarios tiene colas largas (pocos power users con mucho tráfico), terminás con shadow coverage desigual. La solución es <strong>muestreo estratificado</strong>: aplicar $\alpha$ por separado dentro de cada tenant para que los chicos no queden sin cobertura.</p>
 <h3>7.2 Pre-warm del modelo sombra con trafico sintetico</h3>
 <p>Antes de activar el mirror en producción, corré 10 minutos de tráfico sintético en staging <strong>idéntico</strong> al de producción (replay de logs). Esto evita el cold start del primer request real, que en modelos grandes puede ser 5-10x la latencia steady-state.</p>
 <p>Trade-off: si tu modelo no es determinista en el cold path (compilaciones lazy, kernels CUDA first-call), el warm-up te da métricas falsas positivas. Solución: descartá las primeras 1000 muestras sombra vía flag <code>x-shadow-warmup: skip</code> que el application code respeta.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
-<p>Shadow deployment es el <strong>único mecanismo</strong> que te da evidencia estadística sobre tráfico real antes de promover. Todo lo demás (staging, canary, A/B test) tiene un sesgo de selección: el tráfico de staging no es el tráfico de producción, el canary sí toca usuarios, el A/B test ya está gastando presupuesto de oportunidad.</p>
+<p>Shadow deployment es de los <strong>pocos mecanismos</strong> que te dan evidencia estadística sobre tráfico real antes de promover. Todo lo demás (staging, canary, A/B test) tiene un sesgo de selección: el tráfico de staging no es el tráfico de producción, el canary sí toca usuarios, el A/B test ya está gastando presupuesto de oportunidad.</p>
 <p>Resumen bullets para que te quede claro:</p>
 <ul>
   <li><strong>Istio VirtualService + DestinationRule</strong> te da el mirror nativo sin tocar código de aplicación. Configurar <code>mirrorPercentage</code>, subsets, y <code>timeout</code> agresivo.</li>
-  <li><strong>La métrica de promoción es two-proportion z-test sobre <code>disagreement_rate</code></strong>, no "se siente bien en Grafana". Necesitás $N \geq 15k$ muestras para $\Delta = 0.01$.</li>
+  <li><strong>La métrica de promoción es un z-test de una proporción sobre <code>disagreement_rate</code></strong>, no "se siente bien en Grafana". Necesitás del orden de $8{,}000$ muestras por grupo para $\Delta = 0.01$ (con $p_0 = 0.05$).</li>
   <li><strong>El sombra no comparte recursos con el primario</strong>. Si el sombra OOMKilla, el primario sigue sirviendo. Por eso es seguro.</li>
   <li><strong>Sampling hash determinístico</strong> te permite escalar shadow a LLMs sin duplicar 100% de costo de GPU.</li>
   <li><strong>Dimensioná el sombra para su propio tráfico</strong>, no heredes los límites del primario. Si el primario tiene 3 réplicas con 4Gi, el sombra necesita otras 3 con su propio dimensionamiento.</li>
 </ul>
 <p>Mini-checklist antes de promover un modelo shadow a primario:</p>
 <ul>
-  <li>[ ] $N \geq 15{,}000$ muestras en ventana de 24h</li>
+  <li>[ ] $N \geq 8{,}000$ muestras en ventana de 24h</li>
   <li>[ ] $d \leq d_0$ con $p_{\text{value}} > 0.05$</li>
   <li>[ ] $\bar{D}_{KL} \leq 0.08$ nats</li>
-  <li>[ ] Regresión de latencia P99 < 20%</li>
+  <li>[ ] Regresión de latencia media &lt; 20%</li>
   <li>[ ] Sin OOMKills en pods sombra en últimas 24h</li>
   <li>[ ] Sin errores 5xx en sombra > 0.1%</li>
 </ul>

@@ -147,8 +147,8 @@ $$x_i \sim \text{Bernoulli}(\theta_c), \qquad y_j \sim \text{Bernoulli}(\theta_s
 $$w_t^{(c)} = \frac{N_c^{(t)}}{N_c^{(t)} + N_s^{(t)}}$$
 <p>donde $N_c^{(t)}$ y $N_s^{(t)}$ son las requests asignadas a cada pool hasta $t$. Esto NO es lo mismo que el <code>setWeight</code> en Argo Rollouts: el peso logico del rollout es <strong>politica de envio</strong>, la observacion depende de cuantos samples han llegado en realidad — y eso depende del trafico real de tu sistema, no de tu configuracion.</p>
 <p><strong>Estimacion puntual y confianza</strong>. Con muestras finitas no alcanza con el promedio crudo. Usamos el <strong>intervalo de Wilson</strong> para la tasa de error del canary:</p>
-$$\hat{p}_c \;\pm\; z_{\alpha/2}\,\sqrt{\frac{\hat{p}_c\,(1 - \hat{p}_c)}{N_c}}$$
-<p>con $z_{\alpha/2} = 1.96$ para $\alpha = 0.05$. Esto corrige el sesgo de $\hat{p} = k/N$ cuando $N$ es chico — los primeros minutos del canary, justamente cuando mas riesgo hay.</p>
+$$\frac{\hat{p}_c + \dfrac{z^2}{2N_c} \;\pm\; z\sqrt{\dfrac{\hat{p}_c(1 - \hat{p}_c)}{N_c} + \dfrac{z^2}{4N_c^2}}}{1 + \dfrac{z^2}{N_c}}$$
+<p>con $z = z_{\alpha/2} = 1.96$ para $\alpha = 0.05$. Esto corrige el sesgo de $\hat{p} = k/N$ cuando $N$ es chico — los primeros minutos del canary, justamente cuando mas riesgo hay.</p>
 <p><strong>Modelo bayesiano conjugado</strong>. Mas util en la practica: modelamos $\theta_c$ con un prior Beta y observaciones Bernoulli:</p>
 $$\theta_c \sim \text{Beta}(\alpha_0, \beta_0), \qquad x_i \mid \theta_c \sim \text{Bernoulli}(\theta_c)$$
 <p>Despues de $N_c$ muestras con $k_c$ fallos, el posterior es <strong>exactamente</strong>:</p>
@@ -158,13 +158,13 @@ $$P(\theta_c > \theta_s + \delta) \;=\; \iint \mathbb{1}\!\left[\theta_c - \thet
 <p>Esto se aproxima por Monte Carlo con muestras de ambas Betas; es lo que un sistema maduro de canary deberia calcular antes de promover.</p>
 <p><strong>SPRT — Sequential Probability Ratio Test</strong>. Si quieres abortar antes de juntar $N$ muestras, usas SPRT. Bajo $H_0: \theta_c = \theta_s$ y $H_1: \theta_c = \theta_s + \delta$, en cada muestra calculas el log-likelihood ratio:</p>
 $$\Lambda_n \;=\; \ln \frac{L(\theta_1)}{L(\theta_0)} \;=\; \sum_{i=1}^{n} \ln \frac{f(x_i; \theta_0 + \delta)}{f(x_i; \theta_0)}$$
-<p>Acepta $H_1$ si $\Lambda_n \geq \ln A$, acepta $H_0$ si $\Lambda_n \leq \ln B$, donde $A$ y $B$ son umbrales derivados de los errores tipo I ($\alpha$) y tipo II ($\beta$). Este es el corazon del <code>successCondition</code> y <code>failureCondition</code> de un AnalysisTemplate en Argo Rollouts.</p>
+<p>Acepta $H_1$ si $\Lambda_n \geq \ln A$, acepta $H_0$ si $\Lambda_n \leq \ln B$, donde $A$ y $B$ son umbrales derivados de los errores tipo I ($\alpha$) y tipo II ($\beta$). Es la logica que puedes aproximar con el <code>successCondition</code> y <code>failureCondition</code> de un AnalysisTemplate en Argo Rollouts (que no trae SPRT nativo).</p>
 <p>Ahora veamos como Argo Rollouts opera exactamente todo esto por vos.</p>
 <h2>2. Como Argo Rollouts resuelve esto por vos</h2>
 <p>Argo Rollouts no reinventa la rueda: es un <strong>controller de Kubernetes</strong> que reemplaza al <code>Deployment</code> estandar por un CRD (<code>Rollout</code>). Mantiene, en cada momento, dos <code>ReplicaSet</code> simultaneos — <code>stable</code> y <code>canary</code> — y mueve trafico entre ellos segun una <code>strategy</code> declarada. El truco esta en <strong>separar la verdad de capacidad (pods) de la verdad de trafico (Service/Ingress)</strong>: tienes N pods en cada lado, pero la fraccion de requests que llega a cada uno la controla un proveedor de traffic routing.</p>
 <pre><code class="language-text">                ┌──────────────────────────────────────────┐
                 │       Argo Rollouts Controller           │
-                │      (reconciliation loop, 30s)          │
+                │      (reconciliation loop)               │
                 └────────────────────┬─────────────────────┘
                                      │  watches
         ┌────────────────────────────┼─────────────────────────────┐
@@ -188,7 +188,7 @@ $$\Lambda_n \;=\; \ln \frac{L(\theta_1)}{L(\theta_0)} \;=\; \sum_{i=1}^{n} \ln \
                           │   Datadog        │
                           │ (scrape metrics) │
                           └──────────────────┘</code></pre>
-<p>El <strong>loop de reconciliacion</strong> no tiene magia: cada 30 segundos el controller lee el estado del <code>Rollout</code>, evalua si los pods del canary estan <code>Ready</code>, si el <code>AnalysisRun</code> en curso termino, y aplica el <strong>siguiente paso</strong> del array <code>spec.strategy.canary.steps</code>. Eso es todo. Lo poderoso es que el <code>AnalysisTemplate</code> permite ejecutar una query Prometheus <strong>dentro</strong> del paso <code>pause</code>, y abortar si la condicion no se cumple.</p>
+<p>El <strong>loop de reconciliacion</strong> no tiene magia: en cada ciclo de reconciliacion el controller lee el estado del <code>Rollout</code>, evalua si los pods del canary estan <code>Ready</code>, si el <code>AnalysisRun</code> en curso termino, y aplica el <strong>siguiente paso</strong> del array <code>spec.strategy.canary.steps</code>. Eso es todo. Lo poderoso es que el <code>AnalysisTemplate</code> permite ejecutar una query Prometheus <strong>dentro</strong> de un paso <code>analysis</code>, y abortar si la condicion no se cumple.</p>
 <h2>3. Argo Rollouts: Uso Directo y Casos de Control Fino</h2>
 <p><strong>Caso de uso directo</strong> — el clasico "subir de 5% a 25% a 50% a 100% con pausas":</p>
 <pre><code class="language-yaml">apiVersion: argoproj.io/v1alpha1
@@ -218,11 +218,10 @@ spec:
         - setWeight: 100</code></pre>
 <p><strong>Cuando NO te sirve el caso directo</strong>: cuando necesitas control fino sobre la metrica. Si tu modelo es un LLM de 7B parametros con p99 de 800ms (no 50ms), una pausa fija de 10 minutos puede no juntar suficientes samples para discriminar entre 805ms y 815ms. Ahi entra el <strong>AnalysisTemplate</strong>:</p>
 <pre><code class="language-yaml">        - setWeight: 50
-        - pause: { duration: 30m }
-          analysis:
+        - analysis:
             templates:
               - templateName: canary-error-budget</code></pre>
-<p>El <code>pause</code> se levanta solo cuando <strong>todos</strong> los AnalysisRuns pasan su <code>successCondition</code>; si alguno falla, el rollout aborta y queda en fase <code>Degraded</code>. Ahi es donde la matematica de la seccion 1.2 cobra sentido: tu <code>successCondition</code> DEBE reflejar significancia, no solo "el numero absoluto bajo un threshold".</p>
+<p>El paso <code>analysis</code> avanza solo cuando <strong>todos</strong> los AnalysisRuns pasan su <code>successCondition</code>; si alguno falla, el rollout aborta y queda en fase <code>Degraded</code>. Ahi es donde la matematica de la seccion 1.2 cobra sentido: tu <code>successCondition</code> DEBE reflejar significancia, no solo "el numero absoluto bajo un threshold".</p>
 <h2>4. Implementacion Production-Ready: el sistema completo</h2>
 <p>Te dejo los artefactos exactos para deployar esto en un cluster real hoy.</p>
 <h3>4.1 Tipos y protocolos</h3>
@@ -295,6 +294,10 @@ spec:
             templates:
               - templateName: error-rate-vs-stable
               - templateName: p99-latency-budget
+            args:
+              - name: canary-hash
+                valueFrom:
+                  podTemplateHashValue: Latest
         - setWeight: 50
         - pause: { duration: 20m }
         - setWeight: 100</code></pre>
@@ -306,12 +309,14 @@ metadata:
   name: error-rate-vs-stable
   namespace: prod
 spec:
+  args:
+    - name: canary-hash
   metrics:
     - name: error-rate-canary
       interval: 60s
       count: 10
       successCondition: result[0].value &lt;= 0.02
-      failureCondition: result[0].value &lt;= 0.05
+      failureCondition: result[0].value &gt;= 0.05
       provider:
         prometheus:
           address: http://prometheus.monitoring.svc:9090
@@ -319,12 +324,16 @@ spec:
             sum(rate(
               http_requests_total{
                 app="ml-inference",
-                rollouts_pod_template_hash="{{template}}"
+                rollouts_pod_template_hash="{{args.canary-hash}}",
+                status=~"5.."
               }[2m]
             ))
             /
             sum(rate(
-              http_requests_total{app="ml-inference"}[2m]
+              http_requests_total{
+                app="ml-inference",
+                rollouts_pod_template_hash="{{args.canary-hash}}"
+              }[2m]
             ))</code></pre>
 <pre><code class="language-yaml">apiVersion: argoproj.io/v1alpha1
 kind: AnalysisTemplate
@@ -332,6 +341,8 @@ metadata:
   name: p99-latency-budget
   namespace: prod
 spec:
+  args:
+    - name: canary-hash
   metrics:
     - name: latency-canary
       interval: 30s
@@ -346,12 +357,12 @@ spec:
               sum(rate(
                 http_request_duration_seconds_bucket{
                   app="ml-inference",
-                  rollouts_pod_template_hash="{{template}}"
+                  rollouts_pod_template_hash="{{args.canary-hash}}"
                 }[5m]
               )) by (le)
             )</code></pre>
-<p>Nota que <code>{{template}}</code> se sustituye por el hash del ReplicaSet del canary al ejecutar. Asi discriminas trafico que va solo al canary, no al estable.</p>
-<p><strong>Verificacion numerica</strong>: si en una ventana de 5 min el canary tuvo 12.000 requests con 180 errores, $\hat{p}_c = 180/12000 = 0.015$, dentro del budget. Wilson al 95%:</p>
+<p>Nota que <code>{{args.canary-hash}}</code> se sustituye por el hash del ReplicaSet del canary (lo pasa el paso <code>analysis</code> del Rollout con <code>podTemplateHashValue: Latest</code>). Asi discriminas trafico que va solo al canary, no al estable.</p>
+<p><strong>Verificacion numerica</strong>: si en una ventana de 5 min el canary tuvo 12.000 requests con 180 errores, $\hat{p}_c = 180/12000 = 0.015$, dentro del budget. Wilson al 95% (a este $N$ casi coincide con la aproximacion normal; semiancho):</p>
 $$1.96 \cdot \sqrt{\frac{0.015 \cdot 0.985}{12000}} \approx 0.0022$$
 <p>asi que el IC es $[0.013, 0.017]$, lejos del umbral 0.02. <strong>Pasa</strong>.</p>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
@@ -372,7 +383,7 @@ $$1.96 \cdot \sqrt{\frac{0.015 \cdot 0.985}{12000}} \approx 0.0022$$
         - setWeight: 100</code></pre>
 <p>Si en el primer analysis el PSI de <code>feature_user_age_bucket</code> sube a 0.18, <strong>abort</strong>. Sin manera de que el modelo malo llegue a 100%. Esto es lo que un canary DEBE ser en ML: chequeo de invariantes del modelo, no solo de la capa de serving.</p>
 <h3>Caso 3: Canary para inferencia de modelo pesado (p99 costoso de medir)</h3>
-<p>Tu modelo es un ensemble de 5 XGBoost cargados con <code>mmap</code>, p99 baseline 350ms. Al canary a 5% lo observas 30 minutos (no 10) por <strong>volumen</strong>: 5% de 800 RPS durante 30 min son 7.200 samples, suficientes para discriminar $\Delta$ de 30ms con potencia 0.8. Esto sale de <code>statsmodels.stats.power.tt_ind_solve_power(effect_size=0.3, alpha=0.05, power=0.8)</code> y un ratio de varianza estimado del baseline. La parte aburrida que pocos tutoriales cuentan: la duracion del <code>pause</code> <strong>NO es magica</strong>.</p>
+<p>Tu modelo es un ensemble de 5 XGBoost cargados con <code>mmap</code>, p99 baseline 350ms. Al canary a 5% lo observas 30 minutos (no 10) por <strong>volumen</strong>: 5% de 800 RPS durante 30 min son 72.000 samples, suficientes para discriminar $\Delta$ de 30ms con potencia 0.8. Esto sale de <code>statsmodels.stats.power.tt_ind_solve_power(effect_size=0.3, alpha=0.05, power=0.8)</code> (unas 175 muestras por grupo; <code>effect_size=0.3</code> equivale a 30ms si la desviacion estandar es de unos 100ms) y un ratio de varianza estimado del baseline. La parte aburrida que pocos tutoriales cuentan: la duracion del <code>pause</code> <strong>NO es magica</strong>.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: el rollout queda "stuck" en <code>pause</code> infinito</h3>
 <p><strong>Sintoma</strong>: <code>.status.currentStepIndex</code> no avanza. Pasa cuando el AnalysisTemplate no termina (count * interval = duracion efectiva) o cuando el provider devuelve <code>null</code> porque la query no matchea.</p>
@@ -380,26 +391,26 @@ $$1.96 \cdot \sqrt{\frac{0.015 \cdot 0.985}{12000}} \approx 0.0022$$
 <pre><code class="language-bash">kubectl argo rollouts get rollout ml-inference -n prod -w
 kubectl get analysisrun -n prod -l rollouts.argoproj.io/rollout=ml-inference
 kubectl describe analysisrun &lt;name&gt; -n prod | sed -n '/Metrics:/,/Events:/p'</code></pre>
-<p>Veras algo como <code>error: expected instant vector, got ...</code>. Eso es <strong>query sintacticamente valida pero sin datos en esa ventana</strong>. Tu <code>rollouts_pod_template_hash="{{template}}"</code> no esta resolviendo.</p>
+<p>Veras un resultado vacio o un error al evaluar <code>result[0]</code>. Eso es <strong>query sintacticamente valida pero sin datos en esa ventana</strong>. Tu <code>rollouts_pod_template_hash="{{args.canary-hash}}"</code> no esta resolviendo.</p>
 <p><strong>Soluciones</strong>:</p>
 <ol>
   <li>Verifica en Prometheus que existe el label <code>rollouts_pod_template_hash</code> en <code>http_requests_total</code>. Si no, agregalo al <code>metric_relabel_configs</code> del scraper.</li>
   <li>Sube el <code>interval</code> del metric a 90s en vez de 60s; Prom puede no tener buckets de 60s en trafico bajo.</li>
   <li>Aumenta <code>count</code> para no empezar a contar antes de que el canary reciba trafico real.</li>
 </ol>
-<h3>Problema 2: el AnalysisReport dice "Inconclusive" repetido</h3>
+<h3>Problema 2: el AnalysisRun dice "Inconclusive" repetido</h3>
 <p><strong>Sintoma</strong>: ni pasa ni falla. El metric retorna <code>null</code> o <code>NaN</code>. Con trafico bajo es normal: no hay volumen para discriminar.</p>
 <p><strong>Deteccion numerica</strong>:</p>
 <pre><code class="language-promql">sum(rate(
   http_requests_total{
     app="ml-inference",
-    rollouts_pod_template_hash="{{template}}"
+    rollouts_pod_template_hash="{{args.canary-hash}}"
   }[2m]
 ))</code></pre>
 <p>Si esta query da 0 o casi 0, tu canary no esta recibiendo trafico. Confirma con <code>kubectl get svc</code> que el <code>Service.canaryService</code> apunta al RS correcto y que el provider de routing esta enrutando (<code>kubectl get virtualservice</code> para Istio o revisa los splits del Ingress NGINX).</p>
 <p><strong>Soluciones</strong>:</p>
 <ol>
-  <li>Sube el peso inicial a 10% o 20% — 5% da muy poco sample en sistemas con < 1.000 RPS.</li>
+  <li>Sube el peso inicial a 10% o 20% — 5% da muy poco sample en sistemas con &lt; 1.000 RPS.</li>
   <li>Cambia la ventana de la query de <code>[2m]</code> a <code>[5m]</code> para Prom mas estables.</li>
   <li><code>count: 30</code> en vez de <code>count: 10</code> si sabes que tu trafico es bajo.</li>
 </ol>
@@ -414,7 +425,7 @@ kubectl describe analysisrun &lt;name&gt; -n prod | sed -n '/Metrics:/,/Events:/
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>Optimizacion 1: AnalysisRun compartido + Kayenta</h3>
-<p>Por defecto cada Rollout crea su propio AnalysisRun. Si tienes 15 servicios en el cluster, son 15 ejecuciones contra Prometheus. Solucionalo con un <strong>AnalysisTemplate global</strong> y un <strong>Provider compartido</strong>. Y considera <strong>Kayenta</strong> (Netflix) para aprendizaje automatico de metricas: aprende el "perfil normal" de cada SLI en una ventana historica y detecta anomalias sin que tengas que escribir <code>failureCondition: ... >= 0.05</code> a mano.</p>
+<p>Por defecto cada Rollout crea su propio AnalysisRun. Si tienes 15 servicios en el cluster, son 15 ejecuciones contra Prometheus. Solucionalo con un <strong>AnalysisTemplate global</strong> y un <strong>Provider compartido</strong>. Y considera <strong>Kayenta</strong> (Netflix) para aprendizaje automatico de metricas: compara el "perfil" de cada SLI del canary contra el del baseline en la misma ventana y compara canary contra baseline con un juez estadistico, sin que tengas que escribir <code>failureCondition: ... >= 0.05</code> a mano.</p>
 <pre><code class="language-yaml">spec:
   metrics:
     - name: canary-judgement
@@ -423,19 +434,26 @@ kubectl describe analysisrun &lt;name&gt; -n prod | sed -n '/Metrics:/,/Events:/
           address: http://kayenta.monitoring.svc:8080
           storageAccountName: my-kayenta
           metricsAccountName: my-prom
-          threshold: 70</code></pre>
-<p>Kayenta usa Mann-Whitney U y entrega un score 0-100. Default en Argo Rollouts es <strong>success si score > 70</strong>. Bajalo a 60 para modelos con distribuciones conocidas, subi a 85 para modelos riesgosos.</p>
-<p><strong>Trade-off</strong>: Kayenta agrega una dependencia operacional y requiere ~2 semanas de warm-up con datos historicos. Si tu servicio es nuevo, Kayenta senalara "anomalias" hasta tener baseline. No lo actives en servicios con menos de 14 dias en produccion.</p>
+          threshold:
+            pass: 90
+            marginal: 75</code></pre>
+<p>Kayenta usa Mann-Whitney U y entrega un score 0-100. En Argo Rollouts defines los umbrales <code>pass</code> (el score minimo para pasar) y <code>marginal</code> (por debajo, falla). Se mas estricto con modelos riesgosos y mas flexible con distribuciones bien conocidas.</p>
+<p><strong>Trade-off</strong>: Kayenta agrega una dependencia operacional y necesita un baseline confiable con trafico comparable. Si tu servicio es nuevo y no tienes ese baseline, Kayenta senalara "anomalias" sin motivo; no lo actives hasta tenerlo.</p>
 <h3>Optimizacion 2: Canary por header (cohorte, no pool completo)</h3>
 <p>Para ciertos experimentos de ML (por ejemplo: "solo el 5% mobile recibe el modelo v24, no quiero mezclar desktop"), Argo Rollouts soporta <strong>header routing</strong> adicional al setWeight:</p>
 <pre><code class="language-yaml">trafficRouting:
+  managedRoutes:
+    - name: ml-inference-experiment
   nginx:
     stableIngress: ml-inference
-    additionalIngress:
-      - name: ml-inference-experiment
-        labels:
-          experiment: v24</code></pre>
-<p>Con Istio, lo equivalente es un <code>VirtualService</code> con <code>match: headers.x-experiment == v24</code>. Esto te da un canary <strong>logico</strong> (todos ven el mismo peso) y un canary <strong>de cohorte</strong> (solo el cohorte ve la nueva version). Para ML el segundo es casi siempre lo que quieres: no introduces drift en toda la poblacion, solo en la que vas a analizar.</p>
+steps:
+  - setHeaderRoute:
+      name: ml-inference-experiment
+      match:
+        - headerName: x-experiment
+          headerValue:
+            exact: v24</code></pre>
+<p>Con Istio, lo equivalente es un <code>VirtualService</code> con un <code>match</code> sobre el header <code>x-experiment: v24</code>. Esto te da un canary <strong>logico</strong> (todos ven el mismo peso) y un canary <strong>de cohorte</strong> (solo el cohorte ve la nueva version). Para ML el segundo es casi siempre lo que quieres: no introduces drift en toda la poblacion, solo en la que vas a analizar.</p>
 <p><strong>Trade-off</strong>: header routing pierde la significancia estadistica del pool completo. Si tu cohorte son 8% de usuarios y concluyes que v24 es mejor con 2 dias de datos vs 14 que necesitaria el full-population, <strong>estas sobre-ajustando</strong>. Compensalo con <code>pause.duration: 7d</code> en estos casos.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Recapitulando lo importante:</p>

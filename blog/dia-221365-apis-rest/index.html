@@ -164,12 +164,12 @@ $$\text{Idempotencia: } f(x) = f(f(x))$$
    |
    v
 [ Tu handler + Pydantic validation + tu modelo ]</code></pre>
-<p><strong>Uvicorn</strong> recibe bytes del socket TCP, los pasa por <strong>httptools</strong> (parser en C, 2-3x mas rapido que <code>http.server</code> de stdlib) y por cada request construye un dict <code>scope</code> que es la especificacion <strong>ASGI</strong>. El scope contiene <code>type</code>, <code>method</code>, <code>path</code>, <code>headers</code>, <code>query_string</code> y <code>state</code>. Tu app FastAPI hereda de Starlette, implementacion canonica de ASGI.</p>
+<p><strong>Uvicorn</strong> recibe bytes del socket TCP, los pasa por <strong>httptools</strong> (parser en C, mas rapido que <code>h11</code>, el parser en Python puro que Uvicorn usa como alternativa) y por cada request construye un dict <code>scope</code> que es la especificacion <strong>ASGI</strong>. El scope contiene <code>type</code>, <code>method</code>, <code>path</code>, <code>headers</code>, <code>query_string</code> y <code>state</code>. Tu app FastAPI hereda de Starlette, implementacion canonica de ASGI.</p>
 <p>El <code>event loop</code> por defecto usa <code>asyncio</code> puro. Uvicorn puede reemplazarlo por <strong>uvloop</strong>, un binding a <code>libuv</code> (mismo motor de Node.js). En operaciones I/O la diferencia es tipicamente 2x a 4x. En CPU-bound no se siente porque hay un solo thread.</p>
 <p><strong>Starlette</strong> convierte el scope en una request, ejecuta el middleware chain, hace routing y entrega la request a tu handler. FastAPI anade encima: validacion con Pydantic, OpenAPI auto, dependency injection y response models.</p>
-<p><strong>Pydantic v2</strong> reescribio el nucleo en Rust (<code>pydantic-core</code>). Validacion que en v1 tomaba ~120 us por objeto, en v2 toma ~10 us. A 10 000 transacciones por minuto y ~20 campos cada una, ahorras 1.2 segundos de CPU por minuto solo validando.</p>
+<p><strong>Pydantic v2</strong> reescribio el nucleo en Rust (<code>pydantic-core</code>). Como orden de magnitud ilustrativo (depende del modelo y del hardware), validacion que en v1 tomaba ~120 us por objeto, en v2 toma ~10 us. A 10 000 transacciones por minuto ahorras ~1.1 segundos de CPU por minuto solo validando.</p>
 <h2>3. FastAPI: Uso directo y casos de control fino</h2>
-<p>Cuando la app es critica no uses decoradores sueltos. App factory + lifespan (reemplazo moderno de <code>@app.on_event("startup")</code> deprecado en Starlette 0.21+):</p>
+<p>Cuando la app es critica no uses decoradores sueltos. App factory + lifespan (reemplazo moderno de <code>@app.on_event("startup")</code> deprecado en Starlette y FastAPI):</p>
 <pre><code class="language-python"># app/app_factory.py
 from __future__ import annotations
 
@@ -412,7 +412,8 @@ class FraudInferenceEngine:
     async def _predict_raw(self, arr: np.ndarray) -&gt; tuple[float, dict[str, float]]:
         assert self._session is not None
         loop = asyncio.get_running_loop()
-        # onnxruntime NO libera el GIL: run_in_executor es obligatorio.
+        # session.run es una llamada bloqueante: si la haces directo en el loop, lo congelas.
+        # run_in_executor es obligatorio (onnxruntime libera el GIL durante run, asi que los threads si corren en paralelo).
         outs, exps = await loop.run_in_executor(
             None, self._session.run,
             ["risk_score", "top_features"], {"features": arr},
@@ -445,9 +446,9 @@ def _to_decision(risk: float) -&gt; FraudDecision:
     return FraudDecision.DECLINE</code></pre>
 <p>Decisiones deliberadas:</p>
 <ul>
-  <li><strong><code>asyncio.Semaphore</code> para backpressure</strong>: en lugar de rechazar a ciegas cuando llega la request 65, el semaforo encola hasta <code>max_inflight=64</code> y rechaza en el handler si la cola esta saturada. Esto es el equivalente a "go around" del avion.</li>
+  <li><strong><code>asyncio.Semaphore</code> para backpressure</strong>: en lugar de dejar que entren todas las requests a la vez, el semaforo limita a <code>max_inflight=64</code> las que estan en vuelo y las demas esperan su turno; para rechazar (503) cuando la espera es demasiado larga, el handler debe poner su propio tope (por ejemplo con <code>asyncio.timeout</code>). Esto es el equivalente a "go around" del avion.</li>
   <li><strong><code>deque(maxlen=window_size)</code> para p99</strong>: O(1) por insercion, O(N log N) por sort al consultar. Para 1 024 muestras son microsegundos.</li>
-  <li><strong><code>run_in_executor</code> para ONNX</strong>: <code>onnxruntime</code> no libera GIL en CPU. Mover inferencia a thread pool evita bloquear el event loop.</li>
+  <li><strong><code>run_in_executor</code> para ONNX</strong>: <code>session.run</code> es una llamada bloqueante. Mover la inferencia a un thread pool evita congelar el event loop (onnxruntime libera el GIL durante la inferencia, por eso los threads si avanzan en paralelo).</li>
 </ul>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
 <pre><code class="language-python"># app/load_test.py
@@ -502,7 +503,7 @@ async def load_test(base_url: str = "http://localhost:8080",
 
 if __name__ == "__main__":
     asyncio.run(load_test())</code></pre>
-<p>Si lo corres contra <code>uvicorn app.main:app --workers 4</code> en 8 cores deberias ver p50 ~12 ms y p99 ~50 ms para 5 000 requests. Si no, mira la seccion de debugging.</p>
+<p>Si lo corres contra <code>uvicorn app.main:app --workers 4</code> en 8 cores deberias ver, como orden de magnitud ilustrativo (depende de tu hardware y de tu modelo), p50 ~12 ms y p99 ~50 ms para 5 000 requests. Si no, mira la seccion de debugging.</p>
 <h2>5. Ejemplos de uso en casos reales</h2>
 <p><strong>Caso 1: scoring en linea (happy path).</strong></p>
 <pre><code class="language-bash">curl -X POST http://localhost:8080/v2/predict \
@@ -529,7 +530,7 @@ if __name__ == "__main__":
     "merchant_category_retail": -0.05
   }
 }</code></pre>
-<p><strong>Verificacion numerica</strong>: con <code>device_trust_score=0.87</code> y <code>amount_cents=250_000 COP</code> (~USD 65 al TRM actual), un modelo bien calibrado devuelve <code>risk_score</code> < 0.20. SHAP muestra que <code>device_trust_score</code> es la feature dominante empujando hacia abajo. Si te sale alto con estos inputs, el modelo esta descalibrado, no es problema de la API.</p>
+<p><strong>Verificacion numerica</strong>: con <code>device_trust_score=0.87</code> y <code>amount_cents=250_000</code> (2 500 COP, menos de 1 USD), un modelo bien calibrado devuelve <code>risk_score</code> &lt; 0.20. SHAP muestra que <code>device_trust_score</code> es la feature dominante empujando hacia abajo. Si te sale alto con estos inputs, el modelo esta descalibrado, no es problema de la API.</p>
 <p><strong>Caso 2: shadow traffic para validar v4 contra v3.4.1.</strong></p>
 <pre><code class="language-python"># app/routes/predictions.py
 from __future__ import annotations
@@ -571,7 +572,7 @@ async def _shadow_score(payload: FeatureVector, primary,
     except Exception:
         # Shadow NUNCA debe afectar al primary.
         log.exception("shadow_failed id=%s", payload.transaction_id)</code></pre>
-<p><strong>Canary release para modelos</strong>: el cliente nunca sabe que existe v4, pero tu mides divergencia. Cuando el 0.1% de transacciones diverge mas de 0.30 en <code>risk_score</code>, haces el switch.</p>
+<p><strong>Shadow deployment para modelos</strong>: el cliente nunca sabe que existe v4, pero tu mides divergencia. Cuando el 0.1% de transacciones diverge mas de 0.30 en <code>risk_score</code>, haces el switch.</p>
 <p><strong>Caso 3: batch scoring asincrono (jobs corporativos > 10k txs).</strong></p>
 <pre><code class="language-python"># app/routes/batch.py
 from __future__ import annotations
@@ -579,7 +580,7 @@ from __future__ import annotations
 import asyncio
 from uuid import uuid4
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, status
 
 from app.inference import FraudInferenceEngine
 from app.schemas import FeatureVector, FraudPrediction
@@ -590,7 +591,7 @@ _JOBS: dict[str, dict] = {}  # en prod: Redis o Postgres
 
 @router.post("/score", status_code=status.HTTP_202_ACCEPTED)
 async def submit_batch(payload: list[FeatureVector],
-                       background: BackgroundTasks) -&gt; dict:
+                       background: BackgroundTasks, request: Request) -&gt; dict:
     if len(payload) &gt; 50_000:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
@@ -599,7 +600,7 @@ async def submit_batch(payload: list[FeatureVector],
     job_id = str(uuid4())
     _JOBS[job_id] = {"status": "pending", "received": len(payload),
                      "processed": 0, "results": []}
-    background.add_task(_run_batch, job_id, payload)
+    background.add_task(_run_batch, job_id, payload, request.app.state.engine)
     return {"job_id": job_id, "status_url": f"/v2/batch/{job_id}"}
 
 
@@ -612,8 +613,8 @@ async def get_job(job_id: str) -&gt; dict:
             "total": job["received"]}
 
 
-async def _run_batch(job_id: str, payload: list[FeatureVector]) -&gt; None:
-    engine: FraudInferenceEngine = _JOBS[job_id].get("_engine")  # wired en lifespan
+async def _run_batch(job_id: str, payload: list[FeatureVector],
+                     engine: FraudInferenceEngine) -&gt; None:
     results: list[FraudPrediction] = []
     for i, fv in enumerate(payload):
         results.append(await engine.score(fv))
@@ -658,12 +659,12 @@ class MetricsMiddleware(BaseHTTPMiddleware):
                 log.warning("slow handler: %s avg=%.1fms last=%.1fms",
                             path, avg, elapsed_ms)
         return response</code></pre>
-<p>Si vez "slow handler", el culpable es codigo dentro del handler que no es <code>await</code>-able. Las tres soluciones:</p>
-<pre><code class="language-python"># MAL: handler sync tocando CPU pesada =&gt; bloquea el loop
+<p>Si vez "slow handler", el culpable probable es codigo dentro del handler que no es <code>await</code>-able (o una llamada downstream lenta: el middleware solo mide duracion total). Las tres soluciones:</p>
+<pre><code class="language-python"># MAL: handler async tocando CPU pesada directo =&gt; bloquea el loop
 @router.post("/predict")
-def predict(payload: FeatureVector):  # sync, NO async
+async def predict(payload: FeatureVector):  # async, sin executor
     df = pd.DataFrame([payload.model_dump()])
-    return model.predict(df)
+    return model.predict(df).tolist()
 
 # BIEN Opcion A: handler async + run_in_executor
 @router.post("/predict")
@@ -672,7 +673,7 @@ async def predict(payload: FeatureVector):
     df = await loop.run_in_executor(None, pd.DataFrame, [payload.model_dump()])
     return await loop.run_in_executor(None, model.predict, df)
 
-# BIEN Opcion B: handler sync declarado, FastAPI lo envia al default_executor
+# BIEN Opcion B: handler sync declarado (def), FastAPI lo envia a su threadpool
 @router.post("/predict")
 def predict(payload: FeatureVector):
     return model.predict(pd.DataFrame([payload.model_dump()])).tolist()
@@ -684,18 +685,19 @@ async def predict(payload: FeatureVector):
         r = await client.post(downstream_url, json=payload.model_dump())
     return r.json()</code></pre>
 <p><strong>Regla</strong>: si tocas CPU pesada (pandas, numpy, onnx) y declaras <code>async def</code>, <strong>debes</strong> usar <code>run_in_executor</code> adentro. Si no tocas CPU, declara <code>async def</code> y usa solo awaits.</p>
-<h3>Problema 2: memory leak en async generator mal cerrado</h3>
-<pre><code class="language-python"># MAL: si el cliente aborta, el generator no se cierra.
+<h3>Problema 2: file descriptors filtrados en un async generator mal cerrado</h3>
+<pre><code class="language-python"># MAL: apertura/cierre manual. Si el cliente aborta, el close nunca corre.
 @router.get("/stream")
 async def stream():
     async def gen():
-        async with aiofiles.open("big.log", "rb") as f:
-            async for line in f:
-                yield line
+        f = await aiofiles.open("big.log", "rb")
+        async for line in f:
+            yield line
+        await f.close()  # no se ejecuta si el generator se cancela
     return StreamingResponse(gen())
 # 1000 cortes de conexion = 1000 FDs abiertos = OSError: Too many open files.
 
-# BIEN: generator factorizado. Starlette lo cierra en cancel scope.
+# BIEN: async with cierra el archivo aunque el generator se cancele.
 @router.get("/stream")
 async def stream():
     return StreamingResponse(_read_lines("big.log"), media_type="text/plain")
@@ -705,7 +707,8 @@ async def _read_lines(path: str):
         async for line in f:
             yield line</code></pre>
 <h3>Problema 3: timeouts downstream sin propagar</h3>
-<pre><code class="language-python"># MAL: cuelga indefinidamente.
+<pre><code class="language-python"># MAL: dependes del timeout por defecto de httpx (5 s) y no lo controlas
+# (con timeout=None si cuelga indefinidamente).
 async with httpx.AsyncClient() as client:
     r = await client.post(downstream)
 
@@ -733,7 +736,7 @@ class ORJSONResponse(_JSONResponse):
 @router.get("/health", response_class=ORJSONResponse)
 async def health():
     return {"status": "healthy"}</code></pre>
-<p><strong>Trade-off</strong>: ganais latencia, perdes el <code>json.dumps</code> configurable de stdlib (por ejemplo, <code>allow_nan=False</code> ya es default en orjson, que tira error en vez de generar <code>NaN</code> JSON invalido: esto es bueno). En APIs de lectura intensivas es casi obligatorio.</p>
+<p><strong>Trade-off</strong>: ganais latencia, perdes el <code>json.dumps</code> configurable de stdlib (por ejemplo, <code>allow_nan</code> no existe en orjson: serializa <code>NaN</code> e <code>Infinity</code> como <code>null</code> en silencio en vez de generar JSON invalido; valida el score antes de serializar). En APIs de lectura intensivas es casi obligatorio.</p>
 <h3>Opt 2: response model exclusion para payloads pesados</h3>
 <pre><code class="language-python">class FullPrediction(BaseModel):
     transaction_id: str
@@ -758,14 +761,14 @@ async def get_prediction(txn_id: str):
   <li><strong>Stateless real</strong>: si guardas sesion en memoria del worker, pierdes escalado horizontal. Sacalo a Redis o JWT.</li>
   <li><strong>OpenAPI generado pero cerrado en prod</strong>: <code>/docs</code> y <code>/openapi.json</code> son superficie de ataque. Configuralos con variable de entorno.</li>
   <li><strong><code>asyncio.Semaphore</code> + <code>run_in_executor</code></strong>: la combinacion correcta para backpressure sin bloquear el event loop.</li>
-  <li><strong><code>uvloop</code> + <code>httptools</code> + <code>orjson</code></strong>: triple activacion en <code>uvicorn.run(...)</code> para ~3x throughput medible en benchmarks sinteticos.</li>
+  <li><strong><code>uvloop</code> + <code>httptools</code> + <code>orjson</code></strong>: triple activacion (<code>uvloop</code> y <code>httptools</code> en <code>uvicorn.run(...)</code>, <code>orjson</code> como <code>response_class</code>); la mejora de throughput depende de tu carga, midela con tu propio benchmark.</li>
   <li><strong>Validacion en el borde con <code>extra="forbid"</code> y <code>frozen=True</code></strong>: la entrada es la unica superficie que controlas fuerte. Se paranoico.</li>
 </ul>
 <pre><code class="language-python"># Final checklist ejecutable:
 # 1. smoke
 curl -fsS http://localhost:8080/health | jq .
 # 2. carga sintetica
-python -m app.load_test --n 5000 --concurrency 50
+python -m app.load_test  # n=5000, concurrency=50 por defecto
 # 3. chaos: kill a un worker y verificar que los demas drenan
 kill -SIGTERM $(pgrep -f "uvicorn app.main:app" | head -1)
 # 4. metrica operativa clave

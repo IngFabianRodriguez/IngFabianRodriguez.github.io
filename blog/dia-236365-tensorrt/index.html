@@ -142,15 +142,15 @@ $$y = \text{ReLU}\left(\gamma \cdot \frac{W * x - \mu}{\sqrt{\sigma^2 + \epsilon
 <p>Esto equivale a una sola convolución con pesos y bias re-parametrizados:</p>
 $$W' = \frac{\gamma}{\sqrt{\sigma^2 + \epsilon_{bn}}} \cdot W, \quad b' = \beta - \frac{\gamma \cdot \mu}{\sqrt{\sigma^2 + \epsilon_{bn}}}$$
 $$y = \text{ReLU}(W' * x + b')$$
-<p>Resultado: 3 kernels se vuelven 1 kernel, 3 accesos a memoria global se vuelven 1. En una ResNet-50 eso elimina ~140 nodos del grafo.</p>
-<p><strong>Cuantización INT8 (asimétrica, por tensor o por canal):</strong> Para cada tensor, se calcula una escala $s$ y un cero $z$:</p>
+<p>Resultado: 3 kernels se vuelven 1 kernel, 3 accesos a memoria global se vuelven 1. En una ResNet-50 (53 BatchNorm + 49 ReLU) eso elimina un poco más de 100 nodos del grafo.</p>
+<p><strong>Cuantización INT8 (esquema asimétrico de ilustración; en la práctica TensorRT usa escala simétrica, sin cero, por tensor o por canal):</strong> Para cada tensor, se calcula una escala $s$ y un cero $z$:</p>
 $$s = \frac{x_{\max} - x_{\min}}{255}, \quad z = \text{round}\left(-\frac{x_{\min}}{s}\right)$$
 <p>La conversión forward es:</p>
 $$x_q = \text{clip}\left(\text{round}\left(\frac{x}{s} + z\right), 0, 255\right)$$
 <p>La dequantización para cómputo es:</p>
 $$\hat{x} = s \cdot (x_q - z) \approx x$$
-<p>El error relativo esperado, asumiendo distribución uniforme y redondeo estocástico, es:</p>
-$$E\left[\frac{|\hat{x} - x|}{|x|}\right] \approx \frac{s}{2 \cdot |x|}$$
+<p>El error relativo esperado, asumiendo error de redondeo uniforme en $[-s/2, s/2]$ (redondeo al más cercano; el error máximo es $s/2$), es:</p>
+$$E\left[\frac{|\hat{x} - x|}{|x|}\right] \approx \frac{s}{4 \cdot |x|}$$
 <p>Para tensores con $|x| \gg s$, el error se vuelve despreciable. Por eso la <strong>calibración</strong> (elegir $s$ correctamente con datos representativos) es el paso crítico en INT8.</p>
 <p><strong>Kernel auto-tuning:</strong> TensorRT mide tiempos de múltiples implementaciones candidatas para cada operador en tu GPU específica y selecciona la más rápida. Esto explota el hecho de que el espacio de búsqueda es enorme: una convolución 3x3 con padding=1 tiene ~10 variantes (Winograd, FFT, implicit GEMM, direct) y el óptimo depende del shape concreto.</p>
 <h2>2. Como TensorRT resuelve esto por vos</h2>
@@ -194,13 +194,13 @@ $$E\left[\frac{|\hat{x} - x|}{|x|}\right] \approx \frac{s}{2 \cdot |x|}$$
 <p>El <strong>Builder</strong> es la pieza pesada: recibe el grafo, aplica las optimizaciones, prueba kernels, calibra si es INT8, y produce un <em>engine</em> serializado. El <strong>Runtime</strong> es liviano: carga el engine, crea <em>execution contexts</em>, y corre inferencia. Esa separación es intencional: la construcción puede tardar minutos; la ejecución, microsegundos.</p>
 <p>Tres optimizaciones merecen detalle:</p>
 <ol>
-  <li><strong>Constant folding</strong>: subgrafos con inputs conocidos (por ejemplo, un embedding table cargado en el engine) se evalúan en build-time y desaparecen del grafo de inferencia. Si tienes un lookup table de 50 MB, no la copias a la GPU en cada request.</li>
+  <li><strong>Constant folding</strong>: subgrafos cuyos inputs son todos constantes (por ejemplo, un reshape o transpose aplicado a pesos) se evalúan en build-time y desaparecen del grafo de inferencia. Los pesos quedan dentro del engine y viven en la GPU: no se copian en cada request.</li>
 </ol>
 <ol>
-  <li><strong>Dynamic tensor memory reuse</strong>: TensorRT asigna memoria a tensores intermedios usando un algoritmo de coloreado de grafos. Dos tensores que no están vivos al mismo tiempo comparten el mismo buffer. En una CNN profunda esto reduce el pico de memoria en 30-50%.</li>
+  <li><strong>Dynamic tensor memory reuse</strong>: TensorRT asigna memoria a tensores intermedios usando un algoritmo de coloreado de grafos. Dos tensores que no están vivos al mismo tiempo comparten el mismo buffer. En una CNN profunda esto reduce el pico de memoria de forma notable (del orden de 30-50%, depende del modelo).</li>
 </ol>
 <ol>
-  <li><strong>Layer fusion con multi-stream</strong>: algunas fusiones (Conv + Add + ReLU) permiten emitir resultados a múltiples streams CUDA en paralelo sin barriers explícitos.</li>
+  <li><strong>Ejecución multi-stream</strong>: las ramas independientes del grafo (por ejemplo, las ramas paralelas de un bloque Inception) se pueden ejecutar en streams CUDA distintos en paralelo, sin barriers explícitos entre ellas.</li>
 </ol>
 <h2>3. TensorRT: Uso Directo y Casos de Control Fino</h2>
 <p>TensorRT tiene tres niveles de control:</p>
@@ -283,6 +283,7 @@ class BindingInfo:
     is_input: bool
     device_ptr: int = 0  # Asignado despues de allocate_buffers
     host_buffer: Optional[np.ndarray] = None</code></pre>
+<p>Nota: el código de este artículo usa la API de TensorRT 8.x (<code>num_bindings</code>, <code>max_workspace_size</code>, <code>build_engine</code>, <code>execute_async_v2</code>). En TensorRT 10 esas llamadas se reemplazaron por <code>num_io_tensors</code>, <code>set_memory_pool_limit</code>, <code>build_serialized_network</code> y <code>execute_async_v3</code>; <code>STRICT_TYPES</code> está obsoleto y se sustituye por <code>OBEY_PRECISION_CONSTRAINTS</code>.</p>
 <h3>4.2 El motor principal</h3>
 <pre><code class="language-python"># trt_inference.py
 from pathlib import Path
@@ -429,9 +430,12 @@ class TensorRTInference:
                 binding.device_ptr,
                 self.stream,
             )
-            outputs[binding.name] = binding.host_buffer.copy()
 
+        # La copia D2H es asincrona: hay que sincronizar ANTES de leer el buffer host
         self.stream.synchronize()
+        for binding in self.bindings:
+            if not binding.is_input:
+                outputs[binding.name] = binding.host_buffer.copy()
 
         # VERIFICACION: NaN/Inf en outputs
         for name, arr in outputs.items():
@@ -512,7 +516,8 @@ def build_engine_from_onnx(
 
     if config.timing_cache_path and config.timing_cache_path.exists():
         with open(config.timing_cache_path, "rb") as f:
-            builder_config.set_timing_cache(f.read(), ignore_mismatch=False)
+            cache = builder_config.create_timing_cache(f.read())
+            builder_config.set_timing_cache(cache, ignore_mismatch=False)
 
     engine = builder.build_engine(network, builder_config)
     if engine is None:
@@ -579,7 +584,8 @@ def compare_pytorch_vs_trt(
         torch_out = torch_model(torch.from_numpy(sample_input)).cpu().numpy()
 
     trt_out = trt_engine.infer({"input": sample_input})
-    trt_arr = next(iter(trt_out.values()))
+    # el engine devuelve el buffer plano: restaurar el shape de PyTorch antes de restar
+    trt_arr = next(iter(trt_out.values())).reshape(torch_out.shape)
 
     # VERIFICACION NUMERICA: tres metricas complementarias
     max_abs = float(np.max(np.abs(torch_out - trt_arr)))
@@ -607,7 +613,7 @@ from trt_inference import TensorRTInference
 from trt_utils import build_engine_from_onnx, benchmark_engine, compare_pytorch_vs_trt
 
 
-class TextCalibrator(trt.IInt8LegacyCalibrator):
+class TextCalibrator(trt.IInt8EntropyCalibrator2):
     """
     Calibrador INT8 para inputs de texto tokenizado.
 
@@ -616,7 +622,7 @@ class TextCalibrator(trt.IInt8LegacyCalibrator):
     """
 
     def __init__(self, calib_data: np.ndarray, cache_file: Path, batch_size: int = 64):
-        trt.IInt8LegacyCalibrator.__init__(self)
+        trt.IInt8EntropyCalibrator2.__init__(self)
         import pycuda.driver as cuda
 
         self.cache_file = cache_file
@@ -692,46 +698,44 @@ def export_yolov8_engine(weights: str = "yolov8n.pt") -&gt; Path:
     return Path(weights).with_suffix(".engine")
 
 
-# Latencias tipicas en T4 (batch=1, 640x640):
+# Orden de magnitud esperado en T4 (batch=1, 640x640); ilustrativo, no medido aqui, mide en tu hardware:
 #   PyTorch FP32: ~25 ms
 #   PyTorch FP16: ~15 ms
 #   TensorRT FP16: ~7 ms (speedup ~3.5x vs PyTorch FP32)
 #   TensorRT INT8: ~4 ms (speedup ~6x)</code></pre>
 <h3>Caso 3: LLM (Llama-3 8B) con kernel fusion y KV-cache estático</h3>
-<p>Para LLMs, TensorRT-LLM (librería separada) aplica las mismas ideas pero con optimización específica para attention: PagedAttention, in-flight batching, kernel fusion de QKV projections. El principio es el mismo que TensorRT clásico; el caso de uso típico es servir un LLM en Triton Inference Server con continuous batching. Latencia esperada en H100: 30-50 ms para tokens de salida en Llama-3 8B con batch=8.</p>
+<p>Para LLMs, TensorRT-LLM (librería separada) aplica las mismas ideas pero con optimización específica para attention: PagedAttention, in-flight batching, kernel fusion de QKV projections. El principio es el mismo que TensorRT clásico; el caso de uso típico es servir un LLM en Triton Inference Server con continuous batching. La latencia por token de salida en una H100 con batch pequeño es del orden de pocos milisegundos (ilustrativo, no medido aquí: mídela con tu configuración).</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: NaN en outputs después de INT8</h3>
 <p><strong>Síntoma</strong>: el engine compila, pero <code>engine.infer(...)</code> levanta <code>TRTEngineError: Output 'logits' contiene NaN</code>.</p>
 <p><strong>Causa</strong>: el calibrador no vio datos representativos. Las escalas $s$ son muy pequeñas y el redondeo a INT8 satura los tensores.</p>
 <p><strong>Detección</strong>:</p>
 <pre><code class="language-python"># debug_calib_nan.py
-def debug_calibration_scales(engine_path: Path):
-    """Si TensorRT fue construido con --dump_timing, podemos inspeccionar
-    las escalas por tensor. Alternativamente, usar trtexec --verbose."""
-    import subprocess
-    result = subprocess.run(
-        ["trtexec", "--loadEngine", str(engine_path), "--verbose"],
-        capture_output=True, text=True,
-    )
-    # Buscar lineas como: "Layer (Unnamed Layer* 45) [Convolution] ... scales: 0.0023"
-    for line in result.stdout.splitlines():
-        if "scales:" in line.lower() and ("0.0" in line or "1e-" in line):
-            print(f"POSIBLE ESCALA PROBLEMÁTICA: {line}")</code></pre>
+def debug_calibration_scales(cache_path: Path, min_scale: float = 1e-4):
+    """Lee el calibration cache (texto: 'tensor: hex_float32') y lista escalas sospechosas."""
+    import struct
+    for line in cache_path.read_text().splitlines()[1:]:  # la 1a linea es la cabecera
+        name, _, hex_scale = line.partition(": ")
+        if not hex_scale:
+            continue
+        scale = struct.unpack("!f", bytes.fromhex(hex_scale.strip()))[0]
+        if scale &lt; min_scale or scale != scale:
+            print(f"POSIBLE ESCALA PROBLEMÁTICA: {name} -&gt; {scale:.3e}")</code></pre>
 <p><strong>Soluciones</strong> (probar en orden):</p>
 <ol>
   <li>Aumentar el set de calibración a 1000+ muestras con la distribución real.</li>
-  <li>Activar <code>trt.BuilderFlag.STRICT_TYPES</code> para forzar INT8 en capas que FP16 preferiría.</li>
+  <li>Activar <code>trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS</code> (antes <code>STRICT_TYPES</code>) para respetar la precisión fijada por capa y dejar en FP16/FP32 las capas sensibles.</li>
   <li>Usar <code>trt.CalibrationAlgoType.MINMAX_CALIBRATION</code> en lugar de <code>ENTROPY_CALIBRATION_2</code> si las distribuciones tienen outliers fuertes.</li>
-  <li>Si todo falla, degradar a FP16 — sigue dando ~2x speedup sin riesgo numérico.</li>
+  <li>Si todo falla, degradar a FP16 — sigue dando un speedup notable con mucho menos riesgo numérico.</li>
 </ol>
 <h3>Problema 2: Shape mismatch en dynamic shapes</h3>
-<p><strong>Síntoma</strong>: <code>TRTEngineError: set_input_shape fallo para input_ids=(1, 512)</code>.</p>
-<p><strong>Causa</strong>: el engine se construyó con optimization profile <code>min=(1,128), opt=(8,256), max=(32,512)</code> y estás pasando <code>(1, 512)</code> que viola el máximo de la segunda dimensión.</p>
+<p><strong>Síntoma</strong>: <code>TRTEngineError: set_input_shape fallo para input_ids=(1, 600)</code>.</p>
+<p><strong>Causa</strong>: el engine se construyó con optimization profile <code>min=(1,128), opt=(8,256), max=(32,512)</code> y estás pasando <code>(1, 600)</code>, que viola el máximo (512) de la segunda dimensión.</p>
 <p><strong>Detección</strong>:</p>
 <pre><code class="language-python"># debug_shapes.py
 def validate_input_shape(engine: TensorRTInference, binding_name: str, shape: tuple) -&gt; bool:
     """Consulta el profile de optimization del engine."""
-    profile = engine.engine.get_profile_shape(binding_name, 0)  # 0 = primer profile
+    profile = engine.engine.get_profile_shape(0, binding_name)  # (indice de profile, binding): 0 = primer profile
     if profile is None:
         return False
     min_shape, opt_shape, max_shape = profile
@@ -756,12 +760,12 @@ def validate_input_shape(engine: TensorRTInference, binding_name: str, shape: tu
 <ol>
   <li><strong>Build por target</strong>: construir un engine por cada compute capability de tu fleet. En CI, compilar en una máquina con cada GPU objetivo.</li>
   <li><strong>Pre-built engines + docker</strong>: distribuir el engine dentro del contenedor de despliegue. Si la imagen Docker usa <code>nvidia/cuda</code> con la misma versión de TensorRT que se construyó, evita drift.</li>
-  <li><strong>DLA (Deep Learning Accelerator)</strong>: en Jetson y algunas GPUs, parte del grafo puede caer a DLA para ahorrar energía. Engines DLA son incluso más restrictivos en portabilidad.</li>
+  <li><strong>DLA (Deep Learning Accelerator)</strong>: en Jetson y DRIVE (Xavier, Orin), parte del grafo puede caer a DLA para ahorrar energía. Engines DLA son incluso más restrictivos en portabilidad.</li>
 </ol>
 <p><strong>Regla de oro</strong>: nunca hagas <code>git push</code> de un <code>.engine</code> al repo. El engine es un artefacto de build, versionado por GPU + versión de TensorRT + hash del ONNX.</p>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>Optimización 1: Triton Inference Server + Dynamic Batching</h3>
-<p><code>tritonserver</code> envuelve TensorRT y agrega <strong>dynamic batching</strong> automático: si llegan 8 requests en una ventana de 5 ms, las fusiona en un solo batch al engine. El throughput mejora 3-5x en LLMs y 2-3x en CNNs. La latencia individual p99 sube ~10 ms (esperar la ventana) pero el throughput compensa.</p>
+<p><code>tritonserver</code> envuelve TensorRT y agrega <strong>dynamic batching</strong> automático: si llegan 8 requests en una ventana de 5 ms, las fusiona en un solo batch al engine. El throughput puede mejorar varias veces (depende del modelo y de la carga; mídelo). La latencia individual p99 sube hasta la ventana de espera (aquí ~5 ms) pero el throughput compensa.</p>
 <pre><code class="language-yaml"># config.pbtxt (Triton)
 name: "bert_classifier"
 platform: "tensorrt_plan"
@@ -791,7 +795,7 @@ dynamic_batching {
   max_queue_delay_microseconds: 5000
 }</code></pre>
 <h3>Optimización 2: CUDA Graphs para inferencia repetitiva</h3>
-<p>Si tu workload es "mismo shape, muchos requests" (típico en serving), capturar el grafo CUDA una vez y re-ejecutarlo elimina ~100 microsegundos de overhead por request por concepto de launch de kernels.</p>
+<p>Si tu workload es "mismo shape, muchos requests" (típico en serving), capturar el grafo CUDA una vez y re-ejecutarlo elimina el overhead de lanzar cada kernel por separado (del orden de decenas de microsegundos por kernel, y se acumula con muchos kernels pequeños).</p>
 <pre><code class="language-python"># cuda_graph_optimization.py
 import numpy as np
 import pycuda.driver as cuda
@@ -814,9 +818,14 @@ class GraphedInference:
         self._capture(sample_input)
 
     def _capture(self, sample_input: np.ndarray) -&gt; None:
-        # VERIFICACION: el stream debe estar en modo capture
+        # VERIFICACION: el stream debe estar en modo capture.
+        # Se captura SOLO el enqueue: infer() hace synchronize() y copias a memoria
+        # pagelocked, ilegales durante la captura. (API de grafos de pycuda segun version.)
         self.engine.stream.begin_capture()
-        self.engine.infer({"input": sample_input})
+        self.engine.context.execute_async_v2(
+            bindings=[b.device_ptr for b in self.engine.bindings],
+            stream_handle=self.engine.stream.handle,
+        )
         self.graph = self.engine.stream.end_capture()
         self.graph_exec = cuda.GraphExec(self.graph)
 
@@ -846,7 +855,7 @@ class GraphedInference:
 <p>Si llegaste hasta aquí, esto es lo que te llevas:</p>
 <ul>
   <li><strong>TensorRT no es un conversor mágico</strong>: es un compilador que aplica optimización combinatoria sobre el grafo de tu modelo, con fundamento matemático claro (layer fusion algebraica, cuantización por escalas, kernel auto-tuning).</li>
-  <li><strong>El 80% del beneficio viene de FP16</strong>, no de INT8. Si tu SLA es flexible, quédate en FP16 y duerme tranquilo. INT8 exige calibración robusta o te explota en producción.</li>
+  <li><strong>La mayor parte del beneficio suele venir de FP16</strong>, no de INT8. Si tu SLA es flexible, quédate en FP16 y duerme tranquilo. INT8 exige calibración robusta o te explota en producción.</li>
   <li><strong>Engine != modelo</strong>. Un engine es un binario ligado a una GPU específica y versión de TensorRT. Trátalo como artefacto de build, no como código.</li>
   <li><strong>La calibración es donde mueres en INT8</strong>. Más datos representativos, scales validadas, y nunca saltes el paso de comparar outputs FP32 vs INT8 antes de producción.</li>
 </ul>
@@ -877,7 +886,7 @@ def pre_deploy_checklist(engine_path: Path, pytorch_model, calib_data: np.ndarra
         assert np.isfinite(arr).all()
 
     print(f"DEPLOY OK: p99={metrics['p99_ms']:.2f}ms, cos_sim={cos_sim:.6f}")</code></pre>
-<p>Mañana en el día 237 seguimos con <strong><code>torch.compile</code> vs TensorRT</strong>: cuándo cada uno gana, cómo se complementan, y por qué el hype reciente de <code>torch.compile</code> no mata a TensorRT en producción. Pila con esto, parce: si tu modelo está sirviendo tráfico real y no lo has pasado por TensorRT, estás dejando performance en la mesa sin pagar nada a cambio.</p>
+<p>Mañana en el día 237 seguimos con <strong>Edge AI</strong>: cómo llevar el modelo a dispositivos con poca memoria, poca energía y sin red, y qué cambia cuando ya no tienes una GPU de datacenter. Pila con esto, parce: si tu modelo está sirviendo tráfico real y no lo has pasado por TensorRT, estás dejando performance en la mesa sin pagar nada a cambio.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-235365-onnx/">Anterior</a>

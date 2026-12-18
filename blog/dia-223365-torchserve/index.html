@@ -132,7 +132,7 @@ nav {
   <li>Metricas utiles (P50, P99, requests por segundo, GPU utilization).</li>
   <li>Manejo de colas con backpressure cuando la demanda excede la capacidad.</li>
 </ul>
-<p>Eso es exactamente lo que hace <strong>TorchServe</strong>: un framework de serving mantenido por AWS y Meta, escrito en Java para el frontend HTTP y Python para los workers de inferencia, pensado desde el dia uno para PyTorch en produccion. En este articulo vamos a destriparlo de verdad, no la documentacion oficial bonita sino la anatomia numerica que te dice <em>por que</em> toma las decisiones que toma y <em>como</em> tunearlo cuando las cosas se ponen feas.</p>
+<p>Eso es exactamente lo que hace <strong>TorchServe</strong>: un framework de serving creado por AWS y Meta (hoy en modo de mantenimiento limitado: revisa el estado del repo antes de adoptarlo), escrito en Java para el frontend HTTP y Python para los workers de inferencia, pensado desde el dia uno para PyTorch en produccion. En este articulo vamos a destriparlo de verdad, no la documentacion oficial bonita sino la anatomia numerica que te dice <em>por que</em> toma las decisiones que toma y <em>como</em> tunearlo cuando las cosas se ponen feas.</p>
 <h2>1. Que es TorchServe? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
 <p>Imaginate el mostrador de una farmacia concurrida un lunes a las 7pm. La fila da la vuelta a la esquina. Cada cliente llega con una receta (un request HTTP). El farmaceutico no agarra cada receta, sale corriendo al deposito, vuelve y la entrega: no, el man tiene un sistema.</p>
@@ -153,11 +153,11 @@ $$T_{batch}(B) = t_{setup} + B \cdot t_{sample}$$
 <p>El throughput (requests/segundo) que entrega TorchServe en estado estable es:</p>
 $$\Theta(B) = \frac{B}{T_{batch}(B)} = \frac{B}{t_{setup} + B \cdot t_{sample}}$$
 <p>Cuando $B \to \infty$, el throughput asintotico es $\lim_{B \to \infty} \Theta(B) = \frac{1}{t_{sample}}$. Es decir, el techo fisico lo dicta el costo por muestra, no el setup. Eso es justo lo que hace TorchServe con su <code>batch_size</code> y <code>max_batch_delay</code>: te deja empujar $B$ hacia ese limite sin tener que reescribir tu handler.</p>
-<p>La latencia por request individual dentro de un batch de tamano $B$ es:</p>
+<p>El costo amortizado por request dentro de un batch de tamano $B$ es (ojo: no es la latencia que ve el cliente, que es al menos $T_{batch}(B)$ mas la espera en cola):</p>
 $$L_{req}(B) = \frac{T_{batch}(B)}{B} = \frac{t_{setup}}{B} + t_{sample}$$
 <p>Y la memoria consumida por el worker es:</p>
 $$M_{worker}(B) = M_{model} + B \cdot M_{sample}$$
-<p>Las tres ecuaciones describen el triangulo de hierro del serving: subir $B$ mejora $\Theta$ y baja $L_{req}$, pero te sube $M_{worker}$. Ajustar TorchServe es moverte en esa superficie.</p>
+<p>Las tres ecuaciones describen el triangulo de hierro del serving: subir $B$ mejora $\Theta$ y baja el costo por request $L_{req}$, pero te sube $M_{worker}$ y la latencia que ve cada cliente. Ajustar TorchServe es moverte en esa superficie.</p>
 <h2>2. Como TorchServe resuelve esto por vos</h2>
 <p>La arquitectura se divide en tres procesos bien separados:</p>
 <pre><code class="language-text">+--------+      HTTP      +-------------+   IPC    +------------+
@@ -347,13 +347,13 @@ class BERTSentimentHandler(BaseHandler):
         result = self.postprocess(out)
         t3 = time.perf_counter()
         context.metrics.add_time(
-            "PreprocessTime", t1 - t0, None, "ms"
+            "PreprocessTime", (t1 - t0) * 1000, None, "ms"
         )
         context.metrics.add_time(
-            "InferTime", t2 - t1, None, "ms"
+            "InferTime", (t2 - t1) * 1000, None, "ms"
         )
         context.metrics.add_time(
-            "PostprocessTime", t3 - t2, None, "ms"
+            "PostprocessTime", (t3 - t2) * 1000, None, "ms"
         )
         return result</code></pre>
 <p>El <code>handler_config.json</code> que va dentro del <code>.mar</code>:</p>
@@ -369,7 +369,7 @@ class BERTSentimentHandler(BaseHandler):
   --serialized-file model.safetensors \
   --model-file modeling.py \
   --handler bert_classifier_handler.py \
-  --extra-files handler_config.json,tokenizer.json,tokenizer_config.json,vocab.txt \
+  --extra-files handler_config.json,config.json,tokenizer.json,tokenizer_config.json,vocab.txt \
   --export-path model_store</code></pre>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
 <p>Una vez levantado, los endpoints de management son tus ojos:</p>
@@ -382,9 +382,10 @@ curl -X PUT "http://127.0.0.1:8081/models/bert_sentiment?min_worker=2&amp;max_wo
 # Metricas Prometheus-style
 curl http://127.0.0.1:8082/metrics
 
-# Desregistrar version 1.0, subir 2.0 con zero-downtime
-curl -X DELETE "http://127.0.0.1:8081/models/bert_sentiment/1.0"
-curl -X POST "http://127.0.0.1:8081/models?model_name=bert_sentiment&amp;url=bert_sentiment_v2.mar&amp;initial_workers=2"</code></pre>
+# Zero-downtime: registra 2.0, hazla default y recien despues desregistra 1.0
+curl -X POST "http://127.0.0.1:8081/models?model_name=bert_sentiment&amp;url=bert_sentiment_v2.mar&amp;initial_workers=2&amp;synchronous=true"
+curl -X PUT "http://127.0.0.1:8081/models/bert_sentiment/2.0/set-default"
+curl -X DELETE "http://127.0.0.1:8081/models/bert_sentiment/1.0"</code></pre>
 <p>Las metricas criticas que tienes que vigilar:</p>
 <table>
 <thead>
@@ -432,7 +433,7 @@ resp = requests.post(
 )
 resp.raise_for_status()
 print(resp.json())  # [{"label": "golden_retriever", "score": 0.94}]</code></pre>
-<p>Verificacion numerica: si <code>batch_size=1, max_batch_delay=10</code>, tu latencia esperada es $L_{req}(1) = t_{setup} + t_{sample}$. Para ResNet50 en una A100, $t_{sample} \approx 4$ ms y $t_{setup} \approx 1.5$ ms. Eso te da una mediana de ~5.5 ms.</p>
+<p>Verificacion numerica: si <code>batch_size=1, max_batch_delay=10</code>, tu latencia esperada es $L_{req}(1) = t_{setup} + t_{sample}$. Para ResNet50 en una A100, con valores ilustrativos $t_{sample} \approx 4$ ms y $t_{setup} \approx 1.5$ ms, eso te da una mediana de ~5.5 ms.</p>
 <h3>Caso 2: Clasificador BERT con batching dinamico (alto throughput)</h3>
 <pre><code class="language-bash"># Registrar con batching agresivo
 curl -X POST "http://127.0.0.1:8081/models?url=bert_sentiment.mar\
@@ -440,7 +441,7 @@ curl -X POST "http://127.0.0.1:8081/models?url=bert_sentiment.mar\
 &amp;batch_size=32\
 &amp;max_batch_delay=50\
 &amp;initial_workers=4"</code></pre>
-<p>Con <code>batch_size=32</code> y BERT-base en GPU, $T_{batch}(32) \approx 5 + 32 \cdot 6 = 197$ ms (medido en produccion). Eso te da $\Theta(32) = \frac{32}{0.197} \approx 162$ RPS por worker. Con 4 workers paralelos y 2 GPUs, ~640 RPS estables. A <code>batch_size=1</code> el mismo worker daba ~165 RPS, asi que el batching te cuadruplica el throughput a cambio de subir la mediana de latencia de ~6 ms a ~6 ms (porque el request promedio en el batch espera solo su tajada). Eso es la magia de la ecuacion $L_{req}(B) = \frac{t_{setup}}{B} + t_{sample}$: el termino fijo se diluye.</p>
+<p>Con <code>batch_size=32</code> y BERT-base en GPU, con valores ilustrativos $t_{setup} = 5$ ms y $t_{sample} = 6$ ms: $T_{batch}(32) = 5 + 32 \cdot 6 = 197$ ms. Eso te da $\Theta(32) = \frac{32}{0.197} \approx 162$ RPS por worker. Con 4 workers paralelos, cada uno con su propia GPU, ~650 RPS. A <code>batch_size=1</code> el mismo worker da $\Theta(1) = \frac{1}{0.011} \approx 91$ RPS, asi que el batching casi duplica (1.8x) el throughput, y lo paga con latencia: cada request pasa de ~11 ms a ~197 ms mas la espera de llenado del batch. Eso es lo que dice la ecuacion $L_{req}(B) = \frac{t_{setup}}{B} + t_{sample}$: el termino fijo se diluye en el costo por request, no en la latencia que ve el cliente.</p>
 <h3>Caso 3: Multi-modelo en el mismo servidor</h3>
 <pre><code class="language-bash">torchserve --start \
   --model-store model_store \
@@ -466,15 +467,14 @@ curl -X POST http://127.0.0.1:8080/predictions/resnet -T imagen.jpg</code></pre>
 <ol>
   <li><strong>Reducir <code>batch_size</code></strong> hasta que $M_{worker}(B)$ quepa con margen del 20%.</li>
   <li><strong>Llamar <code>torch.cuda.empty_cache()</code> en <code>postprocess</code></strong> si tu modelo genera grafos intermedios enormes (comun en transformers con attention largo).</li>
-  <li><strong>Anadir <code>torch.backends.cudnn.benchmark = True</code></strong> en <code>initialize</code> si tu input shape es fijo. Ahorra memoria fragmentada.</li>
+  <li><strong>Definir <code>PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True</code></strong> en el entorno del worker para reducir la fragmentacion del allocator de CUDA.</li>
   <li><strong>Limitar el largo de secuencia</strong> con <code>max_length</code> agresivo. Es la palanca de mayor impacto en BERT.</li>
 </ol>
 <h3>Problema 2: P99 de latencia 10x peor que P50</h3>
 <p>Sintoma: P50 estable en 8 ms pero P99 salta a 80 ms aleatoriamente.</p>
 <p>Deteccion: el culprit suele ser el <code>max_batch_delay</code> mal calibrado. Si vale 100 ms, hay requests que esperan 100 ms completos para que llegue un batch de tamano completo.</p>
-<pre><code class="language-python"># Inserta esto en initialize para monitorear QueueTime
-import ts  # viene con torchserve
-# Luego consulta: curl http://127.0.0.1:8082/metrics | grep QueueTime</code></pre>
+<pre><code class="language-python"># QueueTime lo publica TorchServe solo, no necesitas codigo en el handler.
+# Consulta: curl http://127.0.0.1:8082/metrics | grep QueueTime</code></pre>
 <p>Soluciones:</p>
 <ol>
   <li><strong>Bajar <code>max_batch_delay</code></strong> hasta que P99 se acerque a P50. Para latency-sensitive, ponlo en 5-10 ms.</li>
@@ -491,14 +491,16 @@ import ts  # viene con torchserve
 <ol>
   <li><strong>Setear <code>synchronous=true</code></strong> al registrar v2 para esperar el warmup antes de devolver 200.</li>
   <li><strong>Bajar <code>initial_workers</code> de v1 a 0 antes de subir v2</strong> con <code>PUT /models/bert_sentiment?min_worker=0</code>.</li>
-  <li><strong>Versionado explicito por URL</strong>: usar <code>predictions/bert_sentiment/2.0</code> en vez del default.</li>
+  <li><strong>Versionado explicito por URL</strong>: usar <code>predictions/bert_sentiment/2.0</code> en vez del default, o fijar la default con <code>PUT /models/bert_sentiment/2.0/set-default</code>.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
-<h3>Optimizacion 1: TorchScript + JIT para librar el GIL del handler</h3>
-<p>Si tu handler pasa mucho tiempo en <code>self.tokenizer(...)</code> (que es Python puro), todo el worker queda bloqueado porque Python tiene GIL. Convierte el modelo a TorchScript:</p>
+<h3>Optimizacion 1: TorchScript para recortar el overhead de Python del forward</h3>
+<p>Si tu modelo tiene muchas operaciones pequenas, el overhead del interprete de Python entre operaciones pesa en <code>t_sample</code>. (El tokenizer es otra historia: los tokenizers <em>fast</em> de HuggingFace estan escritos en Rust; si tu cuello esta ahi, lo vas a ver en <code>PreprocessTime</code>.) Convierte el modelo a TorchScript:</p>
 <pre><code class="language-python">import torch
 
-model = AutoModelForSequenceClassification.from_pretrained("modelo")
+model = AutoModelForSequenceClassification.from_pretrained("modelo", torchscript=True)
+tokenizer = AutoTokenizer.from_pretrained("modelo")
+example_inputs = tokenizer(["ejemplo"], return_tensors="pt", padding="max_length", max_length=128)
 traced = torch.jit.trace(
     model,
     example_inputs["input_ids"],
@@ -507,7 +509,7 @@ traced = torch.jit.trace(
 torch.jit.save(traced, "model_scripted.pt")</code></pre>
 <p>Empacalo con <code>--serialized-file model_scripted.pt</code> y <code>--handler bert_classifier_handler.py</code>. En el handler:</p>
 <pre><code class="language-python">self.model = torch.jit.load(model_path, map_location=self.device).eval()</code></pre>
-<p>Medicion real: en BERT-base, pasar de eager a TorchScript reduce <code>t_sample</code> de ~7 ms a ~5 ms. Es ~30% de mejora en throughput con cero cambio de arquitectura.</p>
+<p>Orden de magnitud esperado (ilustrativo, mide en tu hardware): en BERT-base, pasar de eager a TorchScript puede reducir <code>t_sample</code> de ~7 ms a ~5 ms, es decir ~29% menos tiempo por muestra (~40% mas throughput en el limite $1/t_{sample}$) sin cambiar la arquitectura. Con <code>torchscript=True</code> el modelo devuelve una tupla: en <code>inference</code> usa <code>self.model(**model_input)[0]</code> en lugar de <code>.logits</code>.</p>
 <p>Trade-off: si tu modelo tiene control flow dinamico (lengths variables, padding variable), el trace puede fallar o producir grafos suboptimos. En ese caso usa <code>torch.jit.script</code> o vuelve a eager pero compila el modelo con <code>torch.compile()</code> (PyTorch 2.0+).</p>
 <h3>Optimizacion 2: Auto-scaling reactivo via Management API</h3>
 <p>No dejes <code>initial_workers</code> fijo. Mete un script que escuche las metricas y ajuste:</p>
@@ -521,15 +523,15 @@ TARGET_QUEUE_MS = 20
 while True:
     metrics = requests.get("http://127.0.0.1:8082/metrics").text
     queue_time = [
-        float(line.split()[-2])
+        float(line.split()[-1]) / 1000.0  # us -&gt; ms
         for line in metrics.splitlines()
-        if line.startswith("ts_queue_time")
+        if line.startswith("ts_queue_latency_microseconds")
     ]
     if not queue_time:
         time.sleep(10); continue
-    p95 = statistics.quantiles(queue_time, n=20)[18] * 1000
+    p95 = statistics.quantiles(queue_time, n=20)[18]
     info = requests.get(f"{MGMT}/models/{MODEL}").json()
-    workers = info[0]["workers"]
+    workers = len(info[0]["workers"])
 
     if p95 &gt; TARGET_QUEUE_MS and workers &lt; info[0]["maxWorkers"]:
         workers += 1
@@ -545,14 +547,14 @@ while True:
 <ul>
   <li>Handler con <code>initialize</code>, <code>preprocess</code>, <code>inference</code>, <code>postprocess</code> separados y midiendo tiempo por fase.</li>
   <li>Warmup explicito en <code>initialize</code> (una pasada con dummy input) para forzar CUDA kernel compilation.</li>
-  <li><code>max_length</code> o <code>input_shape</code> fijos para que <code>cudnn.benchmark</code> haga su trabajo.</li>
+  <li><code>max_length</code> o <code>input_shape</code> fijos para que las formas no cambien entre batches (menos fragmentacion de memoria y menos recompilaciones si usas TorchScript o <code>torch.compile</code>).</li>
   <li><code>batch_size</code> calibrado contra tu RPS real, no contra un escenario optimista.</li>
   <li><code>max_batch_delay</code> agresivo (5-50 ms) para workloads sensibles a latencia.</li>
   <li>Metricas P50/P95/P99 y <code>QueueTime</code> en tu dashboard, no solo RPS agregado.</li>
   <li>Autoscaling basado en metricas, no en cron.</li>
   <li>Pruebas de carga con <code>locust</code> o <code>wrk</code> antes de subir a produccion, con el mismo <code>batch_size</code> que vas a usar en vivo.</li>
 </ul>
-<p>De una, no es el framework mas hipster del ecosistema (ahí estan BentoML, Triton, Ray Serve), pero es el unico con integracion oficial de PyTorch, mantenimiento activo de AWS/Meta y la robustez de haber servido billones de requests en produccion antes de que tu startup abriera el slack. Pilas con eso, y a servir modelos como gente.</p>
+<p>De una, no es el framework mas hipster del ecosistema (ahí estan BentoML, Triton, Ray Serve), pero es el serving oficial del ecosistema PyTorch (creado por AWS y Meta; hoy en mantenimiento limitado, asi que revisa el estado del repo antes de apostarle) y lleva anos en produccion en empresas grandes. Pilas con eso, y a servir modelos como gente.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-222365-grpc/">Anterior</a>

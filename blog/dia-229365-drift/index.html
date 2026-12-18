@@ -125,7 +125,7 @@ nav {
 <h2>Introduccion: La brujula que se desajusta en altamar</h2>
 <p>Llevo seis anos viendo el mismo escenario en diferentes equipos y siempre con la misma cara de sorpresa: el modelo llevaba meses en produccion con metricas verdes en el dashboard, AUC estable, latencia bien, todo tranquilo. Un lunes el negocio reporta que las conversiones cayeron 18% y el equipo de datos se entera tres dias despues. Nadie monitoreo distribucion. Nadie detecto drift. El modelo estaba predicciondo con una representacion del mundo que ya no correspondia con la realidad.</p>
 <p>Eso es drift, y la ironia es que es uno de los problemas mas viejos del ML supervisado (Schlimmer & Granger, 1986) y aun asi sigue tumbando produccion como si fuera nuevo. No es un bug: es una propiedad emergente de los sistemas que aprenden de datos que ellos mismos no controlan. El mundo cambia, las poblaciones cambian, los fraudes mutan, las crisis macroeconomicas redistribuyen la masa de clientes, las modas culturales modifican el lenguaje. Tu modelo congelo una foto. La realidad sigue siendo una pelicula.</p>
-<p>Mira, el problema no es teorico. Un estudio de Google sobre modelos en produccion encontro que la mayoria de los modelos desplegados se degradan silenciosamente sin que las metricas offline tradicionales lo reporten, porque los labels llegan tarde o directamente no llegan (Breck et al., "Data Validation for Machine Learning", 2016). Drift es la causa numero uno. Y lo peor: cuando lo descubres manualmente ya van semanas de dano.</p>
+<p>Mira, el problema no es teorico. La literatura de ML en produccion (por ejemplo Breck et al., "Data Validation for Machine Learning", 2019) insiste en validar los datos porque los fallos son silenciosos: las metricas offline tradicionales no los reportan, ya que los labels llegan tarde o directamente no llegan. Drift es una de las causas principales. Y lo peor: cuando lo descubres manualmente ya van semanas de dano.</p>
 <p>Este articulo es para que no te pase. Vamos a formalizar el problema, a usar <code>alibi_detect</code> como bisturi, y a construir un monitor production-ready que puedas desplegar manana.</p>
 <h2>1. Que es Drift? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
@@ -148,7 +148,7 @@ $$P(X, Y) = P(Y \mid X) \, P(X) = P(X \mid Y) \, P(Y)$$
 $$D_{n,m} = \sup_{x} \left| F_{1,n}(x) - F_{2,m}(x) \right|$$
 <p>donde $F_{1,n}$ es la CDF empirica de la muestra de referencia de tamano $n$ y $F_{2,m}$ la de la muestra bajo test de tamano $m$. El supremo es sobre todo el dominio de $x$. Bajo la hipotesis nula $P_1 = P_2$:</p>
 $$\sqrt{\frac{nm}{n+m}} \, D_{n,m} \xrightarrow{d} K$$
-<p>donde $K$ es la distribucion limite de Kolmogorov. Con eso calculas un p-value. Si p-value $< \alpha$ (tipicamente $\alpha = 0.05$), rechazas la hipotesis nula y declaras drift en esa feature.</p>
+<p>donde $K$ es la distribucion limite de Kolmogorov. Con eso calculas un p-value. Si p-value $&lt; \alpha$ (tipicamente $\alpha = 0.05$), rechazas la hipotesis nula y declaras drift en esa feature.</p>
 <p>Para datos multivariados donde la distribucion puede torcerse en combinaciones de features que univariadamente se ven estables, alibi-detect ofrece Maximum Mean Discrepancy (MMD), un test basado en kernels. El cuadrado del MMD entre dos distribuciones $p$ y $q$ en un espacio de Hilbert con kernel $k$ es:</p>
 $$\text{MMD}^2[\mathcal{F}, p, q] = \lVert \mu_p - \mu_q \rVert_{\mathcal{H}}^2 = \mathbb{E}_{p}[k(X, X')] + \mathbb{E}_{q}[k(Y, Y')] - 2\mathbb{E}_{p,q}[k(X, Y)]$$
 <p>Su estimador insesgado sobre muestras $x_1, \ldots, x_n \sim p$ y $y_1, \ldots, y_m \sim q$ es:</p>
@@ -156,13 +156,13 @@ $$\text{MMD}^2[\mathcal{F}, p, q] = \lVert \mu_p - \mu_q \rVert_{\mathcal{H}}^2 
 <p>Para variables categoricas, alibi-detect usa Chi-cuadrado:</p>
 <p>$$\chi^2 = \sum_{i=1}^{k} \frac{(O_i - E_i)^2}{E_i}$$</p>
 <p>donde $O_i$ es el conteo observado en el bin $i$ y $E_i$ el esperado bajo la distribucion de referencia. Bajo $H_0$ este estadistico sigue una $\chi^2_{k-1}$.</p>
-<p>El p-value nunca se calcula analiticamente (salvo casos simples): se obtiene por permutation test. Tomas el estadistico observado, barajas las etiquetas muestra/ref $B$ veces (tipicamente $B = 1000$), recalculas el estadistico cada vez, y:</p>
-<p>$$p = \frac{\#\{\text{estadisticos permutados} \geq \text{observado}\}}{B + 1}$$</p>
+<p>En KS y chi-cuadrado el p-value sale de la distribucion teorica (scipy), pero en MMD y LSDD no hay forma cerrada: se obtiene por permutation test. Tomas el estadistico observado, barajas las etiquetas muestra/ref $B$ veces (tipicamente $B = 1000$), recalculas el estadistico cada vez, y:</p>
+<p>$$p = \frac{1 + \#\{\text{estadisticos permutados} \geq \text{observado}\}}{B + 1}$$</p>
 <h2>2. Como alibi-detect resuelve esto por vos</h2>
 <p><code>alibi_detect</code> es una libreria de SeldonIO que envuelve estos tests con una API uniforme. La interfaz comun es:</p>
 <pre><code class="language-python">detector = SomeDriftDetector(x_ref, **kwargs)
 preds = detector.predict(x_test, return_p_val=True, return_distance=True)</code></pre>
-<p>El retorno es siempre un dict con <code>is_drift</code> (bool), <code>p_val</code> (float), <code>threshold</code> (float) y <code>distance</code> (float, el estadistico crudo). Esto te permite escribir un solo consumer para todos los detectores.</p>
+<p>El retorno es siempre un dict con <code>meta</code> y <code>data</code>; dentro de <code>data</code> vienen <code>is_drift</code>, <code>p_val</code>, <code>threshold</code> y <code>distance</code> (el estadistico crudo). En los detectores univariados <code>p_val</code> y <code>distance</code> son arreglos con un valor por feature. Esto te permite escribir un solo consumer para todos los detectores.</p>
 <p>Los detectores disponibles se organizan en cuatro familias:</p>
 <table>
 <thead>
@@ -185,7 +185,7 @@ preds = detector.predict(x_test, return_p_val=True, return_distance=True)</code>
 </tr>
 <tr>
   <td>Multivariado</td>
-  <td><code>MMDDrift</code>, <code>LearnedKernelDrift</code>, <code>LSDDDrift</code>, <code>DeepKernelDrift</code></td>
+  <td><code>MMDDrift</code>, <code>LearnedKernelDrift</code>, <code>LSDDDrift</code></td>
   <td>Embeddings, features correlacionadas</td>
 </tr>
 <tr>
@@ -195,7 +195,7 @@ preds = detector.predict(x_test, return_p_val=True, return_distance=True)</code>
 </tr>
 </tbody>
 </table>
-<p>La decision de diseno mas importante de la libreria es separar el detector (logica estadistica) del <code>DriftConfig</code> (donde guardas p-valores, umbrales, referencias serializadas). Esto permite versionar tu drift-checkpoint junto con el modelo, igual que un scaler.</p>
+<p>La decision de diseno mas importante de la libreria es separar el detector (logica estadistica) de su configuracion serializada (<code>save_detector</code> guarda referencia, umbrales y kernel en un directorio con un <code>config.toml</code>). Esto permite versionar tu drift-checkpoint junto con el modelo, igual que un scaler.</p>
 <pre><code class="language-mermaid">flowchart LR
     A[x_ref&lt;br/&gt;entrenamiento] --&gt; B[Detector.fit]
     B --&gt; C[Detector serializado&lt;br/&gt;artifacto]
@@ -205,7 +205,7 @@ preds = detector.predict(x_test, return_p_val=True, return_distance=True)</code>
     F --&gt; G{Alerta}
     G --&gt;|drift| H[Retraining trigger]
     G --&gt;|no drift| I[Continuar]</code></pre>
-<p>El permutation test interno es la pieza que la mayoria de equipos se saltaria si tuvieran que implementarlo a mano. alibi-detect lo paraleliza y lo cachea, asi que pagarlo una vez en <code>fit</code> y nada mas en <code>predict</code>.</p>
+<p>El permutation test interno es la pieza que la mayoria de equipos se saltaria si tuvieran que implementarlo a mano. alibi-detect lo implementa vectorizado (y con backend PyTorch puede correr en GPU), asi que no tienes que escribirlo tu; ojo, el costo se paga en cada <code>predict</code>.</p>
 <h2>3. alibi-detect: Uso Directo y Casos de Control Fino</h2>
 <p>El caso mas simple es drift univariado sobre una feature numerica:</p>
 <pre><code class="language-python">from alibi_detect.cd import KSDrift
@@ -218,8 +218,8 @@ x_test = rng.normal(loc=0.5, scale=1.2, size=(500, 1))  # drift intencional
 cd = KSDrift(x_ref, p_val=0.05)
 preds = cd.predict(x_test, return_p_val=True, return_distance=True)
 assert preds["data"]["is_drift"], "deberia detectar drift"
-print(f"D={preds['data']['distance']:.4f}, p={preds['data']['p_val']:.6f}")</code></pre>
-<p>Para control fino, <code>KSDrift</code> permite alternar entre <code>two-sided</code>, <code>less</code> y <code>greater</code>, cambiar el <code>correction</code> (bonferroni, fdr) y precomputar los percentiles de la distribucion nula con <code>n_permutations</code>. Esto ultimo es la palanca principal cuando necesitas p-valores estables en streaming.</p>
+print(f"D={preds['data']['distance'][0]:.4f}, p={preds['data']['p_val'][0]:.6f}")</code></pre>
+<p>Para control fino, <code>KSDrift</code> permite alternar el parametro <code>alternative</code> entre <code>two-sided</code>, <code>less</code> y <code>greater</code>, y cambiar el <code>correction</code> entre features (bonferroni, fdr). El parametro <code>n_permutations</code> aplica a los detectores multivariados (<code>MMDDrift</code>, <code>LSDDDrift</code>) y es la palanca principal cuando necesitas p-valores estables en streaming.</p>
 <p>Para features categoricas:</p>
 <pre><code class="language-python">from alibi_detect.cd import ChiSquareDrift
 
@@ -234,9 +234,9 @@ x_ref_multi = rng.multivariate_normal(np.zeros(5), np.eye(5), size=500)
 shift = np.array([0.3, -0.2, 0.0, 0.0, 0.4])
 x_test_multi = rng.multivariate_normal(shift, np.eye(5), size=300)
 
-cd_mmd = MMDDrift(x_ref_multi, p_val=0.05, kernel="rbf", n_permutations=200)
+cd_mmd = MMDDrift(x_ref_multi, p_val=0.05, backend="pytorch", n_permutations=200)  # kernel por defecto: GaussianRBF
 preds_mmd = cd_mmd.predict(x_test_multi, return_p_val=True, return_distance=True)</code></pre>
-<p>El detalle clave: el estimador insesgado del MMD cuadrado es costoso ($O(n^2 + m^2)$ por evaluacion) pero <code>alibi_detect</code> lo vectoriza en numpy. Con $n = 5000$ y <code>n_permutations=1000</code>, esperar ~2 segundos en una maquina moderna. Para reducir costo en streaming, usa <code>LSDDDrift</code> (Least Squares Density Difference), que escala sub-cuadraticamente.</p>
+<p>El detalle clave: el estimador insesgado del MMD cuadrado es costoso ($O(n^2 + m^2)$ por evaluacion) pero <code>alibi_detect</code> lo vectoriza en numpy. Con $n = 5000$ y <code>n_permutations=1000</code> el costo se nota (en CPU, de decenas de segundos a minutos; medilo en tu hardware). Para reducir costo en streaming, usa <code>LSDDDrift</code> (Least Squares Density Difference), que trabaja con un subconjunto de puntos como centros del kernel.</p>
 <h2>4. Implementacion Production-Ready: DriftMonitor</h2>
 <p>Aqui dejo el monitor que uso en produccion: tipado estricto, async-ready, serializable y desacoplado del backend de alertas.</p>
 <h3>4.1 Tipos y protocolos</h3>
@@ -331,9 +331,9 @@ class DriftMonitor:
         data = raw["data"]
         verdict = DriftVerdict(
             is_drift=bool(data["is_drift"]),
-            p_value=float(data["p_val"]),
+            p_value=float(np.min(data["p_val"])),
             threshold=float(data["threshold"]),
-            statistic=float(data["distance"]),
+            statistic=float(np.max(data["distance"])),
             detector_name=self._backend.name,
             elapsed_ms=elapsed_ms,
         )
@@ -356,13 +356,11 @@ class TabularDriftBackend:
         *,
         categorical_features: Sequence[int],
         p_val: float = 0.05,
-        n_permutations: int = 1000,
     ) -&gt; None:
         self._detector = TabularDrift(
             x_ref,
             p_val=p_val,
-            categorical_features=list(categorical_features),
-            n_permutations=n_permutations,
+            categories_per_feature={i: None for i in categorical_features},
         )
 
     def predict(self, x_test: FloatArray) -&gt; dict[str, Any]:
@@ -383,7 +381,6 @@ def build_tabular_monitor(
     backend = TabularDriftBackend(
         x_ref,
         categorical_features=categorical_indices,
-        n_permutations=1000,
     )
     monitor = DriftMonitor(
         backend=backend,  # type: ignore[arg-type]
@@ -410,7 +407,6 @@ features = ["edad", "ingreso_mensual", "antiguedad_laboral",
 X = df[features].to_numpy()
 
 x_ref, x_pool = train_test_split(X, test_size=0.7, stratify=df["default"], random_state=42)
-x_calibration, _ = train_test_split(x_pool, test_size=0.99, random_state=43)
 
 class LoggingAlertSink:
     def send(self, verdict: DriftVerdict, context: dict[str, Any]) -&gt; None:
@@ -422,7 +418,7 @@ class LoggingAlertSink:
         )
 
 monitor = build_tabular_monitor(
-    x_ref=x_calibration,
+    x_ref=x_ref,
     feature_names=features,
     categorical_indices=[],  # todas numericas
     alert_sink=LoggingAlertSink(),
@@ -431,7 +427,7 @@ monitor = build_tabular_monitor(
 
 verdict = monitor.check(x_pool[:500])
 # Si la macro cambio, verdict.is_drift == True con p &lt; 0.001
-# Verificacion numerica: D KS por feature vive en [0, 1], &gt; 0.1 ya es alto senal</code></pre>
+# Verificacion numerica: D KS por feature vive en [0, 1]; &gt; 0.1 es una senal alta (orden de magnitud orientativo)</code></pre>
 <h3>Caso 2 — Deteccion de fraude transaccional</h3>
 <p>Los patrones de fraude mutan rapido. Un detector MMD multivariado sobre los features pre-procesados captura derivas que el KS por feature no ve.</p>
 <pre><code class="language-python">from alibi_detect.cd import MMDDrift
@@ -441,16 +437,15 @@ x_test_fraud = df_stream_fraude[features_preproc].to_numpy()
 
 mmd = MMDDrift(
     x_ref_fraud,
-    backend="pytorch" if torch.cuda.is_available() else "sklearn",
-    p_val=0.01,  # mas estricto porque hay class imbalance
-    kernel="rbf",
+    backend="pytorch",
+    p_val=0.01,  # mas estricto para reducir falsas alarmas
     n_permutations=500,
 )
 preds = mmd.predict(x_test_fraud[:1000], return_p_val=True, return_distance=True)
-# Con shift real, MMD^2_hat ~ 0.05, p &lt; 0.001
-# Sin shift, MMD^2_hat ~ 1e-4, p ~ 0.4</code></pre>
+# Valores ilustrativos (no medidos): con shift real, MMD^2_hat &gt; 0 y p muy pequeno;
+# sin shift, MMD^2_hat ~ 0 (puede ser levemente negativo) y p sin patron (uniforme en [0, 1])</code></pre>
 <h3>Caso 3 — Recomendador textual con embeddings</h3>
-<p>Si tu modelo de recomendaciones opera sobre embeddings de descripcion de producto (512d), KS por feature es inutil: tienes 512 dimensiones. <code>LSDDDrift</code> (Least Squares Density Difference) escala sub-cuadraticamente.</p>
+<p>Si tu modelo de recomendaciones opera sobre embeddings de descripcion de producto (512d), KS por feature es inutil: tienes 512 dimensiones. <code>LSDDDrift</code> (Least Squares Density Difference) es bastante mas barato que el MMD completo.</p>
 <pre><code class="language-python">from alibi_detect.cd import LSDDDrift
 
 embeddings_ref = np.load("embeddings_jan.npy")  # (50000, 512)
@@ -466,10 +461,10 @@ preds = lsdd.predict(embeddings_now[:5000], return_p_val=True, return_distance=T
 x_ref_biased = rng.normal(0, 1, (500, 1))
 x_test_unbiased = rng.uniform(-3, 3, (500, 1))
 cd = KSDrift(x_ref_biased, p_val=0.05)
-print(cd.predict(x_test_unbiased)["data"]["is_drift"])  # True, pero no es drift real</code></pre>
+print(bool(cd.predict(x_test_unbiased)["data"]["is_drift"]))  # True, pero no es drift real</code></pre>
 <p><strong>Soluciones</strong>: (a) usa un <code>x_ref</code> mas grande y muestreado estratificado por los segmentos relevantes, (b) define un periodo de calibracion de al menos dos semanas para capturar estacionalidad, (c) separa drift global de drift por segmento con <code>ClassifierDrift</code> y predicciones del propio modelo.</p>
-<h3>Problema 2 — "Drift nunca dispara aunque el modelo se degrada"</h3>
-<p>Suele pasar con detectores configurados con <code>p_val=0.05</code> y <code>n_permutations=100</code> sobre <code>n_test=50000</code>. Con muestras grandes, cualquier desviacion minima es estadisticamente significativa aunque sea operacionalmente irrelevante. El otro extremo: <code>n_permutations=20</code> da p-valores tan ruidosos que necesitas drift masivo para detectar.</p>
+<h3>Problema 2 — "El drift no se correlaciona con la degradacion del modelo"</h3>
+<p>Hay dos causas tipicas. (1) Concept drift: cambia $P(Y \mid X)$ pero los features no, asi que un detector sobre $X$ nunca dispara aunque el modelo se degrade; necesitas monitorear labels o performance. (2) Muestras enormes (por ejemplo <code>n_test=50000</code>): cualquier desviacion minima es estadisticamente significativa aunque sea operacionalmente irrelevante, y el detector dispara sin que el modelo se degrade. El otro extremo con las permutaciones: <code>n_permutations=20</code> da p-valores tan ruidosos que necesitas drift masivo para detectar.</p>
 <p><strong>Soluciones</strong>: (a) usa <code>correction="bonferroni"</code> o <code>"fdr"</code> cuando testeas multiples features, (b) separa <code>is_drift</code> (estadistico) de la decision de alarma (negocio): define un <em>effect size</em> minimo (e.g., KS > 0.1) encima del p-value, (c) sube <code>n_permutations</code> a 1000+ en detectores donde el p-value es la palanca principal.</p>
 <h3>Problema 3 — "Las alertas son ruido porque el drift es esperado"</h3>
 <p>Si tu producto hace un push de marketing cada lunes que duplica el trafico sobre cierta cohorte, el lunes siempre va a haber drift y la alerta es inaccionable. <strong>Soluciones</strong>: (a) estratifica por cohorte antes del test, (b) programa ventanas de <em>blackout</em> donde el monitor se silencia, (c) usa <code>SpotTheDiffDrift</code> con un predictor auxiliar que controla por la covariable de marketing.</p>
@@ -477,7 +472,7 @@ print(cd.predict(x_test_unbiased)["data"]["is_drift"])  # True, pero no es drift
 <p><strong>Optimizacion 1 — Ventanas de referencia deslizantes vs. referencia fija</strong></p>
 <p>Mantener el <code>x_ref</code> fijo durante seis meses es la pesadilla clasica: tu detector aprende a ignorar cambios que ya se normalizaron. Pero mover la referencia cada dia te hace perder sensibilidad a drift lento (drift de un mes se vuelve invisible al promediarse con la ventana). El trade-off real: usa una ventana de referencia de tamano $W_{\text{ref}} = 4 \cdot W_{\text{test}}$ y rota semanalmente. Asi el drift se acumula en el test sin ser lavado por la referencia.</p>
 <p><strong>Optimizacion 2 — LSDDDrift sobre embeddings en lugar de KS por feature</strong></p>
-<p>Para embeddings de alta dimensionalidad, KS univariado por componente dispara el problema de las multiple comparisons: con 512 features y $\alpha = 0.05$ esperas 25.6 falsos positivos por test. LSDDDrift hace un test multivariado en una sola pasada, evitando la correccion por comparaciones multiples y reduciendo el costo a $O(n \cdot d)$ en lugar de $O(n^2 \cdot d)$ del MMD completo.</p>
+<p>Para embeddings de alta dimensionalidad, KS univariado por componente dispara el problema de las multiple comparisons: con 512 features y $\alpha = 0.05$ esperas 25.6 falsos positivos por test. LSDDDrift hace un test multivariado en una sola pasada, evitando la correccion por comparaciones multiples y y con un costo menor que el MMD completo, que es $O(n^2 \cdot d)$.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>El drift no se evita, se gestiona. La pregunta no es si tu modelo va a degradarse, sino cuanto tiempo va a pasar hasta que te des cuenta. Con lo de arriba te llevas:</p>
 <ul>

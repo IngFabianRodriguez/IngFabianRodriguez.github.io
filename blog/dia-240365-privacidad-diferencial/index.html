@@ -123,15 +123,15 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: Por que tu modelo sabe demasiado</h2>
-<p>Mira, si alguna vez entrenaste un modelo con datos de pacientes, transacciones o usuarios y pensaste "esto es sensible pero ya lo encripto en reposo", tengo una mala noticia: el cifrado no te salva. Un atacante con acceso a los pesos puede reconstruir caras, diagnosticos y numeros de cuenta con ataques de inversion de gradiente documentados desde 2018.</p>
-<p>El problema no es el almacenamiento. Es la informacion que se filtra por los parametros del modelo. Cada minibatch deja una huella debil en los gradientes; con suficientes consultas y suficiente ingenieria, alguien identifica cual registro fue parte del entrenamiento. El caso Netflix 2007 es el ejemplo canonico: un equipo de la UT Austin revinculo preferencias de votacion de "datos anonimizados" con perfiles publicos de IMDb, sin necesidad de romper un solo cifrado.</p>
+<p>Mira, si alguna vez entrenaste un modelo con datos de pacientes, transacciones o usuarios y pensaste "esto es sensible pero ya lo encripto en reposo", tengo una mala noticia: el cifrado no te salva. Un atacante con acceso a los pesos puede reconstruir caras, diagnosticos y numeros de cuenta con ataques de inversion de modelo (documentados desde 2015) y, cuando el atacante ve los gradientes y no solo los pesos finales, de inversion de gradiente (desde 2019).</p>
+<p>El problema no es el almacenamiento. Es la informacion que se filtra por los parametros del modelo. Cada minibatch deja una huella debil en los gradientes; con suficientes consultas y suficiente ingenieria, alguien identifica cual registro fue parte del entrenamiento. El caso Netflix Prize (datos liberados en 2006, ataque publicado en 2008) es el ejemplo canonico: un equipo de la UT Austin revinculo calificaciones de peliculas de "datos anonimizados" con perfiles publicos de IMDb, sin necesidad de romper un solo cifrado.</p>
 <p>Privacidad diferencial no es "encriptar" ni "anonimizar" en el sentido tradicional. Es una garantia matematica de que el modelo entero, publicando pesos o logits, no cambia su distribucion de output mas alla de un factor $e^\epsilon$ cuando agregas o quitas un solo registro del dataset. Si $\epsilon$ es pequeno, no hay forma algoritmica de saber si Juan Perez fue parte del entrenamiento. La garantia es composicional, auditable y sobreviviente a ataques futuros.</p>
 <p>En este articulo te voy a mostrar como materializar esa garantia en PyTorch con opacus, sin rezos. Nada de <code>PrivacyEngine.make_private</code> y bendiciones a ver si el epsilon cierra. Vamos a ver la matematica, el mecanismo interno, codigo production-grade, errores tipicos con su raiz, y dos optimizaciones que importan cuando entrenas sobre 5 millones de registros en una sola A100.</p>
 <h2>1. Que es Privacidad Diferencial? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
 <p>Imaginate una reunion de propiedad horizontal en Bogota. Son las 8pm de un domingo, hubo tamales y pasaron los chismes. Toca votar si se remodela la piscina o no. El administrador tiene que publicar el resultado para las actas, pero si publica "el apartamento 4B voto no", ese dueno se gana tres meses de miradas agresivas en el ascensor.</p>
 <p>Lo que hace la administracion responsable es publicar el resultado agregado ("74 votos a favor, 32 en contra") sin asociar voto con unidad. Pero eso no alcanza. Un vecino externo podria correlacionar la direccion del voto con cualquier otra filtracion: conversaciones en el ascensor, posts en Facebook, visitas del domingo. La garantia tiene que ser estadistica, no de buena fe.</p>
-<p>Aca entra privacidad diferencial: mete ruido calibrado de modo que, sin importar que datos auxiliares tenga el atacante, no pueda distinguir si una unidad voto o no voto (o, equivalentemente, si un registro fue usado en el entrenamiento o no). El mecanismo de ruido es determinista una vez calibrado: depende solo del presupuesto $\epsilon$ y la sensibilidad del mecanismo, no del secreto. Si el ruido esta bien calibrado, el atacante se queda con un "no se" estadistico igual de fuerte que cualquier inferencia posible.</p>
+<p>Aca entra privacidad diferencial: mete ruido calibrado de modo que, sin importar que datos auxiliares tenga el atacante, no pueda distinguir si una unidad voto o no voto (o, equivalentemente, si un registro fue usado en el entrenamiento o no). La escala del ruido queda fija una vez calibrada: depende solo del presupuesto $\epsilon$ y la sensibilidad del mecanismo, no del secreto. Si el ruido esta bien calibrado, el atacante se queda con un "no se" estadistico igual de fuerte que cualquier inferencia posible.</p>
 <h3>1.2 La matematica formal</h3>
 <p>Un mecanismo aleatorizado $M: \mathcal{D} \to \mathcal{R}$ cumple $(\epsilon, \delta)$-privacidad diferencial si para todo par de datasets $D, D'$ que difieren en exactamente un registro, y para todo subconjunto medible $S \subseteq \mathcal{R}$:</p>
 $$
@@ -141,7 +141,7 @@ $$
 <ul>
   <li>$\mathcal{D}$: espacio de datasets (universo de posibles historias clinicas, transacciones, lo que entrenes).</li>
   <li>$M(D)$: la salida del mecanismo sobre $D$. En nuestro caso, los parametros del modelo o una estadistica agregada.</li>
-  <li>$\epsilon$: presupuesto de privacidad. Mas pequeno, mas fuerte la garantia. Por debajo de 1.0 ya es una barrera seria; $\le 0.5$ es el estandar que pide la AI Act europea para categoria de alto riesgo.</li>
+  <li>$\epsilon$: presupuesto de privacidad. Mas pequeno, mas fuerte la garantia. Por debajo de 1.0 ya es una barrera seria; en la practica se reportan valores entre 1 y 10, y ninguna norma (incluida la AI Act europea) fija un $\epsilon$ obligatorio.</li>
   <li>$\delta$: termino de holgura que permite una probabilidad pequena de "falla" total de la garantia. Convencion usual: $\delta \le 1/|D|$.</li>
   <li>$D \sim D'$: datasets adyacentes (difieren en un registro). Es el experimento mental de "que pasaria si esta persona no estuviera?".</li>
 </ul>
@@ -153,7 +153,7 @@ $$
 $$
 D_\alpha(P \| Q) = \frac{1}{\alpha - 1} \log \mathbb{E}_{x \sim Q}\left[\left(\frac{P(x)}{Q(x)}\right)^\alpha\right]
 $$
-<p>Opacus usa RDP internamente porque la composicion en RDP es aditiva, mientras que en DP vanilla hay que aplicar un teorema de conversion que pierde precision. Al final del entrenamiento, RDP se convierte a $(\epsilon, \delta)$ para reportar el presupuesto gastado.</p>
+<p>Opacus incluye un accountant RDP porque la composicion en RDP es aditiva, mientras que en DP vanilla hay que aplicar un teorema de conversion que pierde precision. Al final del entrenamiento, RDP se convierte a $(\epsilon, \delta)$ para reportar el presupuesto gastado. Ojo: el accountant por defecto depende de la version (en las recientes es PRV); fija <code>PrivacyEngine(accountant="rdp")</code> si quieres RDP explicito.</p>
 <p><strong>Mecanismo Gaussiano</strong>: la forma canonica de responder consultas numericas con DP es agregar ruido Gaussiano calibrado a la sensibilidad del mecanismo. Para entrenar redes neuronales, lo que se protege es el gradiente:</p>
 $$
 \tilde{g} = \frac{1}{|B|}\left(\sum_{i \in B} \mathrm{clip}_{C}\left(\nabla L_i(\theta)\right) + \mathcal{N}(0, \sigma^2 C^2 I)\right)
@@ -190,9 +190,9 @@ $$
 <ol>
   <li><strong>GradSampleModule</strong>: reescribe <code>nn.Linear</code>, <code>nn.Conv2d</code>, <code>nn.LayerNorm</code> y unas cuantas capas recurrentes para que en el backward calculen el Jacobiano por muestra, no un gradiente agregado. Si tu modelo tiene una operacion no soportada, el wrapper falla con un error explicito antes de empezar.</li>
   <li><strong>DPOptimizer</strong>: envuelve el optimizador original (<code>SGD</code>, <code>Adam</code>, <code>AdamW</code> son los oficialmente soportados). Despues de calcular los gradientes per-sample, los clipea, suma, divide por el tamano del batch y suma ruido Gaussiano antes del <code>step()</code>.</li>
-  <li><strong>PrivacyEngine + RDPAccountant</strong>: es la API de alto nivel. Maneja la conversion de "quieres $(\epsilon, \delta) = (3.0, 10^{-5})$" al $\sigma$ correcto via busqueda binaria, y registra cada llamada a <code>step()</code> para saber cuanto presupuesto llevas gastado. Si te pasas del presupuesto, lanza una excepcion inmediatamente.</li>
+  <li><strong>PrivacyEngine + RDPAccountant</strong>: es la API de alto nivel. Maneja la conversion de "quieres $(\epsilon, \delta) = (3.0, 10^{-5})$" al $\sigma$ correcto via busqueda binaria, y registra cada llamada a <code>step()</code> para saber cuanto presupuesto llevas gastado. Ojo: Opacus no lanza excepcion si entrenas mas epocas de las declaradas; el epsilon real supera el objetivo en silencio, asi que verificalo tu (ver <code>assert_privacy_budget</code>).</li>
 </ol>
-<p>Punto clave: opacus exige sample-rate (fraccion de datos por batch). Si entrenas con <code>DataLoader(batch_size=64)</code> sobre un dataset de $10^5$ registros, tu sample_rate es $6.4 \times 10^{-4}$. Este parametro entra directo en el calculo del $\sigma$: a sample_rates mas pequenos, se necesita mas ruido para la misma garantia.</p>
+<p>Punto clave: opacus exige sample-rate (fraccion de datos por batch). Si entrenas con <code>DataLoader(batch_size=64)</code> sobre un dataset de $10^5$ registros, tu sample_rate es $6.4 \times 10^{-4}$. Este parametro entra directo en el calculo del $\sigma$: a sample_rates mas pequenos, hace falta menos ruido por paso para la misma garantia (amplificacion por submuestreo), aunque das mas pasos por epoca.</p>
 <h2>3. opacus: Uso Directo y Casos de Control Fino</h2>
 <p>El caso directo:</p>
 <pre><code class="language-python">from opacus import PrivacyEngine
@@ -217,10 +217,10 @@ for x, y in dataloader:
 print(f"epsilon gastado = {engine.get_epsilon(delta=1e-5):.3f}")</code></pre>
 <p>Variantes de control fino:</p>
 <ul>
-  <li><code>make_private(noise_multiplier=sigma)</code> vs <code>make_private_with_epsilon(...)</code>: si ya conoces tu $\sigma$ (por ejemplo, viniste de una busqueda en grid o de un accountant externo), usa <code>make_private</code> con <code>noise_multiplier=sigma</code> explicito. Esto garantiza reproducibilidad bit-exact entre versiones de opacus.</li>
-  <li><strong>Ghost clipping</strong>: cuando la memoria es problema (ResNet-50 sobre batchsize 1024 en una sola GPU), el muestreo per-sample explota memoria. Activa ghost clipping pasando <code>make_private_with_epsilon(..., poisson_sampling=True)</code> y dejando que <code>BatchMemoryManager</code> haga degradacion de batch (ver seccion 4).</li>
+  <li><code>make_private(noise_multiplier=sigma)</code> vs <code>make_private_with_epsilon(...)</code>: si ya conoces tu $\sigma$ (por ejemplo, viniste de una busqueda en grid o de un accountant externo), usa <code>make_private</code> con <code>noise_multiplier=sigma</code> explicito. Esto fija el ruido de forma explicita en tu pipeline (la reproducibilidad bit-exact entre versiones de opacus no esta garantizada).</li>
+  <li><strong>Memoria</strong>: cuando la memoria es problema (ResNet-50 sobre batchsize 1024 en una sola GPU), el muestreo per-sample explota memoria. Hay dos palancas: <code>BatchMemoryManager</code>, que parte el batch logico en batches fisicos mas chicos (ver seccion 4), y <strong>ghost clipping</strong> (<code>grad_sample_mode="ghost"</code> en Opacus 1.5+), que evita materializar los gradientes per-sample.</li>
   <li><strong>Mixto frozen/unfrozen</strong> (LoRA + DP): para fine-tuning con la mayoria de parametros congelados sigue funcionando; pasa el <code>optimizer</code> solo sobre los parametros entrenables (<code>requires_grad=True</code>) y opacus respeta el resto.</li>
-  <li><strong>Poisson vs uniform sampling</strong>: en produccion casi siempre queres <code>poisson_sampling=True</code>. La alternativa corta los batches al borde del dataset y rompe la composicion RDP final.</li>
+  <li><strong>Poisson vs uniform sampling</strong>: en produccion casi siempre queres <code>poisson_sampling=True</code>. La alternativa (batches de tamano fijo con shuffle) no cumple los supuestos del analisis por submuestreo de Poisson, y el epsilon reportado deja de ser valido.</li>
 </ul>
 <h2>4. Implementacion Production-Ready: DPTrainer</h2>
 <h3>4.1 Tipos y protocolos</h3>
@@ -447,6 +447,7 @@ class ResNetClassifier(nn.Module):
             "resnet50",
             pretrained=True,
         )
+        self.backbone.fc = nn.Identity()  # devuelve 2048 features, no los 1000 logits de ImageNet
         self.head = nn.Linear(2048, n_classes)
 
     def forward(self, x: torch.Tensor) -&gt; torch.Tensor:
@@ -454,6 +455,10 @@ class ResNetClassifier(nn.Module):
 
 
 model = ResNetClassifier(n_classes=5)
+# BatchNorm mezcla muestras del batch y rompe el gradiente per-sample: Opacus la rechaza.
+# ModuleValidator.fix la reemplaza por GroupNorm (los pesos de BN preentrenados no se conservan).
+from opacus.validators import ModuleValidator
+model = ModuleValidator.fix(model)
 optimizer = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
 loader = ...  # batch_size=512 rompe el gradiente per-sample en 40GB
 cfg = DPConfig(
@@ -485,7 +490,7 @@ sigma = resolve_sigma(
     epochs=epochs,
 )
 
-engine = PrivacyEngine()
+engine = PrivacyEngine(accountant="rdp")  # coherente con resolve_sigma y con el audit
 model, optimizer, loader = engine.make_private(
     module=model,
     optimizer=optimizer,
@@ -504,38 +509,38 @@ persist_audit_trail(
     target_delta=1e-5,
     accountant_class_name="RDPAccountant",
 )</code></pre>
-<p>La razon: <code>make_private_with_epsilon</code> corre una busqueda binaria que puede dar decimales ligeramente distintos entre versiones de opacus. Si actualizas a 1.6, tu $\epsilon$ reportado puede variar en 0.02. Con $\sigma$ fijo, el $\epsilon$ es estable modulo la conversion $\text{RDP} \to \text{DP}$.</p>
+<p>La razon: <code>make_private_with_epsilon</code> corre una busqueda binaria que puede dar decimales ligeramente distintos entre versiones de opacus. Si actualizas de version, tu $\epsilon$ reportado puede variar ligeramente. Con $\sigma$ fijo, el $\epsilon$ es estable modulo la conversion $\text{RDP} \to \text{DP}$.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>6.1 <code>NotImplementedError: grad_sample not implemented for X</code></h3>
 <p>Opacus 1.5 no cubre todas las capas. Si tu modelo incluye <code>nn.MultiheadAttention</code> con opciones atipicas, una celda recurrente con pesos compartidos, o una capa custom sin GradSample, el wrapper falla con un mensaje claro pero no trivial.</p>
 <p><strong>Deteccion</strong>: el stack trace apunta a <code>GradSampleModule.__init__</code> con <code>NotImplementedError</code>.</p>
 <p><strong>Soluciones</strong> en orden de complejidad:</p>
 <ol>
-  <li>Reemplazar la capa no soportada por una equivalente soportada. En el caso de <code>nn.MultiheadAttention</code> problematico, apilalo como <code>nn.Linear</code> + <code>torch.nn.functional.scaled_dot_product_attention</code> por separado, manteniendo la dimensionalidad de salida.</li>
+  <li>Reemplazar la capa no soportada por una equivalente soportada. Para <code>nn.MultiheadAttention</code> usa <code>opacus.layers.DPMultiheadAttention</code> (o <code>ModuleValidator.fix(model)</code>, que tambien reemplaza BatchNorm por GroupNorm); si no alcanza, apilalo como <code>nn.Linear</code> + <code>torch.nn.functional.scaled_dot_product_attention</code> por separado, manteniendo la dimensionalidad de salida.</li>
   <li>Marcar el sub-bloque problematico como frozen: pone <code>requires_grad=False</code> en sus parametros. Opacus respeta eso y no calcula gradiente per-sample para esos pesos.</li>
-  <li>Escribir tu propio <code>GradSampleModule</code> heredando de la clase base. Hay un protocolo estable: debes registrar forward/backward hooks que produzcan un tensor con primera dimension igual al batch size.</li>
+  <li>Registrar un grad sampler propio con <code>@register_grad_sampler(MiCapa)</code>: una funcion que reciba la capa, las activaciones y los gradientes de salida y devuelva el gradiente por muestra (primera dimension igual al batch size).</li>
 </ol>
-<h3>6.2 <code>PrivacyEngineNotEnabledError</code> despues de N epocas</h3>
-<p>Significa que tu $\sigma$ configurado gastaria mas de $\epsilon$ permitido si continuaras. Esto NO es un bug del trainer. Es una proteccion matematica, no negociable: si la ignoras, tu modelo deja de cumplir la garantia que prometiste.</p>
-<p><strong>Deteccion numerica</strong>: si tu <code>target_epsilon=3.0</code> y <code>get_epsilon</code> retorna <code>3.05</code> en epoch 5, el motor rechaza entrenar la epoch 6.</p>
+<h3>6.2 El epsilon gastado supera el objetivo despues de N epocas</h3>
+<p>Significa que entrenaste mas pasos de los que tu $\sigma$ soportaba para el $\epsilon$ objetivo. Opacus no lanza excepcion ni detiene el entrenamiento: sigue acumulando $\epsilon$. Esto NO es un bug del trainer; es un limite matematico no negociable: si lo ignoras, tu modelo deja de cumplir la garantia que prometiste, asi que tienes que vigilarlo tu (ver <code>assert_privacy_budget</code>).</p>
+<p><strong>Deteccion numerica</strong>: si tu <code>target_epsilon=3.0</code> y <code>get_epsilon</code> retorna <code>3.05</code> en epoch 5, ya te pasaste: Opacus no lo impide, asi que detén el entrenamiento tu antes de la epoch 6 (por ejemplo, con <code>assert_privacy_budget</code> al final de cada epoca).</p>
 <p><strong>Soluciones</strong>:</p>
 <ol>
   <li>Bajar <code>epochs</code> o <code>sample_rate</code>. Subir <code>target_epsilon</code> degrada la garantia formal, no es gratis.</li>
   <li>Ajustar $\sigma$ hacia arriba manualmente y recalibras mejor contra el <code>RDPAccountant</code>.</li>
-  <li>Cambiar a <code>PRVAccountant</code> en lugar de RDP. PRV (Privacy Loss Random Variables) compone mas preciso y normalmente da 10-15% mas margen.</li>
+  <li>Cambiar a accountant PRV en lugar de RDP: <code>PrivacyEngine(accountant="prv")</code>. PRV (Privacy Loss Random Variables) compone con mas precision y suele reportar un epsilon algo menor para el mismo $\sigma$.</li>
 </ol>
-<pre><code class="language-python">from opacus.accountants import PRVAccountant
-from opacus import PrivacyEngine
+<pre><code class="language-python">from opacus import PrivacyEngine
 
-engine = PrivacyEngine()
-# ... make_private ...
-engine.accountant = PRVAccountant()  # mas headroom, conversion final distinta</code></pre>
+# El accountant se elige al crear el engine; asignarlo despues de make_private
+# no sirve (el optimizer ya quedo enganchado al accountant anterior).
+engine = PrivacyEngine(accountant="prv")  # mas headroom, conversion final distinta
+# ... make_private ...</code></pre>
 <h3>6.3 Los gradientes explotan despues de activar DP</h3>
 <p>Te suena raro pero pasa: el clipping a $C$ cambia la dinamica de optimizacion. Si tu modelo no convergia bien antes con el learning rate por defecto, no va a converger mejor con DP. El ruido Gaussiano es un regularizador natural pero no magico, parce.</p>
 <p><strong>Deteccion</strong>: curva de loss plana o divergente en las primeras 1000 iteraciones. La norma del gradiente por muestra pasa el $C$ en mas de 30% de los samples.</p>
 <p><strong>Soluciones</strong>:</p>
 <ol>
-  <li>Bajar lr 3-5x. Regla de pulgar: $\text{lr}_{dp} \approx \text{lr}_{std} / 5$.</li>
+  <li>Barrer el lr: con ruido alto suele hacer falta bajarlo 3-5x; si el clipping satura casi todas las muestras, a veces hace falta subirlo. No hay regla universal ($\text{lr}_{dp} \approx \text{lr}_{std} / 5$ es solo un punto de partida).</li>
   <li>Inicializar el modelo mas conservadoramente (Xavier con <code>gain=0.5</code>).</li>
   <li>Subir $C$ solo si verificas que la norma tipica por muestra es > $C$; si no, el clipping no satura y subirlo te hace perder senal por unidad de ruido.</li>
   <li>Warmup corto (200-500 steps) antes de activar el ruido.</li>
@@ -546,10 +551,8 @@ engine.accountant = PRVAccountant()  # mas headroom, conversion final distinta</
 <p><strong>Solucion</strong>: publicar TODOS los parametros del accountant. La composicion exacta importa:</p>
 <pre><code class="language-python">import json
 from opacus import PrivacyEngine
-from opacus.accountants import RDPAccountant
 
-engine = PrivacyEngine()
-engine.accountant = RDPAccountant()
+engine = PrivacyEngine(accountant="rdp")  # el accountant se fija al crear el engine
 # ... make_private ...
 
 # Auditoria: serializar parametros del run completo
@@ -563,14 +566,17 @@ audit = {
 }
 with open("dp_audit.json", "w", encoding="utf-8") as fp:
     json.dump(audit, fp, indent=2)</code></pre>
-<p>Si el revisor usa <code>GDPAccountant</code> (Gaussian Differential Privacy) los numeros cambian por la forma en que se "convierte" RDP a DP final. Documenta esto en el paper y en los artefactos.</p>
+<p>Si el revisor usa <code>GaussianAccountant</code> (<code>accountant="gdp"</code>, Gaussian Differential Privacy) los numeros cambian por la forma en que se "convierte" RDP a DP final. Documenta esto en el paper y en los artefactos.</p>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>7.1 Ghost Clipping: cuando el OOM te frena</h3>
-<p>En GPUs con memoria limitada, calcular el gradiente per-sample completo (un tensor de $[B \times d]$) rompe tu batch size. Ghost clipping [McMahan et al., 2018; implementacion practica por Li et al., 2023] clipea los gradientes en streaming sin materializar el tensor completo:</p>
+<p>En GPUs con memoria limitada, calcular el gradiente per-sample completo (un tensor de $[B \times d]$) rompe tu batch size. Ghost clipping [Goodfellow, 2015; Lee y Kifer, 2020; Li et al., 2022] calcula las normas de los gradientes por muestra sin materializar el tensor completo:</p>
 <pre><code class="language-python">from opacus import PrivacyEngine
 from opacus.utils.batch_memory_manager import BatchMemoryManager
 
-# La forma mas estable hoy: degradar el batch logico con BatchMemoryManager
+import torch.nn as nn
+
+# Ghost clipping (Opacus 1.5+): no materializa el gradiente per-sample completo.
+# Necesita el criterion y soporta un subconjunto de capas (Linear, Embedding, LayerNorm...).
 engine = PrivacyEngine()
 model, optimizer, loader = engine.make_private_with_epsilon(
     module=model,
@@ -580,22 +586,22 @@ model, optimizer, loader = engine.make_private_with_epsilon(
     target_epsilon=3.0,
     target_delta=1e-5,
     max_grad_norm=1.0,
+    criterion=nn.CrossEntropyLoss(),
+    grad_sample_mode="ghost",
 )
 
-# En el loop, BatchMemoryManager trocea el batch logico en
+# Complemento: BatchMemoryManager (seccion 4.2). En el loop, BatchMemoryManager trocea el batch logico en
 # sub-batches de tamano &lt;= max_physical_batch_size antes del forward.
 # El ruido se escala correctamente porque opacus ve el batch logico.</code></pre>
-<p><strong>Tradeoff</strong>: 5-10% de overhead de tiempo por iteracion a cambio de bajar el consumo de memoria en hasta ~16x para ResNet-50. Si tu problema es tiempo, no lo actives; si es memoria, no tienes eleccion.</p>
+<p><strong>Tradeoff</strong>: algo de overhead de tiempo por iteracion a cambio de bajar el consumo de memoria (cuanto, depende del modelo: mide con tu arquitectura). Si tu problema es tiempo, no lo actives; si es memoria, no tienes eleccion.</p>
 <h3>7.2 Componer con PRV en lugar de RDP</h3>
-<p>RDP es la cota clasica. PRV (Privacy Loss Random Variables) usa Gaussian Differential Privacy internamente y mejora la composicion en entrenamientos largos. En la practica obtenes +10-25% de margen en $\epsilon$:</p>
-<pre><code class="language-python">from opacus.accountants import PRVAccountant
-from opacus import PrivacyEngine
+<p>RDP es la cota clasica. PRV (Privacy Loss Random Variables, Gopi et al., 2021) compone numericamente la distribucion de la perdida de privacidad (via FFT) y suele dar un $\epsilon$ menor en entrenamientos largos para el mismo $\sigma$:</p>
+<pre><code class="language-python">from opacus import PrivacyEngine
 
-engine = PrivacyEngine()
-# ... make_private ...
-engine.accountant = PRVAccountant()</code></pre>
-<p><strong>Tradeoff</strong>: PRV es 1.5-2x mas lento en la composicion por step. Para entrenamientos cortos (<1k steps) no se nota. Para largos (>10k), el ahorro en $\sigma$ reduce el ruido util. Hagale pues, midelo en tu pipeline y decide segun tiempos.</p>
-<p>En mi corrida con ResNet-50 sobre 5M imagenes y 50 epochs, PRV ahorro 0.4 unidades de $\epsilon$ contra RDP con el mismo $\sigma$. Esa diferencia es la frontera entre publicable y no en AI Act categoria alta.</p>
+engine = PrivacyEngine(accountant="prv")
+# ... make_private ...</code></pre>
+<p><strong>Tradeoff</strong>: PRV es mas lento en la contabilidad. Para entrenamientos cortos (&lt;1k steps) no se nota. Para largos (&gt;10k), el $\sigma$ menor que permite reduce el ruido. Hagale pues, midelo en tu pipeline y decide segun tiempos.</p>
+<p>Con el mismo $\sigma$, PRV suele reportar un $\epsilon$ menor que RDP, y la diferencia crece con el numero de pasos: midela en tu configuracion con ambos accountants. Ninguna norma (incluida la AI Act) fija un $\epsilon$ umbral, asi que la ventaja es margen de utilidad, no cumplimiento automatico.</p>
 <h2>Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Cinco puntos para que no se te olvide lo que importa:</p>
 <ul>
@@ -603,16 +609,16 @@ engine.accountant = PRVAccountant()</code></pre>
   <li><strong>Clipea antes de sumar.</strong> El orden importa: ruido despues del clipping por muestra garantiza que la sensibilidad $L_2$ maxima sea $C$ (no depende de outliers).</li>
   <li>Fijar $\sigma$ manualmente para auditoria. <code>make_private_with_epsilon</code> corre una busqueda binaria opaca; para reproducibilidad regulatoria, usa <code>make_private(noise_multiplier=...)</code> y guarda el valor.</li>
   <li><strong>Poisson sampling obligatorio.</strong> Si tu batch composition cambia entre epocas, la composicion RDP se rompe silenciosamente. Validalo con una assertion al final del <code>fit()</code>.</li>
-  <li>Ghost clipping cuando hay OOM. Si no puedes batchear al tamano objetivo, activalo y bajale al <code>physical_batch_size</code>.</li>
+  <li>Ghost clipping o <code>BatchMemoryManager</code> cuando hay OOM. Si no puedes batchear al tamano objetivo, bajale al <code>max_physical_batch_size</code>.</li>
 </ul>
 <p>Mini-checklist antes de entrenar:</p>
 <ol>
   <li>$\delta \le 1/|D|$. Si $|D| = 10^5$, $\delta = 10^{-5}$ es justo el limite; $\delta = 10^{-6}$ es mas seguro.</li>
-  <li>$\epsilon \le 8$ para "estandar" (US Census, releases academicos); $\le 1$ para "fuerte" (AI Act EU, salud).</li>
-  <li>$C$ como percentil 90-95 de la norma del gradiente por muestra sin clipping. Si lo pones al max, diluyes privacidad por unidad de ruido.</li>
+  <li>$\epsilon \le 8$-$10$ es un rango habitual en la literatura de DP-SGD; $\le 1$ se considera garantia fuerte. Ninguna norma (AI Act incluida) fija un $\epsilon$ obligatorio: documenta el tuyo.</li>
+  <li>$C$ como percentil 90-95 de la norma del gradiente por muestra sin clipping. Si lo pones al max, diluyes la senal por unidad de ruido.</li>
   <li>Compara dos corridas con <code>seed</code> distintos: el delta de $\epsilon$ no debe pasar 0.05.</li>
 </ol>
-<p>Al final, lo que separa un modelo "compliant" de uno "no vulnerable" no es el cifrado ni la firma digital. Es la garantia de que un atacante, con cualquier cantidad de computo y datos auxiliares, no podra saber si Juan Perez fue parte del entrenamiento. Esa garantia la construye epsilon, y epsilon lo construye el ruido calibrado que opacus te permite invocar sin escribir la matematica de cero.</p>
+<p>Al final, lo que separa un modelo "compliant" de uno "no vulnerable" no es el cifrado ni la firma digital. Es la garantia de que un atacante, con cualquier cantidad de computo y datos auxiliares, no podra mejorar, mas alla de lo que permite epsilon, su certeza de si Juan Perez fue parte del entrenamiento. Esa garantia la construye epsilon, y epsilon lo construye el ruido calibrado que opacus te permite invocar sin escribir la matematica de cero.</p>
 <p>Cuando hay datos sensibles de por medio, no hay fiesta sin epsilon. 🛡️</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">

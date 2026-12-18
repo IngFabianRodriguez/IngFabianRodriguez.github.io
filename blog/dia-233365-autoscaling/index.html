@@ -141,7 +141,7 @@ $$R_{desired} = \left\lceil R_{current} \cdot \frac{M_{current}}{M_{target}} \ri
   <li>$M_{target}$: valor objetivo por réplica, configurado en el <code>ScaledObject</code> como <code>threshold</code> o <code>lagThreshold</code>.</li>
   <li>$\left\lceil \cdot \right\rceil$: función techo (redondeo hacia arriba al entero más cercano). Se usa porque no puedes tener 3.7 pods.</li>
 </ul>
-<p>El HPA nativo opera con un ratio: si la métrica se duplicó, duplica réplicas. KEDA añade un cambio sutil pero crítico: permite que $M_{target}$ sea <strong>derivado de una fuente de eventos externa</strong> en vez de una métrica Prometheus. Para un consumer Kafka, la fórmula más usada es:</p>
+<p>El HPA nativo opera con un ratio: si la métrica se duplicó, duplica réplicas. KEDA añade un cambio sutil pero crítico: permite que $M_{current}$ venga de <strong>una fuente de eventos externa</strong> (lag, profundidad de cola) en vez de CPU o memoria. Para un consumer Kafka, la fórmula más usada es:</p>
 $$R_{desired} = \text{clamp}\left(R_{min}, R_{max}, \left\lceil \frac{L_{queue}}{T_{lagPerReplica}} \right\rceil\right)$$
 <p>Donde:</p>
 <ul>
@@ -149,14 +149,14 @@ $$R_{desired} = \text{clamp}\left(R_{min}, R_{max}, \left\lceil \frac{L_{queue}}
   <li>$T_{lagPerReplica}$: lag objetivo por réplica, definido como <code>lagThreshold</code> en el YAML del trigger.</li>
   <li>$\text{clamp}(a, b, x)$: restringe $x$ al rango cerrado $[a, b]$ para que el resultado respete <code>minReplicaCount</code> y <code>maxReplicaCount</code>.</li>
 </ul>
-<p>Para prevenir oscilación (encender 10 pods y apagarlos 30 segundos después), KEDA introduce periodos de gracia temporales:</p>
+<p>Para prevenir oscilación (encender 10 pods y apagarlos 30 segundos después), el HPA que KEDA genera aplica ventanas de estabilización:</p>
 $$R_{desired}(t) = \begin{cases} R_{desired}^{HPA}(t) & \text{si } t - t_{last\_change} > t_{cooldown} \\ R_{current} & \text{en otro caso} \end{cases}$$
-<p>Donde $t$ es el instante actual, $t_{last\_change}$ es el momento del último cambio de réplicas, y $t_{cooldown}$ es el <code>cooldownPeriod</code> configurado (default 30s para escalar a 0, 300s para escalar hacia arriba). Si todavía no ha pasado el cooldown desde el último cambio, KEDA mantiene $R_{current}$. Esto último es lo que evita el <strong>thrashing</strong>, ese baile de pods que aparecen y desaparecen porque la métrica oscila alrededor del umbral.</p>
+<p>Donde $t$ es el instante actual, $t_{last\_change}$ es el momento del último cambio de réplicas, y $t_{cooldown}$ es la ventana de estabilización (<code>stabilizationWindowSeconds</code>: 300s por defecto al bajar, 0s al subir). Si todavía no ha pasado esa ventana desde el último cambio, se mantiene $R_{current}$. No confundas esto con el <code>cooldownPeriod</code> de KEDA (default 300s), que solo aplica al bajar de 1 réplica a 0. Esto último es lo que evita el <strong>thrashing</strong>, ese baile de pods que aparecen y desaparecen porque la métrica oscila alrededor del umbral.</p>
 <h2>2. Cómo KEDA resuelve esto por vos</h2>
 <p>KEDA se compone de tres piezas:</p>
 <ol>
   <li><strong>Operator</strong>: un Deployment que mira los <code>ScaledObject</code> y <code>TriggerAuthentication</code> en el cluster, evalúa la métrica y calcula réplicas.</li>
-  <li><strong>Metrics Server</strong>: registra las métricas externas (lag de Kafka, profundidad de SQS, queries PromQL) en el API estándar de <code>metrics.k8s.io</code> para que el HPA las pueda consumir.</li>
+  <li><strong>Metrics Server</strong>: registra las métricas externas (lag de Kafka, profundidad de SQS, queries PromQL) en el API estándar de <code>external.metrics.k8s.io</code> para que el HPA las pueda consumir.</li>
   <li><strong>Admission Webhooks</strong>: validan los <code>ScaledObject</code> al crearlos, rechazando configuraciones inválidas antes de que lleguen al cluster.</li>
 </ol>
 <p>El flujo operacional es:</p>
@@ -173,7 +173,7 @@ helm install keda kedacore/keda \
   --create-namespace \
   --set prometheus.metricsServer.enabled=true</code></pre>
 <p>Eso despliega <code>keda-operator</code>, <code>keda-admission-webhooks</code>, <code>keda-metrics-apiserver</code> y expone métricas Prometheus. La verificación de salud:</p>
-<pre><code class="language-bash">kubectl get pods -n keda -l app.kubernetes.io/name=keda
+<pre><code class="language-bash">kubectl get pods -n keda
 # NAME                                              READY   STATUS    RESTARTS
 # keda-operator-7d8f9c6b5-x2k4p                     1/1     Running   0
 # keda-admission-webhooks-5c9b7d8f-9k2m            1/1     Running   0
@@ -209,11 +209,10 @@ spec:
       queueName: orders
       mode: QueueLength
       value: "50"
-      host: rabbitmq.prod.svc.cluster.local
       protocol: amqp
     authenticationRef:
       name: rabbitmq-auth</code></pre>
-<p>El bloque <code>advanced.horizontalPodAutoscalerConfig.behavior</code> es lo que te separa de un HPA básico. Defines <strong>ventanas de estabilización</strong> (no bajar antes de 5 minutos aunque la métrica diga que sí) y <strong>políticas de subida agresiva</strong> (duplicar réplicas cada 30s si el lag crece). Esto es control fino y es donde la mayoría falla por no tocarlo — el HPA por defecto con <code>behavior: {}</code> es conservador hasta el punto de ser inútil bajo picos.</p>
+<p>El bloque <code>advanced.horizontalPodAutoscalerConfig.behavior</code> es lo que te separa de un HPA básico. Defines <strong>ventanas de estabilización</strong> (no bajar antes de 5 minutos aunque la métrica diga que sí) y <strong>políticas de subida agresiva</strong> (duplicar réplicas cada 30s si el lag crece). Esto es control fino y es donde la mayoría falla por no tocarlo — el <code>behavior</code> por defecto del HPA no conoce tu patrón de carga (al bajar espera 300s, al subir no tiene estabilización) y conviene fijarlo a tu perfil de picos.</p>
 <h2>4. Implementación Production-Ready: Sistema de Procesamiento de Eventos</h2>
 <h3>4.1 Tipos y protocolos</h3>
 <p>KEDA soporta más de 60 scalers built-in. Los que vas a usar en 90% de los casos reales:</p>
@@ -289,8 +288,8 @@ spec:
     name: rabbitmq-credentials
     key: password</code></pre>
 <h3>4.2 El motor principal</h3>
-<p>Para un sistema multi-fuente (eventos Kafka + métricas Prometheus de profundidad de base de datos como fallback), defines varios <code>ScaledObject</code> independientes, uno por fuente. Ejemplo de un sistema que procesa órdenes de e-commerce:</p>
-<pre><code class="language-yaml"># ScaledObject 1: escalado por lag de Kafka
+<p>Para un sistema multi-fuente (eventos Kafka + métricas Prometheus de profundidad de base de datos como fallback), defines un solo <code>ScaledObject</code> con un trigger por fuente (KEDA rechaza dos <code>ScaledObject</code> sobre el mismo Deployment; con varios triggers el HPA escala al mayor número de réplicas que pida cualquiera). Ejemplo de un sistema que procesa órdenes de e-commerce:</p>
+<pre><code class="language-yaml"># Un solo ScaledObject, dos triggers: lag de Kafka y profundidad de tabla
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
 metadata:
@@ -317,21 +316,7 @@ spec:
       offsetResetPolicy: latest
     authenticationRef:
       name: kafka-auth
----
-# ScaledObject 2: escalado por profundidad de tabla de fallback
-apiVersion: keda.sh/v1alpha1
-kind: ScaledObject
-metadata:
-  name: orders-consumer-db
-  namespace: production
-spec:
-  scaleTargetRef:
-    name: orders-consumer
-  pollingInterval: 30
-  cooldownPeriod: 120
-  minReplicaCount: 3
-  maxReplicaCount: 100
-  triggers:
+  # Segundo trigger: profundidad de tabla de fallback
   - type: prometheus
     metadata:
       serverAddress: http://prometheus.monitoring.svc.cluster.local:9090
@@ -401,7 +386,7 @@ def validate_scaled_object(file_path: Path) -&gt; list[str]:
     if cooldown &lt; polling * 2:
         errors.append(
             f"cooldownPeriod ({cooldown}s) &lt; 2 * pollingInterval ({polling}s): "
-            f"posible thrashing"
+            f"posible flapping al escalar a/desde 0"
         )
 
     fallback = spec.get("fallback")
@@ -492,7 +477,7 @@ spec:
               cpu: "4"
               memory: "8Gi"
         restartPolicy: Never
-        backoffLimit: 2
+    backoffLimit: 2
   pollingInterval: 30
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 2
@@ -504,7 +489,7 @@ spec:
       start: 0 2 * * *
       end: 0 5 * * *
       desiredReplicas: "4"</code></pre>
-<p>Si el reconciliador tarda más de 3 horas y aún hay trabajo, <code>maxReplicaCount: 20</code> permite escalar horizontalmente dentro de la ventana. Después de las 05:00, KEDA mata los pods aunque no hayan terminado, por eso el job debe ser <strong>idempotente</strong> (re-ejecutable sin corromper estado).</p>
+<p>El trigger cron fija <code>desiredReplicas: 4</code> mientras dure la ventana 02:00-05:00 (<code>maxReplicaCount: 20</code> es solo el tope). Después de las 05:00 KEDA deja de crear Jobs nuevos; igual, el job debe ser <strong>idempotente</strong> (re-ejecutable sin corromper estado) porque un reintento o una nueva ejecución no puede duplicar conciliaciones.</p>
 <h3>Caso 3: Scaling por métrica Prometheus custom</h3>
 <p>Tienes un sistema que procesa documentos PDF, y la métrica que quieres usar es "documentos encolados en la base de datos", no CPU:</p>
 <pre><code class="language-yaml">apiVersion: keda.sh/v1alpha1
@@ -532,7 +517,7 @@ spec:
       activationThreshold: "10"
     authenticationRef:
       name: prometheus-basic-auth</code></pre>
-<p><strong>Verificación numérica</strong>: si la query devuelve 850 documentos pendientes y <code>threshold=50</code>, entonces $R_{desired} = \left\lceil \frac{850}{50} \right\rceil = 17$. Si <code>activationThreshold=10</code> y la query devuelve 5 (por debajo del umbral de activación), KEDA baja a <code>idleReplicaCount: 0</code> aunque <code>minReplicaCount: 2</code> esté definido. La activación tiene prioridad sobre el mínimo.</p>
+<p><strong>Verificación numérica</strong>: si la query devuelve 850 documentos pendientes y <code>threshold=50</code>, entonces $R_{desired} = \left\lceil \frac{850}{50} \right\rceil = 17$. Si <code>activationThreshold=10</code> y la query devuelve 5 (por debajo del umbral de activación), KEDA considera el scaler inactivo: el Deployment baja a <code>idleReplicaCount</code> si lo defines (debe ser menor que <code>minReplicaCount</code>) y, como aquí no existe, se queda en <code>minReplicaCount: 2</code>. Para llegar a 0 necesitas <code>idleReplicaCount: 0</code>.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: Los pods no escalan hacia arriba</h3>
 <p><strong>Síntoma</strong>: el lag de Kafka llega a 10.000 mensajes y los pods se quedan en <code>minReplicaCount</code>. Revisa el HPA que KEDA creó automáticamente:</p>
@@ -542,26 +527,26 @@ spec:
 <p>El <code>TARGETS</code> muestra <code>8500/200</code>. El target es <code>lagThreshold: 200</code>, así que la fórmula debería dar $R = \left\lceil \frac{8500}{200} \right\rceil = 43$. Pero <code>REPLICAS</code> sigue en 3. Probablemente el <code>behavior.scaleUp</code> está forzando una rampa lenta o el HPA tiene <code>currentMetrics</code> desactualizado. Verifica:</p>
 <pre><code class="language-bash">kubectl describe hpa keda-hpa-orders-consumer-kafka -n production
 # Events:
-#   ... AbleToScale: False, reason: ReadyTimeout
-#   ... last read of metrics was 4m32s ago</code></pre>
-<p><strong>Causa raíz detectada</strong>: el metrics server de KEDA no está respondiendo. Revisa los logs:</p>
-<pre><code class="language-bash">kubectl logs -n keda -l app.kubernetes.io/name=keda -c keda-metrics-apiserver --tail=100
+#   ... ScalingActive  False  FailedGetExternalMetric
+#   ... unable to get external metric production/...: timeout</code></pre>
+<p><strong>Causa raíz detectada</strong>: KEDA no logra leer la fuente de eventos. Revisa los logs del operator:</p>
+<pre><code class="language-bash">kubectl logs -n keda -l app=keda-operator --tail=100
 # E0603 ... failed to scrape kafka: dial tcp 10.x.x.x:9092: i/o timeout</code></pre>
 <p><strong>Soluciones</strong>:</p>
 <ol>
   <li>Verificar conectividad de red: <code>kubectl exec -n keda &lt;pod> -- nc -zv kafka-prod-1 9092</code>.</li>
   <li>Revisar <code>TriggerAuthentication</code>: las credenciales pueden haber expirado si usas SASL con rotación.</li>
   <li>Validar que el <code>consumerGroup</code> exista en Kafka: <code>kafka-consumer-groups.sh --bootstrap-server ... --describe --group orders-consumer-group</code>.</li>
-  <li>Si el problema es de red, configurar <code>metadata.brokers</code> con la dirección interna del cluster y verificar <code>NetworkPolicies</code> que permiten tráfico del namespace <code>keda</code> al <code>kafka</code>.</li>
+  <li>Si el problema es de red, revisar <code>bootstrapServers</code> (dirección interna del cluster) y verificar <code>NetworkPolicies</code> que permiten tráfico del namespace <code>keda</code> al <code>kafka</code>.</li>
 </ol>
 <h3>Problema 2: Thrashing — los pods oscilan entre 4 y 12 cada minuto</h3>
 <p><strong>Síntoma</strong>: <code>kubectl get hpa -w</code> muestra el conteo de réplicas saltando:</p>
 <pre><code class="language-bash"># REPLICAS   4 -&gt; 12 -&gt; 4 -&gt; 11 -&gt; 5 -&gt; 13 -&gt; 4 ...</code></pre>
-<p><strong>Causa</strong>: el <code>lagThreshold</code> está mal calibrado. Si Kafka tiene picos naturales de $\pm 30\%$ cada minuto y tu umbral es muy bajo, KEDA sobre-reacciona. Supón <code>lagThreshold: 50</code>, lag real oscilando entre 180 y 240: $R_{desired}(\text{lag}=180) = \left\lceil \frac{180}{50} \right\rceil = 4$ y $R_{desired}(\text{lag}=240) = \left\lceil \frac{240}{50} \right\rceil = 5$. Con <code>stabilizationWindowSeconds: 0</code> y <code>cooldownPeriod: 30</code>, KEDA puede bajar de 5 a 4 en 30 segundos y subir otra vez a 5 cuando llega el siguiente pico. <strong>Verificación numérica</strong>: si el ciclo es cada 45s y <code>pollingInterval: 10</code>, vas a ver cambios cada 3-4 polls.</p>
+<p><strong>Causa</strong>: el <code>lagThreshold</code> está mal calibrado. Si el lag oscila con ráfagas naturales cada minuto y tu umbral es muy bajo, KEDA sobre-reacciona. Supón <code>lagThreshold: 50</code>, lag real oscilando entre 200 y 600: $R_{desired}(\text{lag}=200) = \left\lceil \frac{200}{50} \right\rceil = 4$ y $R_{desired}(\text{lag}=600) = \left\lceil \frac{600}{50} \right\rceil = 12$. Con <code>stabilizationWindowSeconds: 0</code> en <code>scaleDown</code>, el HPA puede bajar de 12 a 4 y subir otra vez a 12 cuando llega la siguiente ráfaga. <strong>Verificación numérica</strong>: si el ciclo es cada 45s y <code>pollingInterval: 10</code>, vas a ver cambios cada 4-5 polls.</p>
 <p><strong>Soluciones</strong>:</p>
 <ol>
   <li>Subir <code>stabilizationWindowSeconds</code> en <code>scaleDown</code> a 600 (10 min mínimo).</li>
-  <li>Usar histéresis vía dos <code>ScaledObject</code> con thresholds distintos sobre el mismo Deployment.</li>
+  <li>Limitar la velocidad de bajada con una <code>policy</code> de <code>scaleDown</code> (por ejemplo 1 pod cada 2 minutos): actúa como histéresis.</li>
   <li>Suavizar la métrica en Prometheus primero con <code>avg_over_time(metric[2m])</code> antes de usarla como trigger.</li>
 </ol>
 <h3>Problema 3: <code>fallback</code> no funciona cuando Kafka se cae</h3>
@@ -603,10 +588,10 @@ spec:
 <h2>8. Conclusión: Por Qué Esto te Salva el Pellejo en Producción</h2>
 <ul>
   <li><strong>Mide el evento, no el síntoma</strong>: lag de Kafka, profundidad de cola, mensajes en SQS. CPU es un proxy, no la verdad operacional.</li>
-  <li><strong>Configura <code>behavior</code> siempre</strong>: el HPA por defecto no sirve para producción. <code>stabilizationWindowSeconds</code> y <code>policies</code> son obligatorios, no opcionales. Pilas con esto.</li>
+  <li><strong>Configura <code>behavior</code> siempre</strong>: el default del HPA no conoce tu patrón de carga. Fija <code>stabilizationWindowSeconds</code> y <code>policies</code> de forma explícita. Pilas con esto.</li>
   <li><strong>El <code>fallback</code> no es opcional</strong>: cualquier fuente de eventos puede caerse. Define un piso de réplicas para cuando la métrica sea inalcanzable.</li>
-  <li><strong>Valida antes de aplicar</strong>: el script de <code>validate_keda.py</code> detectó en mi último cluster 3 <code>ScaledObject</code> con <code>cooldownPeriod < 2 * pollingInterval</code>. Esos tres se convirtieron en thrashing en producción la semana siguiente.</li>
-  <li><strong>Idempotencia en <code>ScaledJob</code></strong>: si usas cron, el job debe sobrevivir a una interrupción a las 5 AM sin corromper estado.</li>
+  <li><strong>Valida antes de aplicar</strong>: el script de <code>validate_keda.py</code> marca <code>ScaledObject</code> sin <code>fallback</code>, con thresholds inválidos o con <code>cooldownPeriod</code> muy corto frente a <code>pollingInterval</code>: errores que el webhook no siempre atrapa.</li>
+  <li><strong>Idempotencia en <code>ScaledJob</code></strong>: si usas cron, el job debe sobrevivir a un reintento o a una interrupción sin corromper estado.</li>
 </ul>
 <p>Mini-checklist antes de aplicar un <code>ScaledObject</code> a producción:</p>
 <pre><code class="language-bash"># 1. Validar YAML

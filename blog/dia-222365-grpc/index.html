@@ -123,7 +123,7 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: Cuando el JSON te esta robando latencia</h2>
-<p>Tenias el modelo listo. El forward pass corria en 12 ms en la A10. La API REST en FastAPI respondia en promedio 80 ms. Algo no cuadraba. Abri el profiler y resultaba que el serializador JSON se comia 38 ms — mas que la inferencia misma. Si tu payload es un embedding de 768 floats, JSON lo infla de 6 KB a 9.5 KB y encima lo parsea string por string. Cuando eso pasa en produccion con 200 RPS, no hay servidor que aguante. Eso es lo que duele.</p>
+<p>Tenias el modelo listo. El forward pass corria en 12 ms en la A10. La API REST en FastAPI respondia en promedio 80 ms. Algo no cuadraba. Abri el profiler y resultaba que el serializador JSON se comia 38 ms — mas que la inferencia misma. Si tu payload es un embedding de 768 floats, JSON lo infla de 3 KB (768 x 4 bytes) a ~9 KB y encima lo parsea string por string. Cuando eso pasa en produccion con 200 RPS, no hay servidor que aguante. Eso es lo que duele.</p>
 <p>gRPC existe para ese dolor especifico. Protocol Buffers serializa binario, HTTP/2 multiplexa streams sobre una sola conexion TCP, y todo el contrato es tipado en un <code>.proto</code>. Para servicios de ML que reciben y devuelven tensores, embeddings o lotes de predicciones, el ahorro no es cosmetico: es la diferencia entre pagar una instancia extra de GPU o no pagarla.</p>
 <p>En este articulo voy a desmontar gRPC desde el cable hasta el stub, con la matematica del framing HTTP/2 y la codificacion protobuf, y te voy a dejar una implementacion production-ready para un gateway de inferencia con streaming bidireccional.</p>
 <h2>1. Que es gRPC? (Y por que deberia importarte)</h2>
@@ -135,8 +135,8 @@ nav {
 <p>gRPC se sostiene sobre tres componentes ortogonales: <strong>IDL</strong> (Protocol Buffers), <strong>transporte</strong> (HTTP/2) y <strong>codigo generado</strong> (stubs en Python, Go, Java, etc).</p>
 <p><strong>Wire format de Protocol Buffers.</strong> Cada campo en un mensaje se serializa como un par <code>(tag, value)</code>. El tag codifica el numero de campo y el tipo de dato:</p>
 $$tag = (field\_number \ll 3) \mid wire\_type$$
-<p>donde <code>field_number</code> es el identificador del campo en el <code>.proto</code> y $wire\_type \in \{0, 1, 2, 5\}$ (0 = varint, 1 = 64-bit, 2 = length-delimited, 5 = 32-bit). Los 3 bits bajos del tag codifican el wire type; los 29 bits altos, el field number. El limite teorico de campos por mensaje es $2^{29} - 1 \approx 5.37 \times 10^{8}$, практиicamente innecesario.</p>
-<p><strong>Varint encoding.</strong> Enteros sin signo se serializan en base 128 con prefijo de continuacion. Cada byte贡献a 7 bits utiles; el MSB (bit 7) indica si hay mas bytes por venir:</p>
+<p>donde <code>field_number</code> es el identificador del campo en el <code>.proto</code> y $wire\_type \in \{0, 1, 2, 5\}$ (0 = varint, 1 = 64-bit, 2 = length-delimited, 5 = 32-bit). Los 3 bits bajos del tag codifican el wire type; los 29 bits altos, el field number. El limite teorico de campos por mensaje es $2^{29} - 1 \approx 5.37 \times 10^{8}$, practicamente innecesario.</p>
+<p><strong>Varint encoding.</strong> Enteros sin signo se serializan en base 128 con prefijo de continuacion. Cada byte aporta 7 bits utiles; el MSB (bit 7) indica si hay mas bytes por venir:</p>
 $$byte_i = (value \bmod 128) \lor 128 \quad \text{si quedan mas bits}$$
 $$byte_n = value \bmod 128 \quad \text{si es el ultimo}$$
 <p>Un varint de un solo byte codifica hasta $2^7 - 1 = 127$. Para signed integers se aplica <strong>ZigZag</strong> antes del varint:</p>
@@ -150,19 +150,19 @@ $$W_{i+1} = W_i - data\_enviado + \Delta_{incremento}$$
 <p><code>grpcio</code> es el binding oficial en Python del core de gRPC escrito en C (la misma base que usan Go y Java). El flujo de uso es:</p>
 <ol>
   <li>Defines el contrato en un archivo <code>.proto</code> usando la IDL de Protocol Buffers.</li>
-  <li>Ejecutas <code>grpc_tools.protoc</code> que genera: <code><em>_pb2.py</code> (mensajes), <code></em>_pb2_grpc.py</code> (stubs cliente y servidor).</li>
+  <li>Ejecutas <code>grpc_tools.protoc</code> que genera: <code>inference_pb2.py</code> (mensajes), <code>inference_pb2_grpc.py</code> (stubs cliente y servidor).</li>
   <li>Importas los stubs en tu servidor y cliente. Los stubs ya traen tipos fuertes, serializacion binaria y manejo de HTTP/2 incluidos.</li>
 </ol>
 <p>Lo que <code>grpcio</code> te resuelve sin que lo notes:</p>
 <ul>
   <li><strong>Threading del servidor</strong>: usa un <code>ThreadPoolExecutor</code> configurable; cada RPC entrante se asigna a un thread.</li>
   <li><strong>HTTP/2 framing y HPACK</strong>: implementados en C, sin que Python los vea.</li>
-  <li><strong>Backpressure y flow control</strong>: automaticos, exponiendo deadlines (<code>context.set_deadline</code>) y timeouts.</li>
+  <li><strong>Backpressure y flow control</strong>: automaticos, exponiendo deadlines (el cliente fija <code>timeout=</code>; el servidor lo lee con <code>context.time_remaining()</code>).</li>
   <li><strong>Streaming nativo</strong>: cuatro modos (unary, server-streaming, client-streaming, bidi) sobre el mismo API.</li>
 </ul>
 <p>Donde tienes que meter mano tu:</p>
 <ul>
-  <li>Load balancing del lado cliente (gRPC solo resuelve DNS+round-robin por defecto; para L7 necesitas <code>grpc-channelz</code> o un sidecar).</li>
+  <li>Load balancing del lado cliente (por defecto gRPC usa <code>pick_first</code>: se pega a un solo backend; para repartir carga configura <code>round_robin</code> o pon un proxy L7 / sidecar como Envoy delante).</li>
   <li>TLS en produccion (canal insecure por defecto — error clasico).</li>
   <li>Retry policy y hedging (configurables via service config JSON, no por Python API directa).</li>
   <li>Backpressure en el cuerpo del handler (si recibes un stream client-streaming y no lo drena rapido, la ventana se cierra y el cliente se bloquea).</li>
@@ -321,7 +321,7 @@ message CompletionChunk {
   string text = 2;
   bool is_last = 3;
 }</code></pre>
-<p>Serializar el tensor como <code>bytes</code> (en lugar de <code>repeated float</code>) reduce el tamano a la mitad y esquiva el overhead del wire format por cada elemento.</p>
+<p>Serializar el tensor como <code>bytes</code> (en lugar de <code>repeated float</code>) no cambia casi nada el tamano en el cable (un <code>repeated float</code> proto3 ya va empaquetado a 4 bytes por elemento), pero evita empaquetar y desempaquetar elemento por elemento en Python y te deja mandar cualquier dtype y shape.</p>
 <h3>4.2 El motor principal</h3>
 <p>Servidor con deadline enforcement, streaming y opciones de HTTP/2 afinadas:</p>
 <pre><code class="language-python">import grpc
@@ -339,7 +339,8 @@ class InferenceGateway(pb_grpc.InferenceGatewayServicer):
     def Predict(self, request, context):
         if request.HasField("deadline"):
             remaining = request.deadline.seconds - time.time()
-            context.set_deadline(max(0.1, remaining))
+            if remaining <= 0:
+                context.abort(grpc.StatusCode.DEADLINE_EXCEEDED, "deadline ya vencido")
 
         model = self._models.get(request.model_name)
         if model is None:
@@ -359,7 +360,7 @@ class InferenceGateway(pb_grpc.InferenceGatewayServicer):
 
     def StreamCompletions(self, request, context):
         for tok in range(request.max_tokens):
-            if context.cancelled():
+            if not context.is_active():
                 return
             yield pb.CompletionChunk(
                 token_id=tok,
@@ -380,7 +381,7 @@ class InferenceGateway(pb_grpc.InferenceGatewayServicer):
             yield from self._flush_batch(batch_x, batch_req)
 
     def _flush_batch(self, xs, reqs):
-        big = np.concatenate(xs, axis=0)
+        big = np.stack(xs, axis=0)
         ys = self._models["default"](big)
         assert ys.shape[0] == len(reqs), "batch shape mismatch"
         for i, req in enumerate(reqs):
@@ -476,7 +477,7 @@ print(f"grpc raw payload = {raw_bytes} B (768 * 4)")
 y = client.predict(x)
 assert y.shape == (768,)
 client.close()</code></pre>
-<p>Comparacion numerica (comentario): con payload util de 3072 bytes, JSON serializa aproximadamente 9-12 KB por la estructura <code>{"input": [0.1, 0.2, ...]}</code> repetida con overhead de comillas, separadores y comillas. gRPC con <code>bytes tensor_payload</code> envia los 3072 bytes exactos mas 4-8 bytes de overhead protobuf. Ratio esperado: 3.0x-3.9x. En una conexion de 1 Gbps con 200 RPS, eso es la diferencia entre saturar a 1.6 Gbps o correr holgado a 0.5 Gbps.</p>
+<p>Comparacion numerica (comentario): con payload util de 3072 bytes, JSON serializa aproximadamente 9-12 KB por la estructura <code>{"input": [0.1, 0.2, ...]}</code> repetida con overhead de comillas, separadores y comillas. gRPC con <code>bytes tensor_payload</code> envia los 3072 bytes exactos mas 4-8 bytes de overhead protobuf. Ratio esperado: 3.0x-3.9x. A 200 RPS son ~2 MB/s (~16 Mbps) con JSON contra ~0.6 MB/s (~5 Mbps) con gRPC: ninguno de los dos satura un enlace de 1 Gbps; el ahorro real esta en CPU de serializacion y en costo de transferencia.</p>
 <h3>5.2 Streaming de tokens LLM</h3>
 <pre><code class="language-python">client = InferenceClient("llm.internal:50052")
 t0 = time.perf_counter()
@@ -486,9 +487,9 @@ for txt in client.stream_completions("Explica dropout en una linea.", max_tokens
         first_token_at = time.perf_counter() - t0
     print(txt, end="", flush=True)
 print(f"\nTTFT={first_token_at*1000:.1f} ms")</code></pre>
-<p>El handler <code>StreamCompletions</code> respeta <code>context.cancelled()</code> para cortar emision cuando el cliente aborta — eso es backpressure real, no polling. Si el cliente cierra la conexion a los 100 ms, el servidor deja de emitir sin esperar al proximo yield.</p>
+<p>El handler <code>StreamCompletions</code> respeta <code>context.is_active()</code> para cortar emision cuando el cliente aborta. Si el cliente cierra la conexion a los 100 ms, el servidor deja de emitir en el siguiente chequeo en vez de generar tokens al vacio.</p>
 <h3>5.3 Pipeline de pre-procesamiento en lotes</h3>
-<p>El metodo <code>PredictStream</code> de la seccion 4.2 acepta un flujo client-streaming de requests y los agrupa en batches de 32 antes de invocar el modelo. Verificacion numerica: si <code>xs[0].shape == (768,)</code>, <code>xs[1].shape == (768,)</code>, ..., entonces <code>big.shape == (N, 768)</code> despues de <code>np.concatenate</code>, y <code>ys.shape == (N, 768)</code> despues del forward pass. El <code>assert ys.shape[0] == len(reqs)</code> en <code>_flush_batch</code> rompe el stream si el modelo devuelve una dimensionalidad distinta a la esperada.</p>
+<p>El metodo <code>PredictStream</code> de la seccion 4.2 acepta un flujo de requests (streaming bidireccional) y los agrupa en batches de 32 antes de invocar el modelo. Verificacion numerica: si <code>xs[0].shape == (768,)</code>, <code>xs[1].shape == (768,)</code>, ..., entonces <code>big.shape == (N, 768)</code> despues de <code>np.stack</code>, y <code>ys.shape == (N, 768)</code> despues del forward pass. El <code>assert ys.shape[0] == len(reqs)</code> en <code>_flush_batch</code> rompe el stream si el modelo devuelve una dimensionalidad distinta a la esperada.</p>
 <pre><code class="language-python">client = InferenceClient("batch.internal:50052")
 
 def gen():
@@ -508,7 +509,7 @@ for resp in client._stub.PredictStream(gen(), timeout=10.0):
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>6.1 "Connection reset by peer" intermitente</h3>
 <p>Sintoma: bajo carga, una fraccion de requests falla con <code>grpc.StatusCode.UNAVAILABLE</code> o <code>RESET_STREAM</code>. El servidor reporta <code>GOAWAY</code> en logs.</p>
-<p>Causa tipica: el servidor cierra la conexion TCP por exceder el limite de streams concurrentes (<code>grpc.max_concurrent_streams</code>, default 100), o por <code>keepalive_timeout_ms</code> muy corto cuando el cliente NAT-ea IPs y la conexion queda zombie.</p>
+<p>Causa tipica: el servidor envia <code>GOAWAY</code> porque el cliente hace pings de keepalive demasiado agresivos (<code>too_many_pings</code>), por <code>grpc.max_connection_age_ms</code>, o por un <code>keepalive_timeout_ms</code> muy corto cuando el cliente pasa por NAT y la conexion queda zombie.</p>
 <p>Deteccion numerica: en los interceptores, loguear <code>context.peer()</code> y comparar con el set de clientes activos. Si <code>GOAWAY</code> llega, el cliente debe reintentar en una conexion nueva — no en la misma. Un patron simple: contar GOAWAYs en una ventana de 60s y alertar si supera 1% del trafico.</p>
 <p>Soluciones:</p>
 <ol>
@@ -524,7 +525,7 @@ for resp in client._stub.PredictStream(gen(), timeout=10.0):
          "initialBackoff": "0.1s",
          "maxBackoff": "1s",
          "backoffMultiplier": 2,
-         "retryableStatusCodes": ["UNAVAILABLE", "DEADLINE_EXCEEDED"]
+         "retryableStatusCodes": ["UNAVAILABLE"]
        }
      }]
    }</code></pre>
@@ -535,7 +536,7 @@ for resp in client._stub.PredictStream(gen(), timeout=10.0):
 <h3>6.2 Memory leak por canales no cerrados</h3>
 <p>Sintoma: el RSS del proceso cliente crece linealmente con el tiempo, sin que las requests fallen.</p>
 <p>Causa: cada <code>grpc.insecure_channel(...)</code> abre una conexion HTTP/2 y registra timers en el reactor de C. Sin <code>channel.close()</code>, los timers y el socket quedan vivos hasta que el GC de Python libere el objeto, y el GC puede tardar minutos bajo baja presion.</p>
-<p>Deteccion numerica: exp <code>grpc_client_channel_open</code> vs <code>close</code> en Prometheus y grafica la diferencia. Si diverge monotonicamente, tienes el leak. En <code>grpcio</code> >= 1.60, <code>grpc_channelz</code> te da visibilidad por canal.</p>
+<p>Deteccion numerica: exporta a Prometheus dos contadores propios (canales abiertos y canales cerrados, por ejemplo <code>channels_opened_total</code> y <code>channels_closed_total</code>) y grafica la diferencia. Si diverge monotonicamente, tienes el leak. Con <code>grpc.enable_channelz</code> y el paquete <code>grpcio-channelz</code> tienes visibilidad por canal.</p>
 <p>Solucion: usa el context manager siempre que puedas:</p>
 <pre><code class="language-python">with grpc.insecure_channel(target) as ch:
     stub = pb_grpc.InferenceGatewayStub(ch)
@@ -544,7 +545,7 @@ for resp in client._stub.PredictStream(gen(), timeout=10.0):
 <p>Si necesitas canales de larga vida (e.g. un daemon que recibe trafico continuo), llama <code>channel.close()</code> explicitamente en el shutdown handler con <code>atexit</code> o senales <code>SIGTERM</code>. En asyncio, <code>grpc.aio.insecure_channel</code> requiere <code>await channel.close()</code> antes de cerrar el loop.</p>
 <h3>6.3 Drift silencioso por campos deprecados</h3>
 <p>Sintoma: dos servicios que "deberian" hablar el mismo <code>.proto</code> se serializan correctamente pero los valores llegan vacios o desplazados.</p>
-<p>Causa: cuando renombras o cambias el tipo de un campo sin actualizar todos los deploys, protobuf es backward-compatible por tag number, pero los clientes viejos siguen mandando el numero viejo y los nuevos interpretan otra cosa. Es el clasico bug donde renombras <code>model_name</code> a <code>model_id</code> y el servicio nuevo trata el string como un entero.</p>
+<p>Causa: protobuf identifica cada campo por su tag number, no por su nombre. Renombrar un campo no rompe nada, pero cambiar su tipo o reutilizar su numero para otro campo si, cuando no actualizas todos los deploys: los clientes viejos siguen mandando el numero viejo y los nuevos interpretan otra cosa. Es el clasico bug donde reutilizas el tag 1 de <code>model_name</code> (string) para un <code>model_id</code> entero y el servicio nuevo descarta o malinterpreta el campo.</p>
 <p>Deteccion numerica: implementa una verificacion de schema en CI que diff los <code>.proto</code> entre servicios y rompe el build si se renumera un tag o cambia un tipo. En runtime, instrumenta un interceptor que loguea el descriptor del mensaje y lo compara contra el esperado:</p>
 <pre><code class="language-python">def validate_proto_compatibility(client_proto_module, server_proto_module, msg_name: str):
     server_msg = getattr(server_proto_module, msg_name)
@@ -561,7 +562,7 @@ for resp in client._stub.PredictStream(gen(), timeout=10.0):
 <p>Trade-off: <code>keepalive_time_ms</code> bajo (15 s) detecta conexiones muertas rapido y permite que el cliente haga failover, pero cuesta paquetes periodicos. En un movil consumiendo una API de ML, esos paquetes drenan bateria y datos del usuario.</p>
 <p>Recomendacion: 30 s para backend interno, 60-120 s para cliente movil, y <code>keepalive_permit_without_calls=0</code> en movil para que el keepalive solo se envie cuando hay streams activos. La asimetria cliente/servidor debe respetar que el servidor puede cerrar mas agresivamente que el cliente reabre.</p>
 <h3>7.2 Compression gzip vs deflate vs snappy</h3>
-<p>gRPC soporta tres algoritmos via metadata <code>grpc-encoding</code>: <code>gzip</code>, <code>deflate</code> y <code>snappy</code>. Trade-off:</p>
+<p><code>grpcio</code> soporta dos algoritmos de compresion por llamada o por canal (<code>grpc.Compression.Gzip</code> y <code>grpc.Compression.Deflate</code>); <code>snappy</code> existe en otras implementaciones, no en <code>grpcio</code>. Trade-off (rangos ilustrativos sobre payload de texto; mide con tus propios datos):</p>
 <table>
 <thead>
 <tr>
@@ -590,20 +591,14 @@ for resp in client._stub.PredictStream(gen(), timeout=10.0):
   <td>medio-alto</td>
   <td>0.8-2.5 ms</td>
 </tr>
-<tr>
-  <td>snappy</td>
-  <td>1.8-2.5x</td>
-  <td>bajo</td>
-  <td>0.2-0.5 ms</td>
-</tr>
 </tbody>
 </table>
-<p>Para embeddings float32 (baja entropia en escala logistica), gzip gana en ratio. Para tokens LLM (texto UTF-8 redundante), deflate o gzip estan bien. Para latencia < 5 ms end-to-end, snappy es el rey. Se configura por llamada via metadata:</p>
-<pre><code class="language-python">resp = stub.Predict(req, timeout=2.0, metadata=(("grpc-encoding", "gzip"),))</code></pre>
+<p>Los tensores float32 en binario casi no comprimen (alta entropia en la mantisa, ratio cercano a 1.0-1.2x), asi que ahi la compresion solo gasta CPU. Para tokens LLM y metadata (texto UTF-8 redundante), gzip o deflate estan bien. Si tu presupuesto es de latencia &lt; 5 ms end-to-end, dejala apagada. Se configura por llamada:</p>
+<pre><code class="language-python">resp = stub.Predict(req, timeout=2.0, compression=grpc.Compression.Gzip)</code></pre>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li>gRPC + protobuf reemplaza JSON + REST cuando el tamano del payload y la latencia de serializacion dominan el costo total de la request — caso clasico en inferencia de embeddings y tensores.</li>
-  <li>HTTP/2 multiplexing elimina el head-of-line blocking y te permite cientos de streams concurrentes sobre una sola conexion TCP, lo cual reduce el tiempo de establishment de TLS y el consumo de file descriptors del servidor.</li>
+  <li>HTTP/2 multiplexing elimina el head-of-line blocking a nivel HTTP (el de TCP sigue ahi) y te permite cientos de streams concurrentes sobre una sola conexion TCP, lo cual reduce el tiempo de establishment de TLS y el consumo de file descriptors del servidor.</li>
   <li>Streaming nativo (cuatro modos) habilita casos como TTFT bajo en LLMs y backpressure real en pipelines de pre-procesamiento en lote.</li>
   <li>Stack tipado via <code>.proto</code> mata clases enteras de bugs en tiempo de compilacion del stub, no en produccion a las 3 AM.</li>
 </ul>

@@ -123,10 +123,10 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: dos puentes sobre el mismo rio</h2>
-<p>A las 3 AM de un jueves, mi telefono vibro con un PagerDuty rojo sangre. Habiamos activado una "pequena mejora" del checkout a las 6 PM del dia anterior. El dashboard mostraba un -12% en conversion de pago que parecia un success inicial de un feature flag prendido al 50%. A las 2 AM, alguien decidio "subirlo al 100% porque los numeros se veian bien". Para las 3 AM, el ticket promedio cayo un 18% y el soporte estaba colapsado.</p>
+<p>A las 3 AM de un jueves, mi telefono vibro con un PagerDuty rojo sangre. Habiamos activado una "pequena mejora" del checkout a las 6 PM del dia anterior. El dashboard mostraba un +12% en conversion de pago que parecia un success inicial de un feature flag prendido al 50%. A las 2 AM, alguien decidio "subirlo al 100% porque los numeros se veian bien". Para las 3 AM, el ticket promedio cayo un 18% y el soporte estaba colapsado.</p>
 <p>Esa vaina me enseno tres cosas que los tutoriales nunca te dicen:</p>
 <ol>
-  <li><strong>El "50% que se ve bien" no es 50%, es ruido + error tipo I</strong>. Si haces 4 peeks a un experimento con $n=2000$ usuarios por brazo y un $p$-valor de 0.04, la probabilidad de que al menos uno sea falso positivo es $1 - (1-0.04)^4 \approx 0.15$, no 0.04. Esto se llama <strong>peeking problem</strong> y destruye mas experimentos que cualquier bug de codigo.</li>
+  <li><strong>El "50% que se ve bien" no es 50%, es ruido + error tipo I</strong>. Si miras 4 veces un experimento con $\alpha = 0.05$ y te quedas con el primer $p &lt; 0.05$, la probabilidad de un falso positivo no es 0.05: es $1 - (1-0.05)^4 \approx 0.19$ si los peeks fueran independientes, y cerca de 0.13 en simulacion porque comparten datos. Igual, mas del doble. Esto se llama <strong>peeking problem</strong> y destruye mas experimentos que cualquier bug de codigo.</li>
   <li><strong>Un feature flag NO es un experimento</strong>. Un feature flag enruta trafico. Un experimento mide causalidad. Confundirlos es como confundir un puente con un laboratorio de ingenieria estructural.</li>
   <li><strong>El sampling del feature flag tiene que ser estable</strong>. Si el bucket del usuario cambia entre brazos cada vez que subes el porcentaje, no estas midiendo el efecto del feature, estas midiendo ruido de asignacion.</li>
 </ol>
@@ -164,27 +164,29 @@ $$n = \frac{\left(z_{1-\alpha/2}\sqrt{2\bar{p}(1-\bar{p})} + z_{1-\beta}\sqrt{p_
 <p>donde $\bar{p} = (p_A + p_B)/2$. Para $\alpha=0.05$ y potencia $0.8$, $z_{1-\beta} = 0.8416$. Esto te dice cuantos usuarios POR BRAZO necesitas antes de empezar el experimento, no despues.</p>
 <p>Atencion con esto ultimo: calcular el tamano de muestra es un requisito de diseno, no de analisis. Si ya tienes los datos y calculas $n$ para justificar una decision, ya estas haciendo p-hacking.</p>
 <h2>2. Como LaunchDarkly resuelve esto por vos</h2>
-<p>LaunchDarkly NO hace estadistica. Lo que hace es darte <strong>asignacion deterministica y estable</strong> de usuarios a variantes. Esto es el prerrequisito de cualquier A/B test valido, y aca es donde el 90% de los equipos mete la pata.</p>
+<p>LaunchDarkly NO hace estadistica. Lo que hace es darte <strong>asignacion deterministica y estable</strong> de usuarios a variantes. Esto es el prerrequisito de cualquier A/B test valido, y aca es donde buena parte de los equipos mete la pata.</p>
 <p>El mecanismo interno es un <strong>hash consistente</strong>:</p>
 <ol>
-  <li>LaunchDarkly toma tu flag key (ej. <code>checkout-v2-rollout</code>) y el user key (ej. <code>user_12345</code>).</li>
-  <li>Calcula un hash MurmurHash3 sobre la concatenacion <code>f"{flagKey}.{userKey}"</code>.</li>
-  <li>Toma el modulo $100000$ para obtener un bucket en $[0, 100000)$.</li>
+  <li>LaunchDarkly toma tu flag key (ej. <code>checkout-v2-rollout</code>), el salt del flag y el user key (ej. <code>user_12345</code>).</li>
+  <li>Calcula un hash SHA-1 sobre la concatenacion <code>flagKey.salt.userKey</code>, toma los primeros 15 digitos hexadecimales y los divide entre <code>0xFFFFFFFFFFFFFFF</code> para obtener un numero en $[0, 1)$.</li>
+  <li>Lo multiplica por $100000$ para obtener un bucket en $[0, 100000)$.</li>
   <li>Compara contra el porcentaje rollout (que internamente esta escalado a $[0, 100000]$).</li>
 </ol>
-<pre><code class="language-text">bucket = mmh3.hash(f"{flagKey}.{userKey}", signed=False) % 100000
+<pre><code class="language-text">h = int(hashlib.sha1(f"{flagKey}.{salt}.{userKey}".encode()).hexdigest()[:15], 16)
+bucket = h / 0xFFFFFFFFFFFFFFF * 100000
 in_rollout = bucket &lt; rollout_percentage * 1000</code></pre>
 <p><strong>Por que importa?</strong> Porque esto te garantiza tres propiedades que un <code>random.random()</code> en Python JAMAS te daria:</p>
 <ul>
   <li><strong>Estabilidad</strong>: el mismo usuario siempre cae en el mismo bucket para el mismo flag. Si el flag esta al 25% y despues lo subes al 50%, los usuarios en buckets $[0, 25000)$ siguen dentro y los de $[25000, 50000)$ se agregan. Ninguno sale.</li>
-  <li><strong>Distribucion uniforme</strong>: MurmurHash3 tiene distribucion aproximadamente uniforme sobre user keys, asi que no introduces sesgo por tu esquema de IDs.</li>
+  <li><strong>Distribucion uniforme</strong>: SHA-1 tiene distribucion aproximadamente uniforme sobre user keys, asi que no introduces sesgo por tu esquema de IDs.</li>
   <li><strong>Reproducibilidad local</strong>: puedes calcular el bucket sin pegarle a la API de LaunchDarkly. Esto es oro para testing y para detectar bugs.</li>
 </ul>
 <p>El porcentaje rollout NO es asignacion probabilistica por request. Es asignacion probabilistica por usuario, persistida via hash. Esa es la diferencia entre A/B testing valido y un experimento invalido.</p>
 <h2>3. LaunchDarkly: Uso Directo y Casos de Control Fino</h2>
-<p>El SDK de Python de LaunchDarkly (<code>ldclient-py</code>) te expone tres primitivas que debes dominar:</p>
-<pre><code class="language-python"># pip install ldclient
-from ldclient import LDClient, Context
+<p>El SDK de Python de LaunchDarkly (<code>launchdarkly-server-sdk</code> (modulo <code>ldclient</code>)) te expone tres primitivas que debes dominar:</p>
+<pre><code class="language-python"># pip install launchdarkly-server-sdk
+from ldclient import Context
+from ldclient.client import LDClient
 from ldclient.config import Config
 
 client = LDClient(Config("sdk-your-server-key"))
@@ -198,13 +200,14 @@ variant = client.variation("ranking-algo", ctx, default="control")
 # Devuelve "control", "treatment_a", "treatment_b" segun el rule
 
 # 3. Targeting por atributos
-ctx = (Context.create("user_12345")
-       .with_custom("plan", "enterprise")
-       .with_custom("country", "CO"))</code></pre>
+ctx = (Context.builder("user_12345")
+       .set("plan", "enterprise")
+       .set("country", "CO")
+       .build())</code></pre>
 <p>Tres casos de control fino que la mayoria no usa:</p>
 <ol>
   <li><strong>Private attributes</strong>: atributos que NO se envian al dashboard de LaunchDarkly (PII como email). Configuralos en el contexto para que nunca salgan de tu backend.</li>
-  <li><strong>Secondary key</strong>: pasalo para que el bucket se calcule con un salt adicional. Util cuando quieres que el mismo usuario caiga en buckets distintos para flags distintos dentro de un experimento correlated.</li>
+  <li><strong>bucketBy</strong>: por defecto el bucket se calcula sobre la key del contexto, pero puedes elegir otro atributo (por ejemplo el ID de la organizacion) para que todos los usuarios de una misma organizacion caigan en la misma variante.</li>
   <li><strong>Big Segments</strong>: para targeting sobre mas de 100K usuarios, usa Big Segments (segmentacion exportada a Redis o DynamoDB) en vez de Segment regulares.</li>
 </ol>
 <h2>4. Implementacion Production-Ready: Sistema de Experimentos ABX</h2>
@@ -248,22 +251,24 @@ class ExperimentOutcome:
 <h3>4.2 El motor principal</h3>
 <pre><code class="language-python"># abx/engine.py
 """Motor de asignacion y analisis."""
+import hashlib
 import math
-import mmh3
+from statistics import NormalDist
 from abx.types import BucketAssignment, ExperimentOutcome, Variant
 
 
 ROLLOUT_SCALE = 100_000  # LaunchDarkly usa escala 0-100000
 
 
-def ld_bucket(user_id: str, flag_key: str) -&gt; int:
-    """Replica el calculo de bucket de LaunchDarkly.
+def ld_bucket(user_id: str, flag_key: str, salt: str = "") -&gt; int:
+    """Replica aproximada del calculo de bucket de LaunchDarkly
+    (SHA-1 de "flag.salt.user"; el salt real es un atributo del flag).
 
     Verificacion: estable para el mismo (user, flag) y distribucion
     aproximadamente uniforme sobre user IDs aleatorios.
     """
-    h = mmh3.hash(f"{flag_key}.{user_id}", signed=False)
-    return h % ROLLOUT_SCALE
+    h = int(hashlib.sha1(f"{flag_key}.{salt}.{user_id}".encode()).hexdigest()[:15], 16)
+    return min(int(h / 0xFFFFFFFFFFFFFFF * ROLLOUT_SCALE), ROLLOUT_SCALE - 1)
 
 
 def assign_variant(user_id: str, flag_key: str, treatment_share: float) -&gt; BucketAssignment:
@@ -345,11 +350,11 @@ def required_sample_size(p_baseline: float, mde: float, alpha: float = 0.05, pow
         p_t=0.055, p_avg=0.0525
         z_alpha=1.96, z_beta=0.8416
         num = (1.96*sqrt(2*0.0525*0.9475) + 0.8416*sqrt(0.0475+0.051975))^2
-            = (1.96*0.3154 + 0.8416*0.3154)^2 = (0.6182+0.2654)^2 = 0.7807
-        n = ceil(0.7807 / 0.000025) = 31231
+            = (1.96*0.3154 + 0.8416*0.3154)^2 = (0.6182+0.2655)^2 = 0.7808
+        n = ceil(0.7808 / 0.000025) = 31234
     """
-    z_alpha = 1.959963984540054 if alpha == 0.05 else 2.5758293035489004
-    z_beta = 0.8416212335729143 if power == 0.8 else 1.2815515655446004
+    z_alpha = NormalDist().inv_cdf(1 - alpha / 2)
+    z_beta = NormalDist().inv_cdf(power)
     p_t = p_baseline + mde
     p_avg = (p_baseline + p_t) / 2
     num = (z_alpha * math.sqrt(2 * p_avg * (1 - p_avg)) +
@@ -412,8 +417,8 @@ def detect_srm(n_c: int, n_t: int, expected_c: float = 0.5, alpha: float = 0.001
 
     Verificacion:
         n_c=4850, n_t=5150, expected=0.5
-        chi2 = ((4850-5000)^2/5000) + ((5150-5000)^2/5000) = 22500/5000 = 4.5
-        4.5 &lt; 10.828 -&gt; NO es SRM al 0.1%, pero SI lo es al 1%.
+        chi2 = ((4850-5000)^2/5000) + ((5150-5000)^2/5000) = 4.5 + 4.5 = 9.0
+        9.0 &lt; 10.828 -&gt; NO es SRM al 0.1%, pero SI lo es al 1% (9.0 &gt; 6.635).
     """
     n_total = n_c + n_t
     e_c = n_total * expected_c
@@ -437,8 +442,8 @@ from abx.engine import required_sample_size
 # Baseline 5% de conversion en checkout, queremos detectar lift de 0.5pp (10% relativo)
 n = required_sample_size(p_baseline=0.05, mde=0.005, alpha=0.05, power=0.8)
 print(f"Necesitas {n:,} usuarios POR BRAZO")
-# Output: Necesitas 31,231 usuarios POR BRAZO
-# A 6000 usuarios/dia = ~10.4 dias por brazo.</code></pre>
+# Output: Necesitas 31,234 usuarios POR BRAZO
+# A 6000 usuarios/dia en total (3000 por brazo) = ~10.4 dias.</code></pre>
 <p><strong>Caso 2: Asignar variantes de forma estable y auditable.</strong></p>
 <pre><code class="language-python"># abx/examples/02_assignment.py
 from abx.engine import assign_variant
@@ -459,18 +464,19 @@ x = [11.0, 9.5, 14.0, 10.0, 12.0, 13.5, 10.5, 12.5, 9.0, 13.0]
 
 result = cuped_adjust(y, x)
 print(f"theta={result.theta:.3f}, reduccion varianza={result.variance_reduction:.1%}")
-# Con x como covariate correlacionado, la varianza cae tipicamente 30-70%.</code></pre>
+# Con estos datos theta ~1.26 y la varianza cae ~89% (= rho^2; el ejemplo esta muy correlacionado).
+# Con datos reales la reduccion es rho^2, la correlacion al cuadrado entre x e y.</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <p><strong>Problema 1: Sample Ratio Mismatch despues de un deploy.</strong></p>
-<p>Sintoma: el dashboard muestra 49.8% / 50.2% entre brazos, suena bien, pero $\chi^2$ da 8.2 y ya paso el umbral.</p>
+<p>Sintoma: el dashboard muestra 48.5% / 51.5% entre brazos, parece cerca de 50/50, pero $\chi^2$ da 9.0 ($p \approx 0.003$) y ya paso el umbral de $\alpha = 0.01$.</p>
 <pre><code class="language-python"># abx/debug/srm_check.py
 from abx.srm import detect_srm
 
 # Observaste 4850 en control, 5150 en treatment de 10000 esperados a 50/50
-result = detect_srm(n_c=4850, n_t=5150, expected_c=0.5)
+result = detect_srm(n_c=4850, n_t=5150, expected_c=0.5, alpha=0.01)
 print(result)
-# {'chi2': 17.64, 'critical_value': 10.828, 'is_srm': True,
-#  'expected_control': 5000, 'expected_treatment': 5000}</code></pre>
+# {'chi2': 9.0, 'critical_value': 6.635, 'is_srm': True,
+#  'expected_control': 5000.0, 'expected_treatment': 5000.0}</code></pre>
 <p><strong>Que mirar:</strong></p>
 <ul>
   <li>Cambiaste el esquema de user_key en el SDK? Si pasaste de <code>user.id</code> a <code>user.email</code>, el bucket se recomputo y todos se redistribuyeron.</li>
@@ -485,7 +491,7 @@ print(result)
 </ol>
 <p><strong>Problema 2: El p-valor "rebota" cada hora.</strong></p>
 <p>Sintoma: a las 9 AM el $p$-valor es 0.04, a las 10 AM es 0.06, a las 11 AM es 0.03. Estas "casi significativo" y no te decides.</p>
-<p>Esto es el <strong>peeking problem</strong>. Si haces 1 peek por hora durante 24 horas, tu tasa de falso positivo es $1 - (1-0.05)^{24} \approx 0.71$, no 0.05. Estas garantizando un falso positivo.</p>
+<p>Esto es el <strong>peeking problem</strong>. Si haces 1 peek por hora durante 24 horas, tu tasa de falso positivo sube de 0.05 a cerca de 0.26 en simulacion (la cota ingenua $1 - (1-0.05)^{24} \approx 0.71$ asume peeks independientes y sobrestima). Igual, cinco veces mas de lo que creias.</p>
 <p><strong>Soluciones:</strong></p>
 <ol>
   <li>Decide la duracion del experimento ANTES de mirar datos. Calcular <code>required_sample_size()</code>, fijar el tiempo, y NO mirar hasta el final.</li>
@@ -494,7 +500,7 @@ print(result)
 </ol>
 <p><strong>Problema 3: El tratamiento "gana" pero al mes siguiente pierde.</strong></p>
 <p>Sintoma: el dia 1 el tratamiento muestra +8% lift. El dia 30 el lift es -2%. Que paso?</p>
-<p><strong>Novelty effect</strong> o <strong>primacy effect</strong>. Usuarios nuevos descubren el feature (novelty) o usuarios viejos se acostumbran (primacy). Lo que importa es el efecto de estado estable, no el pico inicial.</p>
+<p><strong>Novelty effect</strong> o <strong>primacy effect</strong>. Novelty: los usuarios curiosean lo nuevo y el efecto se desinfla con el tiempo. Primacy: los usuarios acostumbrados al diseno viejo lo rechazan al inicio y el efecto aparece despues. Lo que importa es el efecto de estado estable, no el pico inicial.</p>
 <p><strong>Soluciones:</strong></p>
 <ol>
   <li>Corre el experimento minimo 1-2 ciclos de negocio (semana si tu trafico es weekend-driven, mes si es B2B).</li>
@@ -502,19 +508,19 @@ print(result)
   <li>Usa meta-analisis para ponderar mas los ultimos dias si tienes razones para creer que el efecto se estabiliza.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
-<p><strong>Optimizacion 1: CUPED para reducir varianza 30-70%.</strong></p>
-<p>Ya te lo mostre en <code>abx/cuped.py</code>. La idea: usa una metrica pre-experimento (revenue de los 14 dias previos al experimento) como covariate, ajusta por su correlacion, y la varianza de tu metrica de outcome cae drasticamente. Misma significancia estadistica con 50% menos usuarios. Trade-off: necesitas tracking pre-experimento (lo que ya deberias tener para cohortes).</p>
+<p><strong>Optimizacion 1: CUPED para reducir varianza.</strong></p>
+<p>Ya te lo mostre en <code>abx/cuped.py</code>. La idea: usa una metrica pre-experimento (revenue de los 14 dias previos al experimento) como covariate, ajusta por su correlacion, y la varianza de tu metrica de outcome cae en una fraccion $\rho^2$ (la correlacion entre covariate y outcome al cuadrado): con $\rho = 0.7$ cae ~50%, y necesitas ~50% menos usuarios para la misma potencia. Trade-off: necesitas tracking pre-experimento (lo que ya deberias tener para cohortes).</p>
 <p><strong>Optimizacion 2: Sequential testing con mSPRT.</strong></p>
-<p>Si tu equipo de producto NO aguanta 30 dias sin mirar, sequential testing es tu amigo. En vez de comparar contra un umbral fijo de $p < 0.05$, comparas contra un umbral que crece con cada peek:</p>
-$$p_{\text{AV}} = \min\left(1,\; \frac{\int_0^{\tau} \Lambda_\theta \, d\theta \cdot e^{-\hat{\delta}^2 \tau / 2}}{f_0(\hat{\delta})}\right)$$
-<p>donde $\hat{\delta}$ es el efecto observado normalizado, $\Lambda_\theta$ es la mixing distribution bajo la alternativa, $\tau$ es la informacion acumulada (proporcional al tamano de muestra), y $f_0$ es la likelihood bajo $H_0$. La conclusion operacional: podes mirar cuantas veces quieras sin inflar tu tasa de falso positivo, siempre que uses mSPRT en vez de frequentist clasico. Trade-off: requiere mas datos para alcanzar significancia en las observaciones tempranas, pero te da la flexibilidad.</p>
+<p>Si tu equipo de producto NO aguanta 30 dias sin mirar, sequential testing es tu amigo. En vez de comparar un $p$-valor clasico contra $p &lt; 0.05$ en un unico momento, calculas un $p$-valor <em>always-valid</em>, valido en cualquier momento de parada:</p>
+$$\Lambda_n = \int \prod_{i=1}^{n} \frac{f_\theta(x_i)}{f_0(x_i)} \, h(\theta) \, d\theta, \qquad p^{\text{AV}}_n = \min_{k \le n} \min\left(1, \frac{1}{\Lambda_k}\right)$$
+<p>donde $f_\theta$ es la likelihood de los datos con efecto $\theta$, $f_0$ la likelihood bajo $H_0$ y $h(\theta)$ la <em>mixing distribution</em> sobre los efectos posibles bajo la alternativa. Se rechaza $H_0$ cuando $p^{\text{AV}}_n &lt; \alpha$ (equivale a $\Lambda_n \ge 1/\alpha$, por la desigualdad de Ville), y ese criterio mantiene el error tipo I por debajo de $\alpha$ aunque mires despues de cada observacion. La conclusion operacional: podes mirar cuantas veces quieras sin inflar tu tasa de falso positivo, siempre que uses mSPRT en vez de frequentist clasico. Trade-off: requiere mas datos para alcanzar significancia en las observaciones tempranas, pero te da la flexibilidad.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong>Un feature flag no es un experimento, es el trafico</strong>. LaunchDarkly te da la deterministica asignacion; la estadistica la pones vos.</li>
   <li><strong>El sample size se calcula ANTES, no despues</strong>. Si ya tienes datos y estas calculando $n$, ya estas haciendo p-hacking.</li>
   <li><strong>El peeking problem destruye mas experimentos que cualquier bug</strong>. Fija la duracion, usa mSPRT si necesitas mirar, y deja de gritar "ya tenemos significancia!" cada 4 horas.</li>
   <li><strong>SRM es el canario en la mina</strong>. Si tu $\chi^2$ da >10.8 con df=1, todo lo demas es sospechoso. Pausa y debuggea antes de tomar decisiones.</li>
-  <li><strong>CUPED te ahorra usuarios</strong>. 30-70% menos trafico para la misma significancia. Tu CFO te lo va a agradecer.</li>
+  <li><strong>CUPED te ahorra usuarios</strong>. Una fraccion $\rho^2$ menos de varianza (y de trafico) para la misma significancia. Tu CFO te lo va a agradecer.</li>
 </ul>
 <p><strong>Mini-checklist antes de prender un experimento:</strong></p>
 <ol>

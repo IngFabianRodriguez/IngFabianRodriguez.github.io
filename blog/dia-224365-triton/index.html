@@ -124,8 +124,8 @@ nav {
   <article class="article-body">
 <h2>Introduccion: Cuando tu "modelo en produccion" se vuelve un nido de ratas</h2>
 <p>Parcero, hablemos de algo que casi nadie te cuenta cuando estudias ML: el momento en que pasas de cuadernos Jupyter a tener que servir tres, cinco, quince modelos en una sola GPU que cuesta mas que un carro, y resulta que uno come 12 GB, otro 8 GB, otro 4 GB, sumas mentalmente y la cuenta no te da. O peor: te da, pero cada modelo vive en su propio contenedor Docker, con su propio FastAPI, con su script de preprocesamiento distinto. Cuando Prometheus llega a graficar la latencia, parece un electrocardiograma de alguien pasando un susto.</p>
-<p>Eso es exactamente el problema que NVIDIA Triton Inference Server ataca. No es la unica opcion (TensorFlow Serving, TorchServe, BentoML y Ray Solve existen), pero es la unica que fue construida desde el nucleo bajo la premisa de que una GPU es un recurso compartido, no un terreno baldio donde cada modelo pone su cerca. Sirve modelos compilados en TensorRT, ONNX, PyTorch puro, TensorFlow, e incluso pre/postprocesamiento custom en Python, todo bajo un solo servidor C++ con HTTP/GRPC de baja latencia, batching dinamico y metricas decentes.</p>
-<p>Este articulo es para el senior que ya se quemo intentando hacer convivir ResNet50 con un LLM de 7B en la misma A100, y quiere entender la matematica detrAs de por que Triton decide ejecutar modelos en paralelo, y como exprimir cada microsegundo sin tener que reescribir el cliente.</p>
+<p>Eso es exactamente el problema que NVIDIA Triton Inference Server ataca. No es la unica opcion (TensorFlow Serving, TorchServe, BentoML y Ray Serve existen), pero es la unica que fue construida desde el nucleo bajo la premisa de que una GPU es un recurso compartido, no un terreno baldio donde cada modelo pone su cerca. Sirve modelos compilados en TensorRT, ONNX, PyTorch puro, TensorFlow, e incluso pre/postprocesamiento custom en Python, todo bajo un solo servidor C++ con HTTP/GRPC de baja latencia, batching dinamico y metricas decentes.</p>
+<p>Este articulo es para el senior que ya se quemo intentando hacer convivir ResNet50 con un LLM de 7B en la misma A100, y quiere entender la matematica detras de por que Triton decide ejecutar modelos en paralelo, y como exprimir cada microsegundo sin tener que reescribir el cliente.</p>
 <h2>1. Que es Triton? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana: el patio de maniobras de una estacion ferroviaria</h3>
 <p>Imaginate el patio de maniobras de una estacion de tren de carga. Por una sola via van llegando furgones vacios, vagones cisterna, contenedores refrigerados, todos separados y mezclados. El operario del patio (Triton) recibe cada furgon, lo clasifica por destino, lo acopla con otros que van al mismo lugar (eso es el <strong>dynamic batching</strong>), decide en que via de salida lo monta segun peso y urgencia, y mantiene varias vias funcionando en paralelo para que un tren rapido no quede esperando a uno lento. Ademas, tiene un panel donde ve cuantos furgones hay en cola, cual via se esta congestionando, y puede mover locomotoras entre vias si hace falta (eso es <strong>concurrent model execution</strong> + <strong>model instance groups</strong>).</p>
@@ -143,15 +143,15 @@ nav {
 $$T_{single} = T_{launch} + T_{kernel}(1)$$
 <p>Cuando agregamos batching, $n$ peticiones que llegaron en la misma ventana se procesan juntas:</p>
 $$T_{batched}(n) = T_{launch} + T_{kernel}(n)$$
-<p>El throughput se dispara porque la mayoria de operaciones en GPU (convoluciones, multiplicaciones de matrices) son sub-lineales en $n$ hasta cierto punto. Para una capa densa idealizada:</p>
-$$T_{kernel}(n) \approx \frac{T_{kernel}(1)}{n} + \epsilon_{mem}$$
-<p>donde $\epsilon_{mem}$ representa el cuello de botella en ancho de banda de memoria, que si es lineal en $n$.</p>
+<p>El throughput se dispara porque la mayoria de operaciones en GPU (convoluciones, multiplicaciones de matrices) son sub-lineales en $n$ hasta que la GPU se satura. Para una capa idealizada:</p>
+$$T_{kernel}(n) \approx T_{kernel}(1) \cdot \max\left(1, \frac{n}{n_{sat}}\right)$$
+<p>donde $n_{sat}$ es el tamano de batch que satura la GPU: por debajo de $n_{sat}$ procesar $n$ muestras cuesta casi lo mismo que procesar una (el costo por muestra cae como $1/n$); por encima, el tiempo crece linealmente porque el cuello pasa a ser computo o ancho de banda de memoria.</p>
 <p>Pero hay un costo: la espera. Si una peticion llega sola, el servidor espera $d_{batch}$ microsegundos a que se acumulen otras. Esa espera tiene que ser menor que el beneficio de throughput. El <strong>delay window</strong> optimo en Tritonserver se configura en <code>config.pbtxt</code>:</p>
 <pre><code class="language-text">dynamic_batching {
   max_queue_delay_microseconds: 100
   preferred_batch_size: [ 4, 8, 16 ]
 }</code></pre>
-<p>El servidor agota la ventana de $d_{batch}$ para acumular el mayor batch posible, respetando las <em>preferred sizes</em> que tu GPU traga sin degradacion de latencia.</p>
+<p>El servidor espera como maximo $d_{batch}$ para acumular un batch; si antes alcanza una de las <em>preferred sizes</em> (las que tu GPU traga sin degradacion de latencia), despacha de inmediato.</p>
 <h2>2. Como tritonserver resuelve esto por vos</h2>
 <pre><code class="language-text">                          ┌──────────────────────────────────┐
    HTTP :8000  ─────────►  │ Triton C++ HTTP Frontend        │
@@ -192,7 +192,7 @@ $$T_{kernel}(n) \approx \frac{T_{kernel}(1)}{n} + \epsilon_{mem}$$
 </tr>
 <tr>
   <td><code>pytorch</code></td>
-  <td><code>model.pt</code> con <code>torch.compile</code></td>
+  <td><code>model.pt</code> (TorchScript)</td>
   <td>Modelos PyTorch sin conversion</td>
 </tr>
 <tr>
@@ -202,7 +202,7 @@ $$T_{kernel}(n) \approx \frac{T_{kernel}(1)}{n} + \epsilon_{mem}$$
 </tr>
 <tr>
   <td><code>python</code></td>
-  <td><code>model.py</code> con decoradores Triton</td>
+  <td><code>model.py</code> con la clase <code>TritonPythonModel</code></td>
   <td>Pre/postprocesamiento custom, ensemble</td>
 </tr>
 <tr>
@@ -223,7 +223,7 @@ docker pull nvcr.io/nvidia/tritonserver:24.08-py3
 mkdir -p model_repository/resnet50/1
 cp resnet50.onnx model_repository/resnet50/1/model.onnx
 
-# Lanzar exponiendo 2 GPUs y volumen de modelos
+# Lanzar exponiendo todas las GPUs y el volumen de modelos
 docker run --gpus=all \
   --shm-size=1g --ulimit memlock=-1 --ulimit stack=67108864 \
   -p8000:8000 -p8001:8001 -p8002:8002 \
@@ -235,26 +235,22 @@ docker run --gpus=all \
 <p>El flag <code>--log-verbose=1</code> es <strong>brutal</strong> para debugging inicial: te muestra cada carga de modelo, cada intento de allocation, y cada error de backend con traceback completo. <code>strict-model-config=true</code> obliga a que TODOS los modelos tengan <code>config.pbtxt</code> (no fallback a auto-deteccion), lo cual es deseable en produccion.</p>
 <h3>3.2 Cuando SI bajes al cliente C++ (control de latencia)</h3>
 <p>Si necesitas control fino (por ejemplo, en un pipeline de video a 60 FPS donde cada milisegundo cuenta), el cliente C++ de Triton te permite hacer inference asincrona y compartir CUDA streams:</p>
-<pre><code class="language-cpp">#include &lt;triton/core/tritonserver.h&gt;
+<pre><code class="language-cpp">#include "grpc_client.h"
 namespace tc = triton::client;
 
 int main() {
   std::unique_ptr&lt;tc::InferenceServerGrpcClient&gt; client;
-  tc::InferenceServerGrpcClient::Create("localhost:8001", false, &amp;client);
+  tc::InferenceServerGrpcClient::Create(&amp;client, "localhost:8001", false);
 
   // Verificar readiness antes de aceptar trafico
   bool ready = false;
   client-&gt;IsServerReady(&amp;ready);
   if (!ready) { return 1; }
 
-  // Declarar peticion asincrona
-  tc::InferRequest req;
-  req.mutable_model()-&gt;set_name("resnet50");
-  req.mutable_model()-&gt;set_version("1");
-
-  auto* input = req.add_inputs();
-  input-&gt;set_name("input__0");
-  // Serializar tensor FP32 [3,224,224] y llamar AsyncInfer()...
+  // Declarar la entrada: tensor FP32 [1,3,224,224] (el 1 es la dimension de batch)
+  tc::InferInput* input;
+  tc::InferInput::Create(&amp;input, "input__0", {1, 3, 224, 224}, "FP32");
+  // input-&gt;AppendRaw(ptr, nbytes); luego client-&gt;AsyncInfer(callback, options, {input})...
 
   return 0;
 }</code></pre>
@@ -266,11 +262,11 @@ int main() {
 │   ├── 1/
 │   │   └── model.onnx              # version 1 - ONNX
 │   ├── 2/
-│   │   └── model.plan              # version 2 - migrada a TensorRT
-│   └── config.pbtxt                # config compartida para todas las versiones
+│   │   └── model.plan              # version 2 - TensorRT (si cambias de backend, cambia el config.pbtxt o usa otro nombre de modelo)
+│   └── config.pbtxt                # una sola config por modelo: mismo backend para todas sus versiones
 ├── llama_7b_int4/
 │   ├── 1/
-│   │   ├── model.pt                # PyTorch torch.compile
+│   │   ├── model.pt                # PyTorch TorchScript
 │   │   └── tokenizer.json
 │   └── config.pbtxt
 └── preprocessing/
@@ -280,7 +276,7 @@ int main() {
 <h3>4.2 El motor principal: <code>config.pbtxt</code></h3>
 <p>Este archivo es donde declaras TODO: input shapes, output types, batching, optimizacion GPU, prioridad y dispositivo. Para un ResNet-50 con dynamic batching optimo:</p>
 <pre><code class="language-protobuf">name: "resnet50"
-platform: "onnxruntime"
+backend: "onnxruntime"
 max_batch_size: 64
 
 input [
@@ -320,7 +316,7 @@ optimization {
       { name: "tensorrt" }
     ]
   }
-  output_pinned_memory: true
+  output_pinned_memory { enable: true }
 }</code></pre>
 <p>Para el LLM de 7B con prefill autoregresivo, los parametros son distintos (VRAM manda):</p>
 <pre><code class="language-protobuf">name: "llama_7b_int4"
@@ -347,7 +343,7 @@ instance_group [
 dynamic_batching { }</code></pre>
 <h3>4.3 Utilidades de analisis y verificacion: <code>perf_analyzer</code> y <code>model_analyzer</code></h3>
 <p><code>perf_analyzer</code> viene dentro del SDK container y mide latencia vs concurrencia. Es <strong>obligatorio</strong> correrlo antes de cualquier despliegue:</p>
-<pre><code class="language-bash"># Mide p99 con 4 clientes concurrentes, batches unitarios
+<pre><code class="language-bash"># Mide latencia (incluye p99) con concurrencia de 1 a 32 clientes, batches unitarios
 docker run --rm --network=host \
   nvcr.io/nvidia/tritonserver:24.08-py3-sdk \
   perf_analyzer \
@@ -359,9 +355,8 @@ docker run --rm --network=host \
 <p><code>model_analyzer</code> es la herramienta pesada que barre automaticamente el espacio de configuraciones (numero de instancias, batch sizes, backends, formatos de precision) midiendo throughput bajo restricciones SLO de latencia, y emite un reporte con la config recomendada. No reemplaza tu intuicion, pero te ahorra dias de prueba y error cuando tienes varios modelos candidatos.</p>
 <pre><code class="language-bash"># Instalacion y corrida tipica
 pip install triton-model-analyzer
-triton_model_analyzer \
+model-analyzer profile \
   --model-repository=./model_repository \
-  --client-config=./perf_analyzer.yaml \
   --profile-models=resnet50 \
   --export-path=./analysis_results</code></pre>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
@@ -380,21 +375,23 @@ output [
   { name: "DETECTIONS" data_type: TYPE_FP32 dims: [ -1, 6 ] }
 ]
 
-ensemble_step {
-  model_name: "yolo_v8"
-  input_map  { key: "images" value: "RAW_IMAGE" }
-  output_map { key: "boxes"  value: "bboxes" }
-}
-ensemble_step {
-  model_name: "classifier"
-  input_map  { key: "image" value: "RAW_IMAGE" }
-  input_map  { key: "boxes" value: "bboxes" }
-  output_map { key: "labels" value: "DETECTIONS" }
-}
-
-instance_group [
-  { count: 1 kind: KIND_GPU gpus: [ 0 ] }
-]</code></pre>
+ensemble_scheduling {
+  step [
+    {
+      model_name: "yolo_v8"
+      model_version: -1
+      input_map  { key: "images" value: "RAW_IMAGE" }
+      output_map { key: "boxes"  value: "bboxes" }
+    },
+    {
+      model_name: "classifier"
+      model_version: -1
+      input_map  { key: "image" value: "RAW_IMAGE" }
+      input_map  { key: "boxes" value: "bboxes" }
+      output_map { key: "labels" value: "DETECTIONS" }
+    }
+  ]
+}</code></pre>
 <p>Cliente Python usando <code>tritonclient.http</code>:</p>
 <pre><code class="language-python">import tritonclient.http as httpclient
 import numpy as np
@@ -402,16 +399,16 @@ import numpy as np
 client = httpclient.InferenceServerClient(url="localhost:8000")
 
 # Imagen raw 1080p
-raw = np.random.randint(0, 255, size=(1080, 1920, 3), dtype=np.uint8)
+raw = np.random.randint(0, 255, size=(1, 1080, 1920, 3), dtype=np.uint8)  # [batch, H, W, C]
 inp = httpclient.InferInput("RAW_IMAGE", raw.shape, "UINT8")
 inp.set_data_from_numpy(raw)
 
 res = client.infer(model_name="vision_pipeline", inputs=[inp])
 detections = res.as_numpy("DETECTIONS")
-print(f"{len(detections)} objetos en escena")    # ej: 7 objetos</code></pre>
-<p><strong>Verificacion numerica manual</strong>: si <code>yolo_v8</code> retorna N cajas y <code>classifier</code> retorna M < N labels, hay una caja sin clasificar. Conteo esperado: <code>detections.shape[0] == classifier_labels.shape[0]</code>.</p>
+print(f"{detections.shape[1]} objetos en escena")    # ej: 7 objetos</code></pre>
+<p><strong>Verificacion numerica manual</strong>: si <code>yolo_v8</code> retorna N cajas y <code>classifier</code> retorna M &lt; N labels, hay una caja sin clasificar. Conteo esperado: <code>detections.shape[0] == classifier_labels.shape[0]</code>.</p>
 <h3>5.2 LLM serving con control de version por tenant</h3>
-<p>Para servir el mismo LLM en dos versiones (A/B test entre INT4 y FP8) y rutear por tenant via header HTTP:</p>
+<p>Para servir el mismo LLM en dos versiones (A/B test entre INT4 y FP8) y elegir la version por tenant. Ojo: Triton no rutea por header; la decision la toma tu gateway o tu cliente al fijar <code>model_version</code>:</p>
 <pre><code class="language-protobuf">name: "llama_7b"
 platform: "pytorch_libtorch"
 version_policy: { latest: { num_versions: 2 } }   # mantiene v1 y v2 cargadas
@@ -426,8 +423,8 @@ import numpy as np
 
 client = httpclient.InferenceServerClient(url="localhost:8000")
 
-# Tenant A recibe v2, tenant B recibe v1
-headers = {"triton_tenant_id": "tenant_a"}
+# Tu gateway resuelve el tenant y elige la version: tenant A recibe v2, tenant B recibe v1
+headers = {"x-tenant-id": "tenant_a"}  # solo para tu trazabilidad, Triton no lo usa para rutear
 inp = httpclient.InferInput("input_ids", [128], "INT64")
 inp.set_data_from_numpy(np.zeros(128, dtype=np.int64))
 
@@ -437,7 +434,7 @@ res = client.infer(
     headers=headers,
     model_version="2",        # explicito, requerido en A/B
 )</code></pre>
-<p><strong>Verificacion numerica manual</strong>: con cuantizacion INT4, las log-probabilidades tienen menor rango dinamico que en FP16. Si tu harness de evaluacion mide perplexity y p99 sube > 5% respecto a la version FP8, hay drift de calibracion que requiere recalibrar.</p>
+<p><strong>Verificacion numerica manual</strong>: con cuantizacion INT4, las log-probabilidades tienen menor rango dinamico que en FP16. Si tu harness de evaluacion mide perplexity y esta sube > 5% respecto a la version FP8, hay drift de calibracion que requiere recalibrar.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>6.1 Problema: OOM al activar batching dinamico</h3>
 <p><strong>Sintoma</strong>: el servicio cargaba bien con <code>max_batch_size: 1</code>, pero al subir a 32 el contenedor muere con <code>CUDA_ERROR_OUT_OF_MEMORY</code> en la primera peticion.</p>
@@ -449,8 +446,8 @@ instance_group [ { count: 4 kind: KIND_GPU gpus: [ 0 ] } ]   # 4 replicas = 4x V
 <p><strong>Soluciones (en orden de ganancia)</strong>:</p>
 <ol>
   <li><strong>Bajar <code>count</code> en <code>instance_group</code></strong>: cada instancia replica el modelo entero en VRAM. Si necesitas paralelismo, replica 2 maximo.</li>
-  <li><strong>Migrar el formato a TensorRT</strong> con <code>enable_memory_arena=true</code>: el plan TensorRT reusa memoria entre instancias en configuraciones avanzadas.</li>
-  <li><strong>Reducir <code>max_batch_size</code></strong>: NO escala linealmente (alli viven los weights), pero si tu modelo usa atencion, el cache KV si escala con batch, y ahi es donde se va la VRAM.</li>
+  <li><strong>Migrar el formato a TensorRT</strong> con precision FP16 o INT8: el plan ocupa menos VRAM por instancia que el mismo modelo en FP32.</li>
+  <li><strong>Reducir <code>max_batch_size</code></strong>: los weights NO escalan con el batch (viven una vez por instancia), pero las activaciones y, si tu modelo usa atencion, el cache KV si escalan con el batch, y ahi es donde se va la VRAM.</li>
 </ol>
 <h3>6.2 Problema: Latencia p99 se dispara bajo carga concurrente</h3>
 <p><strong>Sintoma</strong>: con 1 cliente tienes p99 = 45 ms, pero con 32 clientes concurrentes sube a 850 ms. La grafica de Prometheus parece una escalera hacia arriba.</p>
@@ -460,41 +457,38 @@ instance_group [ { count: 4 kind: KIND_GPU gpus: [ 0 ] } ]   # 4 replicas = 4x V
   --concurrency-range=1:64 \
   --measurement-mode=count_windows \
   --measurement-request-count=2000 \
-  --latency-report-file=latency_report.json</code></pre>
+  --latency-report-file=latency_report.csv</code></pre>
 <p><strong>Solucion</strong>: en <code>config.pbtxt</code> baja <code>max_queue_delay_microseconds</code> y desactiva niveles de prioridad:</p>
 <pre><code class="language-protobuf">dynamic_batching {
   max_queue_delay_microseconds: 50      # antes: 200
   preferred_batch_size: [ 4, 8 ]         # reducir el "sweet spot"
-}
-priority_levels: 1                        # antes: 2</code></pre>
+  priority_levels: 1                     # antes: 2
+}</code></pre>
 <p><strong>Explicacion cuantitativa</strong>: cuando el delay es alto, peticiones de baja latencia quedan en cola esperando mas carga. Bajar el delay sacrifica throughput pero recupera p99. Es el trade-off clasico de una cola M/M/c con servidor finito.</p>
 <h3>6.3 Problema: Backend Python falla silenciosamente en warmup</h3>
 <p><strong>Sintoma</strong>: el modelo carga (<code>server_status</code> dice "ready"), pero la primera peticion tarda 30 segundos y se cae con timeout.</p>
 <p><strong>Causa tipica</strong>: el backend Python no compila ni aloca caches hasta la primera invocacion. La primera peticion paga el costo del warmup.</p>
-<p><strong>Deteccion</strong>: en logs verbose busca <code>Execution context is not initialized</code> antes del timeout.</p>
+<p><strong>Deteccion</strong>: en los logs verbose compara el momento en que el modelo pasa a <code>READY</code> con el de la primera inferencia: si la primera tarda segundos y las siguientes milisegundos, es warmup.</p>
 <p><strong>Solucion</strong>: declarar entradas y salidas de warmup en <code>config.pbtxt</code>:</p>
 <pre><code class="language-protobuf">name: "custom_model"
-platform: "python"
-input  [ { name: "x" data_type: TYPE_FP32 dims: [ -1, 784 ] } ]
-output [ { name: "y" data_type: TYPE_FP32 dims: [ -1, 10  ] } ]
+backend: "python"
+max_batch_size: 8
+input  [ { name: "x" data_type: TYPE_FP32 dims: [ 784 ] } ]
+output [ { name: "y" data_type: TYPE_FP32 dims: [ 10 ] } ]
 
-model_warmup_input [
+model_warmup [
   {
-    name: "x"
+    name: "warmup_batch8"
     batch_size: 8
-    random_data: true
-  }
-]
-model_warmup_output [
-  {
-    name: "y"
-    batch_size: 8
-    random_data: true
+    inputs {
+      key: "x"
+      value: { data_type: TYPE_FP32 dims: [ 784 ] random_data: true }
+    }
   }
 ]</code></pre>
 <p>Y en el <code>model.py</code>:</p>
 <pre><code class="language-python">import numpy as np
-import triton_python_backend as tpb
+import triton_python_backend_utils as pb_utils
 
 class TritonPythonModel:
     def initialize(self, args):
@@ -507,47 +501,55 @@ class TritonPythonModel:
     def execute(self, requests):
         responses = []
         for req in requests:
-            x = req.get_input_tensor("x").as_numpy()
+            x = pb_utils.get_input_tensor_by_name(req, "x").as_numpy()
             y = self.model.predict(x)
-            out = tpb.Tensor("y", y.astype(np.float32))
-            responses.append(tpb.InferenceResponse([out]))
+            out = pb_utils.Tensor("y", y.astype(np.float32))
+            responses.append(pb_utils.InferenceResponse(output_tensors=[out]))
         return responses</code></pre>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>7.1 Concurrent model execution para mix de workloads</h3>
-<p>Si tienes un modelo "bestia" (LLM 7B) que usa 90% de la GPU y un modelo "raton" (clasificador chico) que usa 2%, lo natural es separarlos en GPUs distintas. Pero ¿que pasa cuando el raton recibe picos de trafico y el LLM esta idle? Habilitas <strong>priority levels</strong> y <strong>model rate limiter</strong>:</p>
-<pre><code class="language-protobuf"># Clasificador: priority alta, rate limited
+<p>Si tienes un modelo "bestia" (LLM 7B) que usa 90% de la GPU y un modelo "raton" (clasificador chico) que usa 2%, lo natural es separarlos en GPUs distintas. Pero ¿que pasa cuando el raton recibe picos de trafico y el LLM esta idle? Habilitas el <strong>rate limiter</strong> (arranca el server con <code>--rate-limit=execution_count</code>) y le das mas prioridad al raton:</p>
+<pre><code class="language-protobuf"># Clasificador: priority alta (1)
 instance_group [
   {
     count: 1
     kind: KIND_GPU
     gpus: [ 0 ]
     rate_limiter {
-      resources [ { name: "R1" count: 10 } ]    # limita compute priority
+      resources [ { name: "R1" count: 1 } ]    # recurso virtual compartido
+      priority: 1
     }
   }
 ]</code></pre>
-<pre><code class="language-protobuf"># LLM: priority baja, pero ejecuciones largas
-dynamic_batching {
-  priority_levels: 3
-  default_priority_level: 2
-}</code></pre>
-<p>El scheduler del LLM cede GPU cycles cuando llegan peticiones del clasificador. No es perfecto — el aislamiento real requiere MPS o MIG — pero te salva de tener que escribir un orquestador custom.</p>
+<pre><code class="language-protobuf"># LLM: priority baja (4), pero ejecuciones largas; comparte el recurso R1
+instance_group [
+  {
+    count: 1
+    kind: KIND_GPU
+    gpus: [ 0 ]
+    rate_limiter {
+      resources [ { name: "R1" count: 1 } ]
+      priority: 4
+    }
+  }
+]</code></pre>
+<p>Como ambas instancias comparten el recurso <code>R1</code>, solo una ejecuta a la vez, y el clasificador (prioridad 1) recibe cuatro veces mas turnos que el LLM (prioridad 4). No es perfecto — el aislamiento real requiere MPS o MIG — pero te salva de tener que escribir un orquestador custom.</p>
 <h3>7.2 Response cache para modelos deterministas</h3>
 <p>Si tu modelo es determinista (sin dropout, sin sampling aleatorio, mismo input = mismo output), Tritonserver puede cachear respuestas identicas:</p>
 <pre><code class="language-protobuf">response_cache {
   enable: true
-  cache_size: 104857600      # 100 MB de cache
-}</code></pre>
-<p><strong>Caso tipico</strong>: recomendaciones para usuarios cold-start donde el mismo embedding de entrada se consulta multiples veces en una ventana de segundos. La ganancia esperada es 30-50% en throughput bajo trafico repetitivo.</p>
-<p><strong>Trade-off</strong>: memoria RAM del proceso servidor vs latencia en cache hits. No lo uses para LLMs (el espacio de estados es efectivamente infinito y el cache hit rate sera 0.001%).</p>
+}
+# ademas, al arrancar el server: --cache-config=local,size=104857600   (100 MB de cache)</code></pre>
+<p><strong>Caso tipico</strong>: recomendaciones para usuarios cold-start donde el mismo embedding de entrada se consulta multiples veces en una ventana de segundos. La ganancia depende del hit rate: con un 40% de aciertos, la GPU ve 40% menos peticiones.</p>
+<p><strong>Trade-off</strong>: memoria RAM del proceso servidor vs latencia en cache hits. No lo uses para LLMs (el espacio de entradas es practicamente infinito y el hit rate sera casi nulo).</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Resumen ejecutivo, sin relleno:</p>
 <ul>
   <li><strong>Un solo servidor, multiples modelos</strong>: olvidaste coordinar N FastAPIs, cada uno con su Dockerfile y su health check distinto. Ahorro de complejidad: enorme.</li>
-  <li><strong>Dynamic batching optimo sin tocar cliente</strong>: el throughput sube 3-8x automaticamente segun patron de trafico real.</li>
-  <li><strong>Backends intercambiables</strong>: migras ResNet de ONNX a TensorRT sin cambiar una linea del cliente. Mismo <code>model_name</code>, misma firma de I/O.</li>
+  <li><strong>Dynamic batching optimo sin tocar cliente</strong>: el throughput puede subir varias veces segun el modelo y el patron de trafico real (mide con <code>perf_analyzer</code>).</li>
+  <li><strong>Backends intercambiables</strong>: migras ResNet de ONNX a TensorRT cambiando el <code>config.pbtxt</code> del servidor, sin tocar una linea del cliente. Mismo <code>model_name</code>, misma firma de I/O.</li>
   <li><strong>Metricas Prometheus nativas</strong> en <code>:8002/metrics</code>: p99, qps, GPU util, queue depth, cache hits. Sale listo para Grafana.</li>
-  <li><strong>Versionado y A/B testing</strong> declarativo en <code>config.pbtxt</code>: dos versiones del mismo modelo conviviendo, etiquetadas por header o por query parameter.</li>
+  <li><strong>Versionado y A/B testing</strong> declarativo en <code>config.pbtxt</code>: dos versiones del mismo modelo conviviendo, seleccionadas por <code>model_version</code> (en la URL <code>/v2/models/{nombre}/versions/{v}/infer</code>).</li>
 </ul>
 <p><strong>Mini-checklist antes de poner Triton en produccion</strong>:</p>
 <pre><code class="language-bash"># 1. Validar que el server carga limpio

@@ -150,7 +150,7 @@ $$r' = S \cdot (q - Z)$$
 $$\epsilon_{quant} = \mathbb{E}\left[|r - r'|^2\right]$$
 <p>Para distribuciones aproximadamente uniformes en $[r_{\min}, r_{\max}]$, este error se aproxima a:</p>
 $$\epsilon_{quant} \approx \frac{S^2}{12} = \frac{(r_{\max} - r_{\min})^2}{12 \cdot (2^b - 1)^2}$$
-<p>Con $b = 8$, tienes $2^8 - 1 = 255$ niveles, y el error cuadratico medio por valor es proporcional a $(r_{\max} - r_{\min})^2 / 778815$. Lo que importa: pasar de <code>float32</code> a <code>int8</code> te da un factor de compresion de $4\times$ en tamano de modelo (de 4 bytes a 1 byte por parametro), con un error de cuantizacion que en modelos bien calibrados degrada la accuracy entre $0.5\%$ y $2\%$ en tareas de clasificacion estandar.</p>
+<p>Con $b = 8$, tienes $2^8 - 1 = 255$ niveles, y el error cuadratico medio por valor es proporcional a $(r_{\max} - r_{\min})^2 / 780300$ (12 por $255^2$). Lo que importa: pasar de <code>float32</code> a <code>int8</code> te da un factor de compresion de $4\times$ en tamano de modelo (de 4 bytes a 1 byte por parametro), con un error de cuantizacion que en modelos bien calibrados degrada la accuracy entre $0.5\%$ y $2\%$ en tareas de clasificacion estandar.</p>
 <p>El tamano total del modelo en memoria es:</p>
 $$M_{model} = N_{params} \cdot \frac{b_{precision}}{8}$$
 <p>Para una MobileNetV2 con $N_{params} = 3.5 \times 10^6$:</p>
@@ -173,7 +173,7 @@ $$E_{total} = P_{idle} \cdot T_{idle} + P_{active} \cdot T_{infer}$$
   <li><strong>Asigna tensores</strong> en memoria con el layout cuantizado correcto.</li>
   <li><strong>Ejecuta el grafo de operadores</strong> usando implementaciones optimizadas (XNNPACK por defecto en ARM, GPU delegate opcional, EdgeTPU delegate para Coral).</li>
 </ol>
-<p>El bundle pesa entre 1.5 MB y 2 MB dependiendo de la plataforma, contra los 500+ MB de TensorFlow completo. Esto es critico cuando tu target es un dispositivo con 16 MB de flash y 4 MB de PSRAM, como un ESP32-S3 con camara.</p>
+<p>El bundle pesa entre 1.5 MB y 2 MB dependiendo de la plataforma, contra los 500+ MB de TensorFlow completo. Esto es critico cuando tu target es un dispositivo Linux pequeno (una Raspberry Pi Zero, un SBC con poca RAM). En un microcontrolador como un ESP32-S3 con camara (16 MB de flash, 4 MB de PSRAM) ya no usas <code>tflite-runtime</code> de Python sino TensorFlow Lite for Microcontrollers, en C++.</p>
 <p>El flujo interno es:</p>
 <pre><code class="language-text">[TFLite Model .tflite] --&gt; [FlatBuffer Parser] --&gt; [Operator Graph]
                                                           |
@@ -207,7 +207,7 @@ print(f"Input zero_point: {input_details[0]['quantization'][1]}")  # -128
 # Pre-procesamiento con cuantizacion manual (cuando el input viene en float32)
 scale, zero_point = input_details[0]['quantization']
 raw = np.random.random_sample(input_details[0]['shape']).astype(np.float32)
-input_data = ((raw / scale) + zero_point).clip(-128, 127).astype(np.int8)
+input_data = np.round((raw / scale) + zero_point).clip(-128, 127).astype(np.int8)
 
 # Inferencia
 interpreter.set_tensor(input_details[0]['index'], input_data)
@@ -303,7 +303,7 @@ class EdgeInferenceEngine:
             lib_path = _DELEGATES[device]
             try:
                 delegates.append(tflite.load_delegate(lib_path))
-            except OSError as exc:
+            except (OSError, ValueError):  # load_delegate lanza ValueError si no puede cargar la libreria
                 # Fallback explicito a CPU si el delegate no esta disponible
                 # (driver ausente, firmware viejo, etc).
                 self._device = DeviceTarget.CPU
@@ -446,7 +446,7 @@ def preprocess_uint8_image(raw: np.ndarray, spec: TensorSpec) -&gt; np.ndarray:
     assert raw.dtype == np.uint8
     # Los inputs ya fueron calibrados: uint8 [0,255] -&gt; int8 [-128, 127]
     # Verificacion: si spec.quant.scale == 1.0 y zp == -128, este shift es correcto
-    return (raw.astype(np.int8) - 128)
+    return (raw.astype(np.int16) - 128).astype(np.int8)  # int16 evita el overflow de uint8 -> int8
 
 
 def postprocess_topk(output: np.ndarray, spec: TensorSpec, k: int = 3):
@@ -471,10 +471,10 @@ engine.warmup(n_iterations=5)
 
 def process_frame(frame_uint8: np.ndarray):
     # Verificacion numerica esperada:
-    #   frame fp32 -&gt; logit [3.2, 1.1, -0.5, 0.0]
-    #   mismo frame int8 con S=0.025, Z=-128 -&gt; int8 [120, 89, 45, 64]
-    #   dequant -&gt; [3.10, 2.18, 0.28, 0.30] -&gt; softmax -&gt; [0.66, 0.23, 0.07, 0.04]
-    #   argmax coincide (clase 0), confidence calibrado difiere ~3% relativo
+    #   frame fp32 -&gt; logit [3.2, 1.1, -0.5, 0.0] -&gt; softmax [0.842, 0.103, 0.021, 0.034]
+    #   mismo frame int8 con S=0.03, Z=0 -&gt; int8 [107, 37, -17, 0]
+    #   dequant -&gt; [3.21, 1.11, -0.51, 0.00] -&gt; softmax [0.842, 0.103, 0.020, 0.034]
+    #   argmax coincide (clase 0), confidence difiere &lt;0.1% relativo
     result = engine.predict(
         frame_uint8,
         preprocess=preprocess_uint8_image,
@@ -482,19 +482,19 @@ def process_frame(frame_uint8: np.ndarray):
     )
     # result.latency_ms tipicamente 8-15 ms en Jetson Nano
     return result</code></pre>
-<p><strong>Caso 2: Keyword spotting en microcontrolador</strong> (300 KB de modelo, corriendo en Cortex-M7):</p>
+<p><strong>Caso 2: Keyword spotting</strong> (modelo de ~300 KB; en un Cortex-M7 real lo despliegas con TFLite Micro en C++, aqui el mismo engine en un SBC Linux):</p>
 <pre><code class="language-python"># Mismo engine, pero ahora el input son features MFCC
 mfcc_frame = np.frombuffer(audio_mfcc_buffer, dtype=np.int8).reshape(1, 49, 10)
 result = engine.predict(mfcc_frame)
 if result.prediction == 0 and result.confidence &gt; 0.85:
     trigger_action()</code></pre>
 <p><strong>Caso 3: Anomalia detection en telemetria industrial</strong> (autoencoder cuantizado):</p>
-<pre><code class="language-python"># Window shape (1, 60, 8) int8 -&gt; reconstruccion (1, 16) float
+<pre><code class="language-python"># Window shape (1, 60, 8) int8 -&gt; reconstruccion (1, 16) float (las ultimas 2 muestras: 2 x 8 = 16 valores)
 telemetry_window = np.load("window.npy").astype(np.int8)
 result = engine.predict(telemetry_window)
 # Comparar reconstruccion contra seccion del input
 mse = float(np.mean(
-    (result.raw_output - telemetry_window[0, -16:].flatten().astype(np.float32)) ** 2
+    (result.raw_output - telemetry_window[0, -2:].flatten().astype(np.float32)) ** 2
 ))
 if mse &gt; ANOMALY_THRESHOLD:
     send_alert(mse)</code></pre>
@@ -517,7 +517,9 @@ disagreement = 0
 for sample in validation_samples[:100]:
     interp_fp32.set_tensor(fp_in["index"], sample.astype(np.float32))
     interp_fp32.invoke()
-    interp_int8.set_tensor(int_in["index"], sample.astype(np.int8))
+    s_in, z_in = int_in["quantization"]  # cuantizar el input real, no solo castear a int8
+    q_sample = np.clip(np.round(sample / s_in + z_in), -128, 127).astype(np.int8)
+    interp_int8.set_tensor(int_in["index"], q_sample)
     interp_int8.invoke()
     fp_pred = np.argmax(interp_fp32.get_tensor(fp_out["index"]))
     int_pred = np.argmax(interp_int8.get_tensor(int_out["index"]))
@@ -530,8 +532,8 @@ print(f"Disagreement fp32 vs int8: {disagreement}/100")
 <p><strong>Soluciones</strong> (en orden de esfuerzo):</p>
 <ol>
   <li><strong>Recalibrar con un dataset representativo</strong>. Minimo 500-1000 samples que cubran las clases y condiciones reales (luz, angulo, ruido, etc.).</li>
-  <li><strong>Usar cuantizacion per-channel</strong> en vez de per-tensor. Esto aplica $S$ y $Z$ por canal de convolution en vez de por todo el tensor, capturando rangos locales. Requiere modelo entrenado con <code>quantization-aware training</code>.</li>
-  <li><strong>Re-entrenar con QAT</strong>. Inserta nodos de quantizacion simulada durante el forward pass de entrenamiento; el modelo aprende a ser robusto al ruido. El error tipicamente baja de 3-5% a <0.5%.</li>
+  <li><strong>Usar cuantizacion per-channel</strong> en vez de per-tensor. Esto aplica $S$ y $Z$ por canal de convolution en vez de por todo el tensor, capturando rangos locales. El converter de TFLite ya la usa por defecto para los pesos de convolucion en post-training int8; verifica que no la desactivaste ni la perdiste al exportar.</li>
+  <li><strong>Re-entrenar con QAT</strong>. Inserta nodos de quantizacion simulada durante el forward pass de entrenamiento; el modelo aprende a ser robusto al ruido. El error suele bajar de forma notable (hasta niveles de &lt;0.5% en muchos casos; depende del modelo).</li>
 </ol>
 <p><strong>Problema 2: "La primera inferencia tarda 800 ms, las siguientes 12 ms"</strong></p>
 <p>El primer <code>invoke()</code> paga el costo de lazy initialization del kernel XNNPACK, allocation de buffers intermedios, y cache misses. Esto NO es un bug, es el comportamiento esperado, pero rompe tests que asumen latencia estable.</p>
@@ -542,16 +544,16 @@ print(f"Disagreement fp32 vs int8: {disagreement}/100")
   <li>Pool de <code>Interpreter</code> instances: pre-crear N al startup y asignarlos round-robin. Paraleliza el primer request entre workers.</li>
 </ol>
 <p><strong>Problema 3: "OOM al cargar el modelo en un MCU con 4 MB de PSRAM"</strong></p>
-<p>El modelo cabe en flash (1.8 MB), pero al cargarlo el interpreter reserva arena para tensores intermedios. La arena por defecto se calcula automaticamente; a veces sobreestima.</p>
+<p>El modelo cabe en flash (1.8 MB), pero al cargarlo el interpreter reserva arena para tensores intermedios. En TFLite Micro la arena la fijas tu (el tamano del buffer <code>tensor_arena</code>): si la sobreestimas no cabe en la RAM, y si la subestimas <code>AllocateTensors()</code> falla.</p>
 <p><strong>Soluciones</strong>:</p>
 <ol>
-  <li><strong>Reducir el batch size</strong> a 1 explicitamente en la conversion (<code>converter.optimizations = [tf.lite.Optimize.DEFAULT]</code> no siempre lo hace).</li>
-  <li><strong>Eliminar tensores no usados</strong> del grafo antes de convertir (<code>converter.target_spec.supported_ops = [...]</code> selectivo).</li>
+  <li><strong>Reducir el batch size</strong> a 1 explicitamente al exportar (fija el input shape en <code>[1, ...]</code>; <code>converter.optimizations = [tf.lite.Optimize.DEFAULT]</code> solo controla la cuantizacion, no el batch).</li>
+  <li><strong>Simplificar el grafo</strong> antes de convertir (quitar ramas de entrenamiento y operadores no usados) y restringir <code>converter.target_spec.supported_ops</code> a <code>TFLITE_BUILTINS_INT8</code> para no arrastrar ops en float.</li>
   <li>En C++, usar <code>MicroInterpreter</code> con arena fija y validar el retorno <code>kTfLiteError</code> en lugar de OOM silente. En MicroPython/CircuitPython, hay wrappers con arena preasignada.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>Optimizacion 1: Delegado XNNPACK vs implementacion de referencia</strong></p>
-<p>XNNPACK esta activado por defecto en ARM, pero solo para operaciones que el converter marco como soportadas. Si tu modelo todavia tiene capas <code>float32</code> (comun en la cabeza de modelos con BatchNorm no fusionada), esas caen a la implementacion de referencia, que es 5-10x mas lenta.</p>
+<p>XNNPACK esta activado por defecto en ARM, pero solo acelera los operadores que soporta. Los que no (operadores custom, capas con tipos mixtos o BatchNorm no fusionada) caen a la implementacion de referencia, que puede ser varias veces mas lenta (mide en tu modelo).</p>
 <p><strong>Trade-off</strong>: convertir esas capas finales a <code>int8</code> introduce un error de cuantizacion que se propaga al output. La decision depende del budget de accuracy.</p>
 <pre><code class="language-python"># Inspeccionar que operaciones estan delegadas (API interna, version-dependiente)
 from tflite_runtime import interpreter as tflite_mod
@@ -573,9 +575,9 @@ def benchmark_device(model_path, device, n=50):
 cpu_stats = benchmark_device("model.tflite", DeviceTarget.CPU)
 print(cpu_stats)
 # Si tenias GPU delegate: gpu_stats = benchmark_device(...)
-# Ratio tipico CPU/GPU para CNN: 3-8x</code></pre>
+# Ratio CPU/GPU para CNN: depende del dispositivo y del modelo, mide en tu hardware</code></pre>
 <p><strong>Optimizacion 2: Batching adaptativo para video</strong></p>
-<p>En vez de procesar 1 frame por <code>invoke()</code>, acumular N frames y procesarlos juntos. El throughput sube linealmente hasta que el cuello pasa a memoria.</p>
+<p>En vez de procesar 1 frame por <code>invoke()</code>, acumular N frames y procesarlos juntos. El throughput sube (hasta que el cuello pasa a memoria) siempre que el modelo acepte ese batch.</p>
 <pre><code class="language-python">from queue import Empty, Queue
 import numpy as np
 
@@ -590,18 +592,20 @@ def adaptive_batch_predict(engine, frame_queue: Queue, max_batch: int = 8):
     if not batch:
         return []
     stacked = np.stack(batch, axis=0)
+    # Requiere un modelo con batch dinamico, o interpreter.resize_tensor_input(...) +
+    # allocate_tensors(); con el input fijo [1, ...] predict() lanza ValueError
     result = engine.predict(stacked)
     # result.raw_output shape: (N, num_classes)
     return [result.raw_output[i] for i in range(len(batch))]</code></pre>
-<p><strong>Trade-off</strong>: la latencia del primer frame ahora es $L_{batch}$, no $L_{single}$. Si necesitas respuesta en <20 ms, batching rompe tu SLA. Perfila con <code>time.perf_counter()</code> antes de asumir.</p>
+<p><strong>Trade-off</strong>: la latencia del primer frame ahora es $L_{batch}$, no $L_{single}$. Si necesitas respuesta en &lt;20 ms, batching rompe tu SLA. Perfila con <code>time.perf_counter()</code> antes de asumir.</p>
 <p><strong>Optimizacion 3: Pre-cache del delegate library</strong></p>
-<p>En sistemas que arrancan rapido (cold-boot a inferencia en <2 segundos), cargar la libreria del delegate en cada import cuesta 200-500 ms. Si usas Coral, pre-carga <code>libedgetpu.so.1</code> al startup del proceso, antes de aceptar conexiones.</p>
+<p>En sistemas que arrancan rapido (cold-boot a inferencia en &lt;2 segundos), cargar la libreria del delegate en cada import puede costar cientos de ms. Si usas Coral, pre-carga <code>libedgetpu.so.1</code> al startup del proceso, antes de aceptar conexiones.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Edge AI con <code>tflite-runtime</code> no es una tecnologia futurista. Es una decision pragmatica que toma la inferencia y la pone donde los datos nacen. Esto es lo que tienes que llevarte:</p>
 <ul>
   <li><strong>La cuantizacion int8 te da $4\times$ compresion en modelo</strong> a cambio de $0.5\%$ a $2\%$ de degradacion en accuracy si calibras bien. No es magia, es $q = \text{round}(r/S + Z)$.</li>
   <li><strong>Latencia de borde es predecible</strong>: $L_{edge}$ no tiene varianza de red ni de cola de servidor. Si necesitas SLA estricto, esta es tu unica opcion seria.</li>
-  <li><strong><code>tflite-runtime</code> pesa ~2 MB</strong> y no requiere TensorFlow completo. Funciona en Raspberry Pi, Jetson, Coral, ESP32-S3 con PSRAM, hasta telefonos Android viejos.</li>
+  <li><strong><code>tflite-runtime</code> pesa ~2 MB</strong> y no requiere TensorFlow completo. Funciona en Raspberry Pi, Jetson, Coral y cualquier Linux ARM/x86 (en microcontroladores como el ESP32-S3 usas TFLite Micro, no esta libreria).</li>
   <li><strong>Warmup explicito es obligatorio</strong>. Sin <code>warmup(n_iterations=3)</code>, tu primera inferencia mide 800 ms y rompe tests, dashboards, y promesas de SLA.</li>
   <li><strong>Fallback a CPU cuando el delegate falla</strong>. Un Coral desconectado o un driver GPU que no cargo no pueden tumbar tu servicio. El engine de la seccion 4 ya lo maneja.</li>
 </ul>
@@ -618,7 +622,7 @@ checklist = {
     "input_shape_validation_enabled": True,                # rechaza shapes invalidos
     "arena_memory_peak_measured": True,                    # RSS durante invoke()
 }</code></pre>
-<p>Pilas con esto: el 90% de los sistemas de ML en produccion que se rompen a las 3am no fallan por el modelo. Fallan por la infraestructura que rodea el modelo. Edge AI elimina capas enteras de esa infraestructura fragil, y te deja con un sistema que sigue trabajando cuando el resto del mundo se cayo. Eso es lo que vale, y por eso te lo cuento con la cicatriz del cliente de Cali y los 18 mil dolares de esa madrugada. 🎯</p>
+<p>Pilas con esto: la mayoria de los sistemas de ML en produccion que se rompen a las 3am no fallan por el modelo. Fallan por la infraestructura que rodea el modelo. Edge AI elimina capas enteras de esa infraestructura fragil, y te deja con un sistema que sigue trabajando cuando el resto del mundo se cayo. Eso es lo que vale, y por eso te lo cuento con la cicatriz del cliente de Cali y los 18 mil dolares de esa madrugada. 🎯</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-236365-tensorrt/">Anterior</a>

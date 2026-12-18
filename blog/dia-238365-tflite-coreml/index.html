@@ -137,7 +137,7 @@ nav {
 <p><code>coremltools</code> es esa maquina repulgadora: toma la "receta artesanal" (tu modelo entrenado) y la prepara para produccion en serie sobre Apple Silicon.</p>
 <h3>1.2 La matematica formal</h3>
 <p>La operacion matematica central de la conversion mobile es la <strong>cuantizacion lineal</strong> de pesos y activaciones. Sin esto no hay Core ML "production-grade" que valga.</p>
-<p><strong>Cuantizacion afin per-tensor simetrica</strong> mapea valores reales $r \in [r_{\min}, r_{\max}]$ a enteros $q \in [q_{\min}, q_{\max}]$ (tipicamente $[-128, 127]$ para int8 o $[-127, 127]$ excluyendo $-128$ para simetria perfecta):</p>
+<p><strong>Cuantizacion lineal afin per-tensor</strong> mapea valores reales $r \in [r_{\min}, r_{\max}]$ a enteros $q \in [q_{\min}, q_{\max}]$ (tipicamente $[-128, 127]$ para int8 o $[-127, 127]$ excluyendo $-128$ para simetria perfecta):</p>
 $$s = \frac{r_{\max} - r_{\min}}{q_{\max} - q_{\min}}, \quad z = q_{\min} - \text{round}\!\left(\frac{r_{\min}}{s}\right)$$
 <p>donde $s$ es la <strong>escala</strong> (factor de compresion, numero en coma flotante) y $z$ es el <strong>cero-point</strong> (desplazamiento entero). La conversion round-trip queda:</p>
 $$q = \text{round}\!\left(\frac{r}{s}\right) + z$$
@@ -152,13 +152,13 @@ $$r \approx s(q - z)$$
 </ul>
 <p><strong>Cuantizacion por canal (per-channel)</strong> aplica una escala $s_c$ y cero-point $z_c$ distintos a cada canal de salida del kernel de convolucion, preservando accuracy pero aumentando ligeramente el tamano del modelo:</p>
 $$W_{q}^{(c)} = \text{round}\!\left(\frac{W^{(c)}}{s_c}\right) + z_c$$
-<p>Esto es lo que usa <code>coremltools</code> por defecto en cuantizacion moderna (post-iOS 16). El modelo cuido el <strong>error de cuantizacion cuadratico medio</strong>:</p>
-$$\mathcal{E}_Q = \mathbb{E}_{r \sim \mathcal{D}}\!\left[(r - s(\text{round}(r/s) + z))^2\right]$$
+<p>Esto es lo que usa <code>coremltools</code> por defecto en cuantizacion moderna (post-iOS 16). Se define el <strong>error de cuantizacion cuadratico medio</strong>:</p>
+$$\mathcal{E}_Q = \mathbb{E}_{r \sim \mathcal{D}}\!\left[\left(r - s\,(q - z)\right)^2\right], \quad q = \text{round}\!\left(\frac{r}{s}\right) + z$$
 <p>donde $\mathcal{D}$ es la distribucion empirica de pesos del modelo. Minimizar $\mathcal{E}_Q$ eligiendo bien $[r_{\min}, r_{\max}]$ es el objetivo de la <strong>calibracion</strong>: pasar un dataset representativo por el modelo, observar el rango real de activaciones capa por capa, y ajustar los parametros $s, z$.</p>
-<p>Cuando $s$ y $z$ estan bien elegidos, el <strong>error relativo medio</strong> suele quedar por debajo del 1% en pesos y entre 1-3% en activaciones, suficiente para que el accuracy del modelo cuantizado baje menos de 2 puntos porcentuales respecto al original.</p>
+<p>Cuando $s$ y $z$ estan bien elegidos, el <strong>error relativo medio</strong> suele quedar del orden de 1% en pesos y de 1-3% en activaciones (ordenes de magnitud tipicos, no una garantia), suficiente para que el accuracy del modelo cuantizado baje menos de 2 puntos porcentuales respecto al original.</p>
 <h2>2. Como <code>coremltools</code> resuelve esto por vos</h2>
 <p><code>coremltools</code> opera como una cadena de transformaciones. El flujo conceptual es:</p>
-<pre><code class="language-text">PyTorch / TF / ONNX  --&gt;  ONNX intermedio  --&gt;  MIL (Model Intermediate Language)
+<pre><code class="language-text">PyTorch / TF  --&gt;  MIL (Model Intermediate Language)
                                                        |
                                               Optimization Passes
                                                        |
@@ -167,10 +167,9 @@ $$\mathcal{E}_Q = \mathbb{E}_{r \sim \mathcal{D}}\!\left[(r - s(\text{round}(r/s
                                               .mlmodel / .mlpackage</code></pre>
 <p><strong>MIL</strong> es el IR (Intermediate Representation) de Apple: una representacion simbolica en forma de grafo de operaciones (<code>conv2d</code>, <code>linear</code>, <code>add</code>, <code>mul</code>, etc.) con tipos estrictos. Cuando conviertes un modelo, <code>coremltools</code> lo baja primero a MIL, luego aplica pases de optimizacion (fusion de operaciones, eliminacion de dead code, layout NCHW → NHWC para Apple accelerators) y finalmente escribe el <code>.mlpackage</code>, que es un bundle con:</p>
 <ul>
-  <li><code>Manifest.json</code>: metadata, version Core ML, descripcion de inputs/outputs.</li>
-  <li><code>Weights/weights.bin</code>: pesos en binario (posiblemente cuantizados).</li>
-  <li><code>MIL/text/program.proto</code>: el grafo MIL serializado.</li>
-  <li><code>Metadata.json</code>: autor, licencia, etiquetas.</li>
+  <li><code>Manifest.json</code>: indice del paquete y de sus archivos.</li>
+  <li><code>Data/com.apple.CoreML/weights/weight.bin</code>: pesos en binario (posiblemente cuantizados).</li>
+  <li><code>Data/com.apple.CoreML/model.mlmodel</code>: el spec en protobuf, con el grafo MIL serializado y la descripcion de inputs/outputs.</li>
 </ul>
 <p>La ejecucion final corre sobre uno de tres backends que Apple decide en tiempo de ejecucion segun disponibilidad:</p>
 <table>
@@ -199,7 +198,7 @@ $$\mathcal{E}_Q = \mathbb{E}_{r \sim \mathcal{D}}\!\left[(r - s(\text{round}(r/s
 </tr>
 </tbody>
 </table>
-<p>El truco de <code>coremltools</code> es que, cuando haces <code>coremltools.convert()</code>, ademas de serializar el modelo, emite hints para que el <strong>compilador de Core ML</strong> mapee operaciones a ANE. No todas las capas son compatibles; por ejemplo, <code>LayerNorm</code> custom puede no bajar bien, y <code>coremltools</code> reporta esto inspeccionando el <code>spec</code> resultante.</p>
+<p>El mapeo de operaciones a ANE no lo decide <code>coremltools</code> sino el <strong>compilador de Core ML</strong>, en el dispositivo y al cargar el modelo. No todas las capas son compatibles; por ejemplo, un <code>LayerNorm</code> custom puede no bajar bien, y el <code>spec</code> del <code>.mlpackage</code> no te dice en que unidad corre cada op (para verlo, usa el Performance Report de Xcode).</p>
 <h2>3. <code>coremltools</code>: Uso Directo y Casos de Control Fino</h2>
 <p>El caso directo: vienes de PyTorch, exportas a TorchScript y conviertes.</p>
 <pre><code class="language-python">import coremltools as ct
@@ -221,13 +220,13 @@ mlmodel = ct.convert(
         ct.ImageType(
             name="input_image",
             shape=(1, 3, 224, 224),
-            bias=[-1.0, -1.0, -1.0],   # normalizacion RGB
-            scale=1 / 127.5,
+            bias=[-2.146, -2.018, -1.796],   # -mean/std de ImageNet (el que espera torchvision)
+            scale=1 / (255 * 0.226),         # 1/(255*std) con std medio de ImageNet
             color_layout="RGB",
         )
     ],
-    outputs=[ct.ImageType(name="classProbs")],
-    convert_to="mlprogram",          # obligatorio para ANE moderno
+    outputs=[ct.TensorType(name="logits")],   # la salida del clasificador es un tensor, no una imagen
+    convert_to="mlprogram",          # recomendado: formato moderno (iOS 15+)
     compute_units=ct.ComputeUnit.ALL,
 )
 
@@ -252,7 +251,7 @@ mlmodel = ct.convert(
     convert_to="mlprogram",
     compute_units=ct.ComputeUnit.CPU_AND_NE,
 )</code></pre>
-<p>Si vienes de TensorFlow en lugar de PyTorch, <code>coremltools</code> tiene un convertidor directo desde <code>tf.keras</code> o desde SavedModel. <strong>Ojo</strong>: TF usa layout NHWC por defecto (channels last), PyTorch usa NCHW. El ImageType se encarga de la conversion automaticamente si declaras <code>bias</code> y <code>scale</code>, pero para <code>TensorType</code> tienes que asegurarte de que el modelo de origen ya emite el layout correcto.</p>
+<p>Si vienes de TensorFlow en lugar de PyTorch, <code>coremltools</code> tiene un convertidor directo desde <code>tf.keras</code> o desde SavedModel. <strong>Ojo</strong>: TF usa layout NHWC por defecto (channels last), PyTorch usa NCHW. El <code>ImageType</code> se encarga del preprocesamiento de pixeles (<code>bias</code> y <code>scale</code>), pero no cambia el layout: el shape que declares debe coincidir con el del modelo de origen (NHWC en Keras), y con <code>TensorType</code> tienes que asegurarte de lo mismo.</p>
 <pre><code class="language-python">import tensorflow as tf
 
 keras_model = tf.keras.applications.MobileNetV2(weights="imagenet")
@@ -329,7 +328,11 @@ class MobileModelConverter:
     def attach_calibration_data(
         self, samples: Iterable[np.ndarray]
     ) -&gt; "MobileModelConverter":
-        """Inyecta muestras representativas para calibrar la cuantizacion."""
+        """Inyecta muestras representativas para VALIDAR el error de cuantizacion.
+
+        Ojo: linear_quantize_weights cuantiza solo pesos y no usa datos; calibrar
+        activaciones requiere un flujo de PTQ/QAT de activaciones aparte.
+        """
         self._calibration_data = [s for s in samples]
         return self
 
@@ -371,7 +374,10 @@ class MobileModelConverter:
         if framework == "pytorch":
             import torch
             model.eval()
-            example = torch.randn(*self.config.input_shape)
+            if np.issubdtype(self.config.input_dtype, np.integer):
+                example = torch.randint(0, 1000, self.config.input_shape)  # ids, no floats
+            else:
+                example = torch.randn(*self.config.input_shape)
             return torch.jit.trace(model, example)
         if framework == "tensorflow":
             return model   # Keras ya es un grafo
@@ -437,8 +443,11 @@ class MobileModelConverter:
         try:
             import torch
             with torch.no_grad():
-                t = torch.from_numpy(sample.astype(np.float32))
-                return source(t).numpy()
+                is_int = np.issubdtype(sample.dtype, np.integer)
+                t = torch.from_numpy(sample.astype(np.int64 if is_int else np.float32))
+                out = source(t)
+                out = out[0] if isinstance(out, (tuple, list)) else out  # HF con torchscript=True
+                return out.numpy()
         except ImportError:
             return source.predict(sample[None]).numpy()
 
@@ -458,17 +467,10 @@ class MobileModelConverter:
         )
 
     def _detect_compute_units(self, mlmodel) -&gt; list[str]:
-        spec = mlmodel.get_spec()
-        if not spec.HasField("mlProgram"):
-            return ["cpu"]
-        try:
-            prog = spec.mlProgram
-            main_ops = list(prog.functions["main"].operations)
-            units = {op.WhichOneof("deployment_target") or "neuralengine"
-                     for op in main_ops}
-            return sorted(units)
-        except Exception:
-            return ["unknown"]</code></pre>
+        # coremltools no sabe en que unidad corre cada op: lo decide Core ML en el
+        # dispositivo. Reportamos lo que SOLICITAMOS; para el mapeo real usa el
+        # Performance Report de Xcode o MLComputePlan (iOS 17.4+).
+        return [self.config.backend.value]</code></pre>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
 <pre><code class="language-python">def report_model_summary(mlmodel_path: Path, source_size_mb: float) -&gt; dict:
     """Compara tamano original vs Core ML y reporta el ahorro."""
@@ -518,7 +520,8 @@ print(f"Paquete: {result.package_path}, tamano: {result.size_mb} MB")</code></pr
 <pre><code class="language-python">from transformers import AutoModelForSequenceClassification
 
 text_model = AutoModelForSequenceClassification.from_pretrained(
-    "distilbert-base-uncased"
+    "distilbert-base-uncased",
+    torchscript=True,   # necesario para poder hacer torch.jit.trace
 )
 text_model.eval()
 
@@ -531,7 +534,7 @@ config = ConversionConfig(
     backend=Backend.NEURAL_ENGINE,
 )
 
-# Para NLP, la calibration usa embeddings reales
+# Para NLP, en produccion usa tokens reales del dataset (aqui, ids aleatorios solo para el ejemplo)
 calib = [
     np.random.randint(0, 30000, (1, 128)).astype(np.int32) for _ in range(64)
 ]
@@ -541,7 +544,7 @@ result = (
     .attach_calibration_data(calib)
     .convert(text_model, source_framework="pytorch")
 )</code></pre>
-<p><strong>Verificacion numerica</strong>: en inferencia real, el tokenizer corre en CPU, el <code>.mlpackage</code> corre en ANE y la latencia total esperada es < 15 ms para secuencia de 128 tokens en iPhone 14 Pro. Mide siempre con <code>os_signpost</code> en Xcode sobre dispositivo fisico.</p>
+<p><strong>Verificacion numerica</strong>: en inferencia real, el tokenizer corre en CPU, el <code>.mlpackage</code> corre en ANE y la latencia total esperada es del orden de decenas de ms o menos para 128 tokens en un iPhone reciente (ilustrativo, no medido aqui). Mide siempre con <code>os_signpost</code> en Xcode sobre dispositivo fisico.</p>
 <h3>Caso 3: Audio keyword spotting</h3>
 <pre><code class="language-python">config = ConversionConfig(
     input_name="mel_spectrogram",
@@ -564,9 +567,9 @@ except Exception as e:
     print(f"Op no soportada: {e}")</code></pre>
 <p>Soluciones reales:</p>
 <ol>
-  <li>Identifica el op problematico con <code>ct.convert(traced, inputs=[...], debug=True)</code> que emite un reporte detallado.</li>
+  <li>Identifica el op problematico con <code>ct.convert(traced, inputs=[...], debug=True)</code> (modo de depuracion) y leyendo el mensaje de error, que nombra el op.</li>
   <li>Reescribelo en terminos de ops nativas (muchas veces un <code>LayerNorm</code> custom se puede sustituir por una secuencia <code>batch_norm + reshape + mul + add</code> que Core ML entiende).</li>
-  <li>Si no hay forma de evitarlo, implementalo como <strong>custom layer en Swift</strong>:</li>
+  <li>Si no hay forma de evitarlo, registra el op faltante en <code>coremltools</code> con <code>@register_torch_op</code> (compuesto con ops MIL) o, solo en el formato <code>neuralnetwork</code> legacy, implementalo como <strong>custom layer en Swift</strong>:</li>
 </ol>
 <pre><code class="language-swift">import CoreML
 
@@ -581,18 +584,18 @@ except Exception as e:
 }</code></pre>
 <p>Registralo en el <code>mlmodel</code> con <code>spec.customLayerNames</code>.</p>
 <h3>Problema 2: Accuracy drop post-cuantizacion mayor a 5%</h3>
-<p>Sintoma: tu <code>relative_error</code> de calibracion sale en 0.08 cuando esperabas <0.02. Causas probables:</p>
+<p>Sintoma: tu <code>relative_error</code> de calibracion sale en 0.08 cuando esperabas &lt;0.02. Causas probables:</p>
 <pre><code class="language-python"># 1. Calibration data no es representativa.
 #    Usaste random data en vez de datos reales.
 #    Solucion: usa minimo 64 muestras del train set, idealmente 256+.
 
-# 2. Activaciones tienen outliers extremos.
-#    Solucion: aplica clamp antes de cuantizar, o usa "linear" mode con
-#    rangos por canal. En coremltools: OpLinearQuantizerConfig(mode="linear").
+# 2. Los pesos de alguna capa tienen outliers extremos.
+#    Solucion: cuantiza por canal (granularity="per_channel") o usa "linear" mode
+#    (asimetrico). En coremltools: OpLinearQuantizerConfig(mode="linear").
 
 # 3. Modelo muy sensible (ej. clasificador con logits en [-100, 100]).
-#    Solucion: aplica log-softmax + normalizacion previa, o sube a
-#    LINEAR_INT4 solo en capas donde el error es bajo.
+#    Solucion: deja esas capas en fp16 (op_name_configs con None) y
+#    usa INT4/palettizacion solo en capas donde el error es bajo.
 
 # Verificacion numerica: corre 100 muestras, calcula top-1 accuracy
 # del modelo fp32 vs cuantizado. Si difiere &gt;3%, NO publiques.</code></pre>
@@ -603,27 +606,25 @@ spec = mlmodel.get_spec()
 
 # Inspecciona el MIL program
 if not spec.HasField("mlProgram"):
-    print("WARNING: formato legacy 'neuralNetwork', NO usa ANE")
+    print("WARNING: formato legacy 'neuralNetwork' (sin las optimizaciones de ML Program)")
 
 prog = spec.mlProgram
 print(f"Functions: {list(prog.functions.keys())}")
 
-# Cada op debe tener un deployment_target valido
-for op in prog.functions["main"].operations:
-    target = op.WhichOneof("deployment_target") or "neuralengine"
-    if target != "neuralengine":
-        print(f"Op {op.WhichOneof('operation')} corre en {target}")</code></pre>
+# El spec NO dice en que unidad corre cada op: lo decide Core ML al compilar en el dispositivo.
+# Para verlo: Performance Report de Xcode, o MLComputePlan (iOS 17.4+), que lista el
+# dispositivo preferido y los soportados por cada op.</code></pre>
 <p>Soluciones:</p>
 <ol>
   <li>Forzar <code>compute_units=ct.ComputeUnit.CPU_AND_NE</code> en la conversion.</li>
   <li>Evitar ops que <strong>bloquean ANE</strong>: dynamic control flow, ragged tensors, <code>scatter</code> con indices variables, <code>tf.unique</code>.</li>
-  <li>Usar <code>convert_to="mlprogram"</code> (no <code>neuralnetwork</code>), porque <code>neuralnetwork</code> es el formato legacy que NO usa ANE en Apple Silicon moderno.</li>
+  <li>Usar <code>convert_to="mlprogram"</code> (no <code>neuralnetwork</code>), porque <code>neuralnetwork</code> es el formato legacy y no recibe las optimizaciones nuevas (cuantizacion, palettizacion, precision fp16 por defecto).</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>Tecnica 1: Palettizacion (weight clustering)</h3>
 <p>En vez de cuantizar cada peso individualmente, <strong>palettizacion</strong> agrupa pesos en $k$ clusters (tipicamente $k=16, 32, 64$) y guarda solo el indice al cluster center:</p>
 $$W \approx C[I]$$
-<p>donde $C \in \mathbb{R}^{k}$ son los centroides e $I \in \{0, \ldots, k-1\}^{N}$ son los indices. Esto comprime modelos fp32 ~4x (32 bits → 8 bits de indice, mas tabla pequena) con drop de accuracy <1% cuando $k \geq 16$.</p>
+<p>donde $C \in \mathbb{R}^{k}$ son los centroides e $I \in \{0, \ldots, k-1\}^{N}$ son los indices. Esto comprime modelos fp32 entre ~5x y 8x segun $k$ (32 bits → 6 a 4 bits de indice por peso, mas una tabla pequena), con un drop de accuracy que suele ser pequeno cuando $k \geq 16$ (depende del modelo; mide).</p>
 <pre><code class="language-python">from coremltools.optimize.coreml import (
     palettize_weights,
     OptimizationConfig,
@@ -639,21 +640,23 @@ config = OptimizationConfig(
 mlmodel_palettized = palettize_weights(mlmodel, config=config)</code></pre>
 <p><strong>Trade-off</strong>: la palettizacion tarda mas en compilar (k-means sobre los pesos de cada capa) y el accuracy drop es mayor en modelos pequenos o en capas cercanas a la salida. En modelos grandes (ResNet50+, BERT) suele ser casi gratis.</p>
 <h3>Tecnica 2: Pruning estructurado</h3>
-<p>Eliminas canales enteros de las capas convolucionales. Esto <strong>si</strong> baja a ANE porque reduce dimensiones reales. <code>coremltools</code> no hace pruning automatico todavia, pero puedes combinarlo con pruning de PyTorch antes de exportar:</p>
+<p>Eliminas canales enteros de las capas convolucionales. Esto <strong>si</strong> baja a ANE porque reduce dimensiones reales. <code>coremltools</code> no elimina canales por ti (<code>prune_weights</code> solo introduce ceros en los pesos), pero puedes combinarlo con pruning de PyTorch antes de exportar:</p>
 <pre><code class="language-python">import torch.nn.utils.prune as prune
 
 for module in model.modules():
     if isinstance(module, torch.nn.Conv2d):
-        prune.l1_unstructured(module, name="weight", amount=0.3)</code></pre>
-<p>El accuracy cae pero la latencia y el tamano bajan mas que con cuantizacion sola. <strong>No hay fiesta</strong>: pruning agresivo (>50%) destruye accuracy sin posibilidad de recuperacion sin retraining; ir mas alla del 20-30% sin re-fine-tuning es tirar el modelo a la basura.</p>
+        # ln_structured enmascara canales de salida completos (dim=0). Para ganar tamano y
+        # latencia hay que eliminarlos fisicamente (p. ej. con torch-pruning) y ajustar la capa siguiente.
+        prune.ln_structured(module, name="weight", amount=0.3, n=2, dim=0)</code></pre>
+<p>El accuracy cae pero la latencia y el tamano bajan mas que con cuantizacion sola. <strong>No hay fiesta</strong>: pruning agresivo (&gt;50%) destruye accuracy sin posibilidad de recuperacion sin retraining; ir mas alla del 20-30% sin re-fine-tuning es tirar el modelo a la basura.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Resumen rapido para llevar al deployment:</p>
 <ul>
   <li><strong>Convierte con <code>coremltools.convert</code></strong>, no a mano. El MIL hace optimizaciones que no quieres reinventar.</li>
-  <li><strong>Cuantiza con <code>linear_quantize_weights</code></strong> cuando apuntas a iPhone con Neural Engine. Sin esto, tu modelo no usa ANE.</li>
+  <li><strong>Cuantiza con <code>linear_quantize_weights</code></strong> para reducir el tamano del paquete. El Neural Engine ya ejecuta en fp16: cuantizar los pesos no es requisito para usarlo.</li>
   <li><strong>Valida SIEMPRE con datos reales</strong>. Random data en calibration = cuantizacion basura.</li>
   <li><strong>Empaqueta como <code>.mlpackage</code></strong> (iOS 15+), no <code>.mlmodel</code> legacy.</li>
-  <li><strong>Mide latency en dispositivo fisico</strong>, no en simulador. El simulador corre en x86 y reporta numeros que no sirven.</li>
+  <li><strong>Mide latency en dispositivo fisico</strong>, no en simulador. El simulador corre sobre la CPU del Mac y no usa la Neural Engine, asi que sus numeros no sirven.</li>
 </ul>
 <p>Mini-snippet para medir latencia real en Xcode:</p>
 <pre><code class="language-swift">import os.signpost
@@ -671,7 +674,7 @@ os_signpost(.end, log: log, name: "predict")</code></pre>
   <li>Latencia medida con <code>os_signpost</code> sobre dispositivo fisico.</li>
   <li>Tamano del paquete < limite de la app (tipicamente < 100 MB para modelos mobile).</li>
 </ol>
-<p>De una, con eso tienes tu modelo corriendo nativo en iPhone sin reescribir nada en Swift. Parce, pilas con esto: la conversion mobile es donde muere el 80% de los proyectos ML "de investigacion" que nunca llegan a usuario real. No seas parte de la estadistica. 📦</p>
+<p>De una, con eso tienes tu modelo corriendo nativo en iPhone sin reescribir nada en Swift. Parce, pilas con esto: la conversion mobile es donde mueren muchos proyectos ML "de investigacion" que nunca llegan a usuario real. No seas parte de la estadistica. 📦</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-237365-edge-ai/">Anterior</a>
