@@ -140,7 +140,7 @@ $$O = (\text{type}, \text{size}, \text{content})$$
 <p>Donde $\text{type} \in \{\texttt{blob}, \texttt{tree}, \texttt{commit}, \texttt{tag}\}$ y $\text{size}$ es la longitud en bytes de $\text{content}$. El header completo es $\text{type}\;\text{SP}\;\text{size}\;\text{NUL}\;\text{content}$, donde SP es ASCII 0x20 y NUL es 0x00. Esto es el "formato canónico": cualquier desviación produce un oid distinto.</p>
 <p>El identificador único (oid) es un hash SHA-1 sobre ese header concatenado con el contenido:</p>
 $$\text{oid} = \text{SHA-1}\big(\text{type}\;\text{SP}\;\text{size}\;\text{0x00}||\text{content}\big)$$
-<p>Notá dos cosas. Primero, no es el hash solo del contenido: el tipo entra al cálculo para que un blob y un tree (o commit) con los mismos bytes no colisionen. Segundo, ese SHA-1 es de 160 bits — 40 chars hex — y Git lo almacena shardado en disco: los primeros 2 chars son el subdirectorio ($\texttt{xx/yyyyyyy...}$), los 38 restantes el nombre del archivo. Esto da fan-out de 256 buckets que mantiene cada directorio del <code>.git/objects</code> con tamaño acotado (Linux habilita <code>multi-pack-index</code> desde git 2.27 para escalar ese diseño en monorepos con millones de objetos).</p>
+<p>Notá dos cosas. Primero, no es el hash solo del contenido: el tipo entra al cálculo para que un blob y un tree (o commit) con los mismos bytes no colisionen. Segundo, ese SHA-1 es de 160 bits — 40 chars hex — y Git lo almacena shardado en disco: los primeros 2 chars son el subdirectorio ($\texttt{xx/yyyyyyy...}$), los 38 restantes el nombre del archivo. Esto da fan-out de 256 buckets que mantiene cada directorio del <code>.git/objects</code> con tamaño acotado (Git soporta <code>multi-pack-index</code> desde la 2.21 para escalar ese diseño en monorepos con millones de objetos).</p>
 <p>La estructura es un Merkle DAG con cuatro tipos:</p>
 <ul>
   <li><strong>blob</strong>: archivo plano sin nombre (raw bytes, sin metadata del path).</li>
@@ -153,31 +153,31 @@ $$C = \big(\text{tree},\; \langle P_0, P_1, \ldots, P_{n-1} \rangle,\; \text{aut
 <p>En un commit normal $n = 1$ (un solo padre: historia lineal). En un merge $n \geq 2$ (varios padres: consolidación de ramas). El primer commit de un repo tiene $n = 0$ (raíz, sin referencias previas).</p>
 <p>La propiedad clave es la <strong>invariancia Merkle</strong>: cambiar un solo byte en cualquier blob propaga nuevos oids hacia arriba. Si modificás un archivo en el commit $C$:</p>
 $$\text{oid}'_{\text{blob}} \neq \text{oid}_{\text{blob}} \implies \text{oid}'_{\text{tree}} \neq \text{oid}_{\text{tree}} \implies \text{oid}'_{C} \neq \text{oid}_{C}$$
-<p>Por tanto, cualquier observador externo verifica la integridad de toda la historia computando un solo hash: el del HEAD. Esa es la elegancia. Git no necesita una base de datos central ni un servidor de timestamps: la cadena criptográfica es autosuficiente.</p>
+<p>Por tanto, si confías en un solo hash (el del HEAD, obtenido por un canal confiable), cualquier observador puede verificar la integridad de toda la historia recomputando la cadena de hashes. Esa es la elegancia. Git no necesita una base de datos central ni un servidor de timestamps: la cadena criptográfica es autosuficiente.</p>
 <h2>2. Como Git resuelve esto por vos (mecanismo interno)</h2>
 <p>Cuando ejecutás <code>git commit</code>, Git hace cuatro cosas en orden:</p>
 <ol>
-  <li>Hashea cada blob modificado y lo escribe a <code>.git/objects/xx/yyyy...</code> con <code>zlib</code> nivel 6.</li>
+  <li>Hashea cada blob modificado y lo escribe a <code>.git/objects/xx/yyyy...</code> con <code>zlib</code> (por defecto nivel 1 para objetos sueltos: <code>core.looseCompression</code>).</li>
   <li>Construye un tree nuevo serializando las entradas en orden lexicográfico y lo hashea.</li>
   <li>Construye un commit con header <code>tree &lt;oid>\nparent &lt;oid>\nauthor ...\ncommitter ...\n\n&lt;message></code> y lo hashea.</li>
   <li>Mueve la ref <code>refs/heads/main</code> al nuevo commit (operación atómica: write a tempfile + rename).</li>
 </ol>
 <p>El paso (4) es lo único mutable del modelo: las refs son punteros mutables. Todo lo demás es append-only. Esa separación es poderosa: podés tener 100 refs apuntando al mismo commit y moverlas independientemente sin corromper objetos.</p>
-<p>Los packs (<code>.git/objects/pack/*.pack</code>) cambian el juego cuando el repo crece. Git agrupa objetos en archivos binarios con <strong>delta compression</strong>: para cada objeto almacena una descripción basada en otro objeto cercano del pack ("copia bytes 0-1023 del objeto X, inserta <code>foo</code> en offset 200, longitud 3"). La ventana típica es 10 objetos, el deep limit es 250, ambos configurables con <code>--depth</code> y <code>--window</code> en <code>git pack-objects</code>. Para clonar repos grandes, Git transmite un <strong>thin pack</strong> (sin bases de delta) y el cliente resuelve las deltas localmente con <code>git index-pack</code>. Clonar el kernel de Linux baja del orden de un gigabyte en lugar de varios.</p>
-<p>Los <code>*.idx</code> son tablas hash $H: \text{oid} \rightarrow \text{offset}_{pack}$ que cargan en memoria para resolver "dame este oid" sin recorrer el pack completo. Con multi-pack-index, esa tabla se comparte entre múltiples packs, evitando re-empaquetar al consolidar muchos packs incrementales.</p>
+<p>Los packs (<code>.git/objects/pack/*.pack</code>) cambian el juego cuando el repo crece. Git agrupa objetos en archivos binarios con <strong>delta compression</strong>: para cada objeto almacena una descripción basada en otro objeto cercano del pack ("copia bytes 0-1023 del objeto X, inserta <code>foo</code> en offset 200, longitud 3"). La ventana por defecto es de 10 objetos y la profundidad máxima de cadena de deltas es 50, ambas configurables con <code>--window</code> y <code>--depth</code> en <code>git pack-objects</code> (<code>git gc --aggressive</code> sube la ventana a 250). En <code>fetch</code> y <code>push</code>, Git transmite un <strong>thin pack</strong> (con deltas contra objetos que el receptor ya tiene) y el receptor lo completa con <code>git index-pack --fix-thin</code>. Así, un historial de millones de objetos viaja en una fracción del tamaño de los archivos descomprimidos.</p>
+<p>Los <code>*.idx</code> son índices ordenados (fan-out de 256 entradas + búsqueda binaria) que implementan $H: \text{oid} \rightarrow \text{offset}_{pack}$ y se mapean en memoria para resolver "dame este oid" sin recorrer el pack completo. Con multi-pack-index, esa tabla se comparte entre múltiples packs, evitando re-empaquetar al consolidar muchos packs incrementales.</p>
 <h2>3. Git: Uso Directo y Casos de Control Fino</h2>
 <p>Más allá de <code>add</code>/<code>commit</code>/<code>push</code>, Git expone una capa de plomería (<code>git cat-file</code>, <code>git hash-object</code>, <code>git mktree</code>, <code>git commit-tree</code>, <code>git update-ref</code>) que te permite tratar los objetos como una base de datos direccionable por contenido. Estas primitivas son el sustrato sobre el que <code>git add</code> y <code>git commit</code> están construidos. Si las entendés, podés construir encima: auditor de integridad, migrador de histories, filtro binario custom.</p>
 <p>Calcular el oid de una cadena sin escribir a disco:</p>
 <pre><code class="language-bash">$ echo -n "hello world" | git hash-object --stdin
-3b18e512dba79e4c8300dd08a66c7fd0917bc09f</code></pre>
+95d09f2b10159347eece71399a7e2e907ea3df4f</code></pre>
 <p>Y luego escribirlo al object store:</p>
 <pre><code class="language-bash">$ echo -n "hello world" | git hash-object -w --stdin
-3b18e512dba79e4c8300dd08a66c7fd0917bc09f</code></pre>
+95d09f2b10159347eece71399a7e2e907ea3df4f</code></pre>
 <p>Inspeccionar el tipo y el contenido:</p>
-<pre><code class="language-bash">$ git cat-file -t 3b18e512dba79e4c8300dd08a66c7fd0917bc09f
+<pre><code class="language-bash">$ git cat-file -t 95d09f2b10159347eece71399a7e2e907ea3df4f
 blob
 
-$ git cat-file -p 3b18e512dba79e4c8300dd08a66c7fd0917bc09f
+$ git cat-file -p 95d09f2b10159347eece71399a7e2e907ea3df4f
 hello world</code></pre>
 <p>Construir un tree y un commit "a mano" con <code>mktree</code> y <code>commit-tree</code> te da control total sobre el contenido de un commit sin pasar por el index ni el working tree — útil en pipelines de release donde querés firmar un release notes sin tocar archivos.</p>
 <h2>4. Implementacion Production-Ready: pygit-mini</h2>
@@ -218,7 +218,7 @@ class GitObject:
 
     def serialize(self) -&gt; bytes:
         # .git/objects almacena el formato canonico comprimido con zlib.
-        return zlib.compress(self.canonical(), level=6)
+        return zlib.compress(self.canonical(), level=1)  # core.looseCompression por defecto
 
 
 def blob(content: bytes) -&gt; GitObject:
@@ -228,6 +228,7 @@ def blob(content: bytes) -&gt; GitObject:
 from __future__ import annotations
 
 import pathlib
+import zlib
 from typing import Iterator
 
 from git_objects import GitObject, ObjectType
@@ -292,6 +293,7 @@ class ObjectStore:
 <pre><code class="language-python"># pygit/verify.py — Reachability y verificacion de integridad.
 from __future__ import annotations
 
+import zlib
 from typing import Iterable
 
 from git_objects import GitObject, ObjectType
@@ -304,7 +306,10 @@ def verify_oid(store: ObjectStore, oid: str) -&gt; bool:
     Detecta bit-rot y tampering: si el archivo esta corrompido, el hash
     recomputado no coincide con el nombre del archivo.
     """
-    obj = store.get(oid)
+    try:
+        obj = store.get(oid)
+    except (zlib.error, ValueError):
+        return False  # archivo corrupto: no se puede ni descomprimir
     return obj.oid == oid
 
 
@@ -327,9 +332,12 @@ def reachable_from(store: ObjectStore, roots: Iterable[str]) -&gt; set[str]:
         except KeyError:
             continue  # Referencia colgante. Registramos pero no rompemos.
         if obj.type == ObjectType.COMMIT:
-            for line in obj.content.splitlines():
+            headers = obj.content.split(b"\n\n", 1)[0]  # solo el header, no el mensaje
+            for line in headers.splitlines():
                 if line.startswith(b"parent "):
                     stack.append(line[len(b"parent "):].decode())
+                elif line.startswith(b"tree "):
+                    stack.append(line[len(b"tree "):].decode())
         elif obj.type == ObjectType.TREE:
             # Formato tree: "&lt;mode&gt; &lt;name&gt;\0&lt;oid-20-bytes&gt;" por entrada.
             content = obj.content
@@ -343,7 +351,7 @@ def reachable_from(store: ObjectStore, roots: Iterable[str]) -&gt; set[str]:
     return seen</code></pre>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <h3>Caso 1: construir un commit desde cero con la plomería de Git</h3>
-<p>Replica lo que hace un hook <code>pre-receive</code> cuando necesitás validar un commit antes de aceptarlo, sin pasar por el index ni el working tree:</p>
+<p>Construye un commit sin pasar por el index ni el working tree (es lo mismo que hacen <code>git hash-object</code>, <code>git mktree</code> y <code>git commit-tree</code>):</p>
 <pre><code class="language-python">from git_objects import GitObject, ObjectType, blob
 from object_store import ObjectStore
 import pathlib
@@ -352,7 +360,7 @@ store = ObjectStore(pathlib.Path("/tmp/repo_demo"))
 
 # Paso 1: hashear el contenido y escribir el blob.
 b_oid = store.put(blob(b"x_new=42.0\ny_true=37\n"))
-print(b_oid)  # =&gt; "557db03de997..." (40 chars hex)
+print(b_oid)  # =&gt; "dca4434901ad..." (40 chars hex)
 
 # Paso 2: construir un tree minimo con un archivo. Formato: "&lt;mode&gt; &lt;name&gt;\0&lt;oid-20-bytes&gt;".
 tree_content = b"100644 config.yml\x00" + bytes.fromhex(b_oid)
@@ -375,7 +383,8 @@ assert b_oid != b2_oid, "blob oids deben diferir"
 # Reconstruir tree+commit con el nuevo blob daria oids distintos en todos los niveles.</code></pre>
 <h3>Caso 2: detectar corrupcion silenciosa con <code>verify_oid</code></h3>
 <p>Tuve un disco fallando en un servidor de builds. La corrupcion de <code>.git/objects</code> no aparece como error inmediato — solo como "fatal: bad object HEAD" semanas después. Defensa proactiva: barrear todos los oids y re-hashear.</p>
-<pre><code class="language-python">from verify import verify_oid
+<pre><code class="language-python">from object_store import ObjectStore
+from verify import verify_oid
 import pathlib
 
 store = ObjectStore(pathlib.Path("/var/lib/builds/prod_repo"))
@@ -387,13 +396,14 @@ if errors:
 <p>Es lo que hace <code>git fsck --full --strict</code>: barre los oids accesibles y los re-hashea para validar que el contenido en disco coincide con el nombre del archivo.</p>
 <h3>Caso 3: medir cuantos objetos sueltos son alcanzables</h3>
 <p>Para decidir cuándo correr <code>git gc</code> o migrar de disco, medí el ratio reachable/total. En CI monorepos los objetos sueltos se acumulan por años de pipelines que escriben y nunca borran:</p>
-<pre><code class="language-python">from verify import reachable_from
+<pre><code class="language-python">from object_store import ObjectStore
+from verify import reachable_from
 import pathlib
 
 store = ObjectStore(pathlib.Path("/var/lib/builds/prod_repo"))
 
 # Lee las refs locales (refs/heads/*.loose). En produccion anadir
-# .git/packed-refs para refs en pack.
+# .git/packed-refs para refs en pack. Este mini-store solo lee objetos sueltos, no packs.
 refs_dir = pathlib.Path("/var/lib/builds/prod_repo/.git/refs/heads")
 refs = [f.read_text().strip() for f in refs_dir.glob("*") if f.is_file()]
 
@@ -401,7 +411,7 @@ reachable = reachable_from(store, refs)
 total = sum(1 for _ in store)
 ratio = len(reachable) / total if total else 0.0
 print(f"reachable {len(reachable)} / total {total} = {ratio:.2%}")
-# Tipico: 0.85-0.95. Si &lt;0.5 hay muchos huerfanos -&gt; gc prioritario.</code></pre>
+# Orientativo (depende de tu historial): si el ratio es bajo (p. ej. &lt;0.5) hay muchos huerfanos -&gt; gc prioritario.</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: <code>error: bad object HEAD</code></h3>
 <p>Corrupcion confirmada. Detectá con:</p>
@@ -411,7 +421,7 @@ missing blob &lt;oid&gt;</code></pre>
 <p>Causa tipica: bit-rot en disco o <code>git push --force</code> mal calibrado. Tres soluciones en orden de agresividad:</p>
 <ol>
   <li><strong>Buscar en el reflog</strong>: <code>git reflog --all | grep &lt;oid></code> — el commit puede estar en el reflog local (90 días por defecto, configurable con <code>gc.reflogExpire</code>).</li>
-  <li><strong>Re-poblar desde el remote</strong>: <code>git fetch origin '+refs/heads/<em>:refs/remotes/origin/</em>'</code>. Ojo: el <code>+</code> reescribe refs locales.</li>
+  <li><strong>Re-poblar desde el remote</strong>: <code>git fetch origin '+refs/heads/*:refs/remotes/origin/*'</code>. Ojo: el <code>+</code> reescribe refs locales.</li>
   <li><strong>Nuclear, con backup primero</strong>: <code>cp -a .git .git.bak</code>, después borrar <code>.git/objects/&lt;xx>/&lt;yyyy></code> problematicos y re-clonar desde el remote.</li>
 </ol>
 <h3>Problema 2: el repo pesa 14GB y <code>git gc</code> no lo baja</h3>
@@ -423,18 +433,19 @@ in-pack: 13211921
 packs: 1
 size-pack: 9812.34 MiB
 prune-packable: 0
-garbage: 1840233        # &lt;- si garbage ~ count, hay GC pendiente</code></pre>
+garbage: 0
+size-garbage: 0 bytes   # lo que importa: count (sueltos) altisimo frente a in-pack</code></pre>
 <p>Soluciones en orden:</p>
 <ol>
-  <li><strong>Estándar</strong>: <code>git gc --aggressive --prune=now --quiet</code>. <code>--aggressive</code> baja el delta window para re-empaquetar más fuerte; <code>--prune=now</code> borra sueltos no alcanzables. Medí después con <code>git count-objects -v</code>.</li>
+  <li><strong>Estándar</strong>: <code>git gc --aggressive --prune=now --quiet</code>. <code>--aggressive</code> sube la ventana de delta (250) para re-empaquetar más fuerte, a costa de mucho CPU; <code>--prune=now</code> borra sueltos no alcanzables. Medí después con <code>git count-objects -v</code>.</li>
   <li><strong>Manual con control fino</strong>: <code>git repack -a -d --depth=250 --window=250</code> para controlar el delta window sin tocar GC.</li>
-  <li><strong>Custom pack</strong>: <code>git pack-objects --depth=250 --window=250 packtmp < <(git rev-list --all)</code> para crear packs a medida.</li>
+  <li><strong>Custom pack</strong>: <code>git rev-list --objects --all | git pack-objects --depth=250 --window=250 packtmp</code> para crear packs a medida (sin <code>--objects</code> solo empaquetarías commits).</li>
 </ol>
 <h3>Problema 3: esa vaina del SHAttered</h3>
-<p>En 2017 Google y CWI Amsterdam demostraron colisiones prácticas de SHA-1 (SHAttered) con costo estimado de seis cifras bajas en cómputo alquilado. En 2020 publicaron SHA-1 con prefijo elegido ("Shambles") por menos de 50k USD. Git no es directamente explotable porque el header canónico incluye el tipo y el tamaño, pero la superficie de ataque crece. Tres mitigaciones:</p>
+<p>En 2017 Google y CWI Amsterdam demostraron colisiones prácticas de SHA-1 (SHAttered) con costo estimado de seis cifras bajas en cómputo alquilado. En 2020 publicaron SHA-1 con prefijo elegido ("Shambles") por menos de 50k USD. Git mitiga el ataque desde 2017 (versión 2.13) con SHA-1DC, una variante con detección de colisiones que rechaza objetos con el patrón de ataque conocido, pero la superficie de ataque crece. Tres mitigaciones:</p>
 <ol>
   <li><strong>Verificar la cadena manualmente</strong> para datos sensibles: rehashear blob → tree → commit y confirmar que el oid del HEAD coincide con lo esperado.</li>
-  <li><strong>Migrar a SHA-256</strong>: builds experimentales con <code>GIT_DEFAULT_HASH=sha256</code> (git 2.42+). Misma interfaz, hash más fuerte.</li>
+  <li><strong>Migrar a SHA-256</strong>: repos experimentales con <code>git init --object-format=sha256</code> (git 2.29+; <code>GIT_DEFAULT_HASH=sha256</code> desde 2.42). Misma interfaz, hash más fuerte, pero aún poco interoperable con hosts como GitHub.</li>
   <li><strong>Firmar tags y merges críticos</strong> con GPG o SSH keys; el oid puede ser ambiguo, pero la firma externa no lo es.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
@@ -442,21 +453,20 @@ garbage: 1840233        # &lt;- si garbage ~ count, hay GC pendiente</code></pre
 <p>Para repos con muchos refs (CI monorepos), <code>git gc</code> por defecto crea un solo pack. Habilitar <code>core.multiPackIndex=true</code> permite reparticionar packs sin re-empaquetar desde cero:</p>
 <pre><code class="language-ini"># .git/config
 [core]
-    repositoryFormatVersion = 1
     multiPackIndex = true
 [pack]
     packSizeLimit = 2g</code></pre>
-<p><strong>Trade-off</strong>: el <code>idx</code> consume RAM adicional al cargar (proporcional a $\text{objects} \times 4$ bytes). Para monorepos con >1M objetos vale la pena; para repos personales, no.</p>
+<p><strong>Trade-off</strong>: el <code>idx</code> consume RAM adicional al cargar (crece con el número de objetos). Para monorepos con >1M objetos vale la pena; para repos personales, no.</p>
 <h3>Alternates (object sharing entre clones)</h3>
 <p>Si tenés N clones del mismo repo en una misma workstation o runner de CI, podés compartir la particion de objetos vía <code>.git/objects/info/alternates</code>:</p>
 <pre><code class="language-bash">$ echo "/mnt/shared/.git/objects" &gt;&gt; /var/lib/builds/repo/.git/objects/info/alternates</code></pre>
-<p>Esto ahorra hasta un 80% de disco en workstations de devs y en CI runners. <strong>Trade-off</strong>: si borrás <code>/mnt/shared</code> perdes los objetos de todos los clones. Backups primero, siempre.</p>
+<p>Esto puede ahorrar mucho disco en workstations de devs y en CI runners. <strong>Trade-off</strong>: si borrás <code>/mnt/shared</code> perdes los objetos de todos los clones. Backups primero, siempre.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion 📜</h2>
 <p>Entender Git como Merkle DAG con content addressing te blinda en cuatro frentes:</p>
 <ul>
   <li><strong>Auditabilidad criptográfica</strong>: cualquier modificacion no autorizada rompe la cadena; <code>git fsck</code> (o tu propio <code>verify_oid</code>) lo detecta antes que un diff visual.</li>
   <li><strong>Recuperacion ante desastres</strong>: reflog, packs y <code>fsck</code> permiten reconstruir estado desde objetos sueltos.</li>
-  <li><strong>Performance predecible</strong>: packs con delta compression dan factor 10-100× en transferencia. Monitorea <code>count-objects -v</code> en CI.</li>
+  <li><strong>Performance predecible</strong>: packs con delta compression reducen muchísimo el tamaño de transferencia. Monitorea <code>count-objects -v</code> en CI.</li>
   <li><strong>Portabilidad</strong>: el formato <code>.git/objects</code> es estable desde 2005; ningún proveedor te deja atrapado.</li>
 </ul>
 <p>Mini-checklist antes de cada merge a <code>main</code>:</p>

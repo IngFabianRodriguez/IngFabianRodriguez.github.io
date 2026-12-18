@@ -122,8 +122,8 @@ nav {
   </header>
 
   <article class="article-body">
-<h2>Introduccion: Cuando tu "modelo de 7B" se te come 24 GB de VRAM</h2>
-<p>A los 30 segundos de cargar <code>llava-hf/llava-1.5-7b-hf</code> y pasarle la primera imagen, <code>torch.cuda.OutOfMemoryError</code>. Y uno revisa el <code>nvidia-smi</code> con cara de "pero si era un 7B, ¿por qué pido más que un 13B?" Parce, lo que pasa es que la frase "7B parámetros" describe solo el LLM. El sistema completo son tres módulos entrenables o congelados, y la suma pesa distinto a la del LLM pelado.</p>
+<h2>Introduccion: Cuando tu "modelo de 7B" se te come toda la VRAM</h2>
+<p>A los 30 segundos de cargar <code>llava-hf/llava-1.5-7b-hf</code> y pasarle la primera imagen, <code>torch.cuda.OutOfMemoryError</code>. Y uno revisa el <code>nvidia-smi</code> con cara de "pero si era un 7B, ¿por qué pido más que lo que pesa el LLM pelado?" Parce, lo que pasa es que la frase "7B parámetros" describe solo el LLM. El sistema completo son tres módulos entrenables o congelados, y encima cada imagen mete 576 tokens extra al contexto: más activaciones y más KV cache.</p>
 <p>El otro dolor real: el modelo responde correcto sobre la imagen, pero te inventa detalles que no estan alli (el "doctor que diagnostico" pero que nunca existio en la radiografia). Eso pasa porque la proyeccion entre vision y lenguaje no es magica: la aprendiste con captions genericas, no con tu distribucion real. Y en produccion la distribucion real siempre miente.</p>
 <p>Este articulo va de entender la matematica de esa proyeccion (porque sin eso, no podes diagnosticar nada) y de tener un motor de inferencia production-ready con cuantizacion y estimacion de VRAM antes de que tu GPU muera.</p>
 <h2>1. Que es LLaVA? (Y por que deberia importarte)</h2>
@@ -142,13 +142,13 @@ $$Z_{\text{img}} = V W_p + b_p \in \mathbb{R}^{N_v \times d_t}$$
   <li>$V$ : tensor con $N_v$ filas (parches) y $d_v$ columnas (features visuales).</li>
   <li>$W_p$ : matriz que "traduce" columnas de $d_v$ a columnas de $d_t$. Cada columna de $W_p$ es un patron aprendido que combina features visuales en una dimension semantica del lenguaje.</li>
   <li>$b_p$ : sesgo por dimension del LLM.</li>
-  <li>$Z_{\text{img}}$ : tensor del mismo tamano que $T_{\text{emb}}$, por eso se concatenan.</li>
+  <li>$Z_{\text{img}}$ : tensor con el mismo ancho $d_t$ que $T_{\text{emb}}$ (distinto numero de filas), por eso se pueden concatenar a lo largo de la secuencia.</li>
 </ul>
 <p><strong>Paso 3 — Embedding textual.</strong> La tabla de embeddings del LLM opera en paralelo:</p>
 $$T_{\text{emb}} = \text{Embed}(t_1, \dots, t_{N_t}) \in \mathbb{R}^{N_t \times d_t}$$
 <p><strong>Paso 4 — Concat y forward por $L$ bloques.</strong> El LLM es un transformer pre-norm con RMSNorm y SwiGLU:</p>
 $$H^{(0)} = [Z_{\text{img}};\, T_{\text{emb}}] \in \mathbb{R}^{(N_v + N_t) \times d_t}$$
-$$H^{(l+1)} = H^{(l)} + \text{SelfAttn}(\text{RMSNorm}(H^{(l)})) + \text{SwiGLU}(\text{RMSNorm}(H^{(l)}))$$
+$$\tilde{H}^{(l)} = H^{(l)} + \text{SelfAttn}(\text{RMSNorm}(H^{(l)})), \qquad H^{(l+1)} = \tilde{H}^{(l)} + \text{SwiGLU}(\text{RMSNorm}(\tilde{H}^{(l)}))$$
 <p>con RMSNorm por fila:</p>
 $$\text{RMSNorm}(h) = \gamma \odot \frac{h}{\sqrt{\frac{1}{d_t}\sum_{i=1}^{d_t} h_i^2}}$$
 <p><strong>Paso 5 — Loss de instruction tuning.</strong> Solo se calcula sobre los tokens de la respuesta del asistente:</p>
@@ -162,13 +162,16 @@ $$\mathcal{L} = -\sum_{i \in \text{mask}_{\text{resp}}} \log p_\theta(y_i \mid y
     v                               v
 [ViT (CLIP)]                  [Embed table]
     |                               |
-    v                               v
-vision_hidden_states        text_embeds
+    v                               |
+[multi_modal_projector]             |
+    |                               v
+    v                           text_embeds
+image_embeds                        |
     \                               /
-     \------&gt; [multi_modal_projector]
+     \---&gt; [image_embeds reemplazan los tokens &lt;image&gt;]
                        |
                        v
-                 [concat along seq]
+                 [secuencia unica]
                        |
                        v
                  [language_model]  (LLaMA/Vicuna)
@@ -304,7 +307,7 @@ class LlavaInferenceEngine:
             new_tokens, skip_special_tokens=True
         )[0].strip()
         return text</code></pre>
-<p>Notas que importan: (a) <code>convert("RGB")</code> antes de pasar al processor porque PNG con alfa o RGBA rompe la forma del tensor; (b) <code>inputs.input_ids.shape[1]</code> te dice cuantos tokens son prompt + vision, los que se generan van despues; (c) <code>torch.inference_mode()</code> desactiva autograd y baja VRAM efectivamente.</p>
+<p>Notas que importan: (a) <code>convert("RGB")</code> antes de pasar al processor porque un PNG con alfa (RGBA) puede romper la forma del tensor con otros preprocesadores (conviertelo explicito, no cuesta nada); (b) <code>inputs.input_ids.shape[1]</code> te dice cuantos tokens son prompt + vision, los que se generan van despues; (c) <code>torch.inference_mode()</code> desactiva autograd y baja VRAM efectivamente.</p>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
 <pre><code class="language-python">def estimate_kv_cache_gb(
     engine: LlavaInferenceEngine,
@@ -318,7 +321,7 @@ class LlavaInferenceEngine:
     cfg = engine.model.config
     d_t = cfg.text_config.hidden_size            # 4096 para 7B
     L = cfg.text_config.num_hidden_layers         # 32 para 7B
-    bytes_per = 2 if engine._config.torch_dtype == torch.float16 else 4
+    bytes_per = torch.finfo(engine._config.torch_dtype).bits // 8  # fp16 y bf16: 2 bytes
 
     img_size = cfg.vision_config.image_size        # 336
     patch = cfg.vision_config.patch_size           # 14
@@ -337,12 +340,12 @@ def count_input_tokens(
     return {
         "image_tokens": (engine.model.config.vision_config.image_size
                          // engine.model.config.vision_config.patch_size) ** 2,
-        "text_tokens": int(inputs.input_ids.shape[1]),
+        "total_tokens": int(inputs.input_ids.shape[1]),  # incluye los image tokens
         "pixel_values_shape": tuple(inputs.pixel_values.shape),
     }</code></pre>
-<p>Verificacion numerica: con <code>llava-1.5-7b-hf</code> sale <code>$d_t = 4096$, $L = 32$, </code>vision_tokens = 576<code>, </code>bytes_per = 2<code>. Para </code>n_text_tokens = 64<code>, </code>n_max_new = 256`:</p>
-$$\text{KV}_{GB} = \frac{2 \cdot 32 \cdot (576 + 64 + 256) \cdot 4096 \cdot 2}{1024^3} \approx 0.896 \text{ GB}$$
-<p>Cuando lo concatenas con los pesos del LLM en fp16 ($\approx 14$ GB), los vision weights ($\approx 0.3$ GB) y las activaciones, un 7B puro pide alrededor de 16 GB pero LLaVA llega a 22-24 GB en inferencia real. Si no cabe, baja <code>n_max_new</code> o activa 4-bit.</p>
+<p>Verificacion numerica: con <code>llava-1.5-7b-hf</code> sale $d_t = 4096$, $L = 32$, <code>vision_tokens = 576</code>, <code>bytes_per = 2</code>. Para <code>n_text_tokens = 64</code>, <code>n_max_new = 256</code>:</p>
+$$\text{KV}_{GB} = \frac{2 \cdot 32 \cdot (576 + 64 + 256) \cdot 4096 \cdot 2}{1024^3} = 0.4375 \approx 0.44 \text{ GB}$$
+<p>Cuando lo sumas a los pesos del LLM en fp16 ($\approx 14$ GB), los vision weights ($\approx 0.6$ GB: ~0.3B parametros en fp16) y las activaciones, LLaVA-1.5-7B pide del orden de 16-17 GB: en una GPU de 16 GB no te queda margen y un batch mayor o un <code>n_max_new</code> alto te dan OOM. Si no cabe, baja <code>n_max_new</code> o activa 4-bit.</p>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <h3>Caso 1: Captioning de fotografia de producto</h3>
 <pre><code class="language-python">from PIL import Image
@@ -382,23 +385,23 @@ action = engine.generate(
     ),
     params=GenerationParams(max_new_tokens=80, do_sample=False, temperature=0.0),
 )</code></pre>
-<p><code>do_sample=False</code> con <code>temperature=0.0</code> produce salidas deterministicas, vital cuando el siguiente paso del agente va a parsear JSON. Sin sampling apagado, el LLM te devuelve algo asi como <code>{"action": click</code> y se queda embalado en medio del JSON. Eso lo arreglo en la siguiente seccion.</p>
+<p><code>do_sample=False</code> (greedy) ya produce salidas deterministicas, vital cuando el siguiente paso del agente va a parsear JSON; el <code>temperature=0.0</code> se ignora en greedy (y con sampling activo, <code>generate</code> rechaza <code>temperature=0</code>). Aun asi, valida la salida con <code>json.loads</code> y reintenta si falla: un modelo de 7B no sigue el formato de forma fiable, y un <code>max_new_tokens</code> corto puede cortar el JSON a la mitad.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: OOM en la primera imagen</h3>
-<p>Sintoma: <code>torch.cuda.OutOfMemoryError</code> despues de unos pocos tokens. Reproducir: imagen 1024x1024 pasada por el processor.</p>
+<p>Sintoma: <code>torch.cuda.OutOfMemoryError</code> despues de unos pocos tokens. Reproducir: varias solicitudes en paralelo (batch &gt; 1) con <code>max_new_tokens</code> alto en una GPU de 16 GB. La resolucion de la imagen no es la causa: el processor reescala cualquier imagen a 336x336, siempre 576 tokens visuales.</p>
 <p>Deteccion numerica:</p>
 <pre><code class="language-python">print(count_input_tokens(engine, img, prompt))
 # {'image_tokens': 576,
-#  'text_tokens': 87,
+#  'total_tokens': 663,   # 576 de imagen + 87 de texto y template
 #  'pixel_values_shape': (1, 3, 336, 336)}
 # Se ve OK, pero...
 print(f"VRAM allocated: {torch.cuda.memory_allocated()/1e9:.2f} GB")
 print(f"max allocated:    {torch.cuda.max_memory_allocated()/1e9:.2f} GB")</code></pre>
 <p>Soluciones reales, en orden de impacto:</p>
 <ol>
-  <li>Bajar la resolucion de la imagen antes de mandarla al processor:</li>
+  <li>Bajar el batch y <code>max_new_tokens</code>. Reducir la resolucion de entrada no ahorra VRAM (el processor igual la lleva a 336x336), solo carga de CPU:</li>
 </ol>
-<pre><code class="language-python">   img.thumbnail((640, 640))</code></pre>
+<pre><code class="language-python">img.thumbnail((640, 640))  # ahorra decodificacion/CPU; los tokens visuales siguen siendo 576</code></pre>
 <ol>
   <li>Activar cuantizacion 4-bit (<code>load_in_4bit=True</code> en <code>EngineConfig</code>); reduce ~4x memoria de pesos.</li>
   <li><code>attn_implementation="flash_attention_2"</code> si el hardware lo soporta; baja memoria de atencion de $O(S^2)$ a $O(S)$ en el mejor caso.</li>
@@ -426,7 +429,7 @@ def repetition_ratio(text: str, n: int = 4) -&gt; float:
 <p>Soluciones: (1) <code>repetition_penalty=1.2</code> en <code>GenerationParams</code>; (2) <code>no_repeat_ngram_size=4</code> (pasalo a <code>model.generate</code>); (3) prompt mas especifico, el vagueza dispara degeneration; (4) desactivar <code>do_sample</code> y forzar greedy si la salida varia mucho entre llamadas identicas.</p>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>Tecnica 1: Cuantizacion NF4 con doble cuant</h3>
-<p>Trade-off: 4-bit reduce VRAM ~4x con <code><1%</code> perdida en accuracy si lo calibras bien. El trade-off real es: bf16 a 22 GB no cabe en una T4 (16 GB), NF4 a 7 GB si cabe pero el throughput baja ~25% por el <code>dequantize</code> en cada paso.</p>
+<p>Trade-off: 4-bit reduce la VRAM de los pesos ~4x con una perdida de accuracy tipicamente pequena (mide la tuya en tu tarea). El trade-off real es: fp16 (~14 GB de pesos, ~16-17 GB en total) no cabe holgado en una T4 (16 GB), NF4 (~5-7 GB en total) si cabe, pero el throughput baja (del orden de decenas de %: mide el tuyo) por el <code>dequantize</code> en cada paso.</p>
 <pre><code class="language-python">quant_cfg = BitsAndBytesConfig(
     load_in_4bit=True,
     bnb_4bit_quant_type="nf4",
@@ -435,9 +438,9 @@ def repetition_ratio(text: str, n: int = 4) -&gt; float:
 )
 # Bajar compute a fp16 (no bf16) si la GPU no soporta bf16 nativamente (T4, V100)</code></pre>
 <h3>Tecnica 2: Limitar el budget de tokens visuales</h3>
-<p>Cada imagen aporta 576 tokens en LLaVA-1.5 a 336px. Si tu tarea no requiere detalle fino (por ejemplo, clasificar entre 5 categorias gruesas), podes pasar una imagen mas chica al processor y reducir a ~196 tokens (224x224 con patch 14). Trade-off: tareas de OCR y lectura de tablas colapsan; deteccion de objetos pequenos tambien. La regla que aplico:</p>
+<p>Cada imagen aporta 576 tokens en LLaVA-1.5 a 336px. Si tu tarea no requiere detalle fino (por ejemplo, clasificar entre 5 categorias gruesas), tienes que reducir los tokens visuales en el modelo, no en la imagen: el processor de LLaVA-1.5 reescala todo a 336x336 y la torre visual espera 576 parches, asi que pasar una imagen mas chica no ahorra nada. Las opciones reales son un tower de 224 px (16x16 = 256 tokens, con alineamiento reentrenado) o hacer pooling 2x2 sobre los 576 tokens (144 tokens) antes del LLM. Trade-off: tareas de OCR y lectura de tablas colapsan; deteccion de objetos pequenos tambien. La regla que aplico:</p>
 <ul>
-  <li>Vision + VQA simple -> 224x224 (196 tokens visuales).</li>
+  <li>Vision + VQA simple -> tower de 224x224 (256 tokens visuales) o pooling 2x2 (144 tokens).</li>
   <li>Documentos, OCR, planos -> 336x336 (576 tokens), full.</li>
   <li>High resolution >1000 px lado -> recortar o dividir en tiles antes de pasar al modelo.</li>
 </ul>
@@ -445,10 +448,10 @@ def repetition_ratio(text: str, n: int = 4) -&gt; float:
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Lo concreto que te llevas hoy:</p>
 <ul>
-  <li><strong>Si lo que montas se cae por VRAM</strong>, calcula primero con <code>estimate_kv_cache_gb</code> antes de gastar GPUs. Una sola llamada te dice si el modelo cabe.</li>
-  <li><strong>Si el modelo alucina</strong>, mete un system prompt que fuerce <code>NOT FOUND</code> cuando la respuesta no esta; bajo alucinaciones ~50% medido en document VQA.</li>
+  <li><strong>Si lo que montas se cae por VRAM</strong>, calcula primero con <code>estimate_kv_cache_gb</code> antes de gastar GPUs. Una sola llamada te dice cuanto pesa el KV cache; sumale los pesos (~14 GB en fp16) y las activaciones para saber si el modelo cabe.</li>
+  <li><strong>Si el modelo alucina</strong>, mete un system prompt que fuerce <code>NOT FOUND</code> cuando la respuesta no esta; ayuda a reducir alucinaciones, pero mide cuanto en tu set de document VQA.</li>
   <li><strong>Si el output es JSON</strong>, usa <code>do_sample=False</code>, <code>temperature=0.0</code> y <code>repetition_penalty=1.0</code> para que no se embolate.</li>
-  <li><strong>Si necesitas fine-tuning</strong>, congela vision y LLM y entrena solo <code>multi_modal_projector</code>; 4 horas en una A100 con 100k pares alcanza para adaptar a tu dominio.</li>
+  <li><strong>Si necesitas fine-tuning</strong>, congela vision y LLM y entrena solo <code>multi_modal_projector</code>; es cuestion de horas en una A100 con ~100k pares (depende de la resolucion y la longitud: mide el tuyo).</li>
   <li><strong>Si requieres OCR o document AI</strong>, subi la imagen a 336x336 y no recortes; la perdida de detalle es real.</li>
 </ul>
 <p>Mini-checklist antes de desplegar:</p>
@@ -459,7 +462,7 @@ def repetition_ratio(text: str, n: int = 4) -&gt; float:
   <li>[ ] Repetition penalty entre 1.0 y 1.2 (no mas).</li>
   <li>[ ] VRAM estimada <= 90% del GPU disponible.</li>
 </ul>
-<p>LLaVA es el ejemplo mas limpio de que la proyeccion cross-modal no es magia, son cuentas lineales y atencion multi-cabeza. Si entendiste la $W_p$ de la seccion 1.2, ya sabes donde ir cuando algo falla: o el vision tower entrega basura (mala imagen pre-procesada), o el $W_p$ esta descalibrado (necesita re-fine-tune), o el LLM esta siendo el interprete (degeneration alucineja). Cada diagnostico tiene su rama de fix. Pilas con esto: la diferencia entre un demo y un sistema en produccion es saber cual de las tres tocar 🎯.</p>
+<p>LLaVA es el ejemplo mas limpio de que la proyeccion cross-modal no es magia, son cuentas lineales y atencion multi-cabeza. Si entendiste la $W_p$ de la seccion 1.2, ya sabes donde ir cuando algo falla: o el vision tower entrega basura (mala imagen pre-procesada), o el $W_p$ esta descalibrado (necesita re-fine-tune), o el LLM esta siendo el interprete (degeneracion o alucinacion). Cada diagnostico tiene su rama de fix. Pilas con esto: la diferencia entre un demo y un sistema en produccion es saber cual de las tres tocar 🎯.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-203365-clip/">Anterior</a>

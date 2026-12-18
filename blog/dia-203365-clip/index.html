@@ -129,7 +129,7 @@ nav {
 <h2>1. Que es CLIP? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
 <p>Imaginate un anticuario curador en una casa de subastas que lleva 30 anos trabajando. Tiene un catalogo gigante con miles de fichas: en cada ficha hay una foto del objeto y una descripcion escrita ("Comoda Luis XV, caoba maciza, tiradores de bronce originales, circa 1745"). Con los anos, este tipo aprende a extraer la "esencia" de ambos formatos: la patina de la madera, el estilo de la talla, la epoca que sugiere el diseno. Llega un dia un objeto nuevo del que solo tiene una descripcion escrita ("Escritorio Luis XVI, caoba, herraje de bronce original, circa 1780") y el anticuario, sin haber visto ese mueble especifico en su vida, lo reconoce al instante entre las 50.000 fotos del catalogo. Y al reves: le pones una foto de un mueble que nunca ha sido catalogado y te escribe una ficha razonable sin que nadie se la pida.</p>
-<p>Eso es CLIP. Una red neuronal con dos cabezas (un image encoder y un text encoder) que proyecta ambas modalidades al mismo espacio vectorial, donde "imagen de un golden retriever" y la frase "a photo of a golden retriever" viven a menos de 0.3 de distancia coseno, mientras que "imagen de un golden retriever" y "a photo of a tabby cat" viven a mas de 0.7. Esa geometria es lo que hace que el modelo generalice a clases nunca vistas: si tu categoria nueva ("golden retriever wearing a christmas hat") se parece semanticamente a algo que ya vio, te la encuentra sin entrenamiento adicional.</p>
+<p>Eso es CLIP. Una red neuronal con dos cabezas (un image encoder y un text encoder) que proyecta ambas modalidades al mismo espacio vectorial, donde "imagen de un golden retriever" y la frase "a photo of a golden retriever" tienen una similitud coseno tipica de ~0.25-0.35 (en CLIP los pares correctos rara vez pasan de ~0.35), mientras que "imagen de un golden retriever" y "a photo of a tabby cat" quedan claramente por debajo (orden de magnitud: ~0.1-0.2). Esa geometria es lo que hace que el modelo generalice a clases nunca vistas: si tu categoria nueva ("golden retriever wearing a christmas hat") se parece semanticamente a algo que ya vio, te la encuentra sin entrenamiento adicional.</p>
 <h3>1.2 La matematica formal con KaTeX</h3>
 <p>Ahora si, la parte que duele. CLIP entrena con un objetivo contrastivo sobre un batch de $N$ pares (imagen, texto). Para cada par $j$ en el batch, tenemos:</p>
 <ul>
@@ -138,7 +138,7 @@ nav {
 </ul>
 <p>Primero normalizamos ambos en la esfera unitaria:</p>
 $$\hat{\mathbf{i}}_j = \frac{\mathbf{i}_j}{\|\mathbf{i}_j\|_2}, \quad \hat{\mathbf{t}}_j = \frac{\mathbf{t}_j}{\|\mathbf{t}_j\|_2}$$
-<p>Luego construimos la matriz de similitud coseno escalada por una temperatura aprendible $\tau$ (en CLIP es $\log(1/0.07) \approx 2.659$, aprendida durante el entrenamiento, <strong>no</strong> es un hiperparametro que tu tocas):</p>
+<p>Luego construimos la matriz de similitud coseno escalada por un factor aprendible $\tau = e^{\ell}$, donde $\ell$ es el parametro <code>logit_scale</code> (se inicializa en $\ell = \log(1/0.07) \approx 2.659$, es decir $\tau \approx 14.3$, y el entrenamiento lo sube hasta un tope de $\tau = 100$; <strong>no</strong> es un hiperparametro que tu tocas):</p>
 $$S_{jk} = \tau \cdot \langle \hat{\mathbf{i}}_j, \hat{\mathbf{t}}_k \rangle$$
 <p>El producto interno sobre vectores normalizados es la similitud coseno, que vive en $[-1, 1]$. Multiplicar por $\tau$ la "afila": si $\tau$ fuera 1, las distribuciones softmax serian casi uniformes; al subir $\tau$, las diferencias entre pares correctos e incorrectos se amplifican, lo que ayuda a que el optimizador converja mas rapido en el regimen contrastivo.</p>
 <p>El objetivo es <strong>cross-entropia simetrica</strong> sobre esta matriz:</p>
@@ -214,7 +214,7 @@ $$L = \frac{L_{i \to t} + L_{t \to i}}{2}$$
 </tr>
 </tbody>
 </table>
-<p>Los numeros de logits que retorna <code>transformers.CLIPModel</code> ya estan escalados por $\tau$ (es decir, ya son los $S_{ij}$ de la seccion anterior), asi que si los pasas por <code>softmax</code> directamente tienes la distribucion de probabilidad. Esto es lo que la gente olvida: en el repo de OpenAI tienes que multiplicar por 100 antes del softmax; en <code>transformers</code> ya viene hecho. No mezclar las dos implementaciones en el mismo pipeline a menos que sepas exactamente que estas haciendo.</p>
+<p>Los numeros de logits que retorna <code>transformers.CLIPModel</code> ya estan escalados por $\tau$ (es decir, ya son los $S_{ij}$ de la seccion anterior), asi que si los pasas por <code>softmax</code> directamente tienes la distribucion de probabilidad. Esto es lo que la gente olvida: <code>model(image, text)</code> del repo de OpenAI tambien devuelve logits ya escalados, pero si calculas a mano con <code>encode_image</code> / <code>encode_text</code> tienes que normalizar y multiplicar por 100 antes del softmax (como en el README); con <code>get_text_features</code> / <code>get_image_features</code> de <code>transformers</code> tambien: esas funciones devuelven features sin normalizar y sin escalar. No mezclar las dos implementaciones en el mismo pipeline a menos que sepas exactamente que estas haciendo.</p>
 <h2>3. transformers.CLIPModel: Uso Directo y Casos de Control Fino</h2>
 <p>Tres patrones cubren el 90% de los casos de uso reales:</p>
 <ol>
@@ -222,7 +222,7 @@ $$L = \frac{L_{i \to t} + L_{t \to i}}{2}$$
   <li><strong>Image-text retrieval</strong>: dado un texto, encuentra las imagenes mas similares en tu base de datos.</li>
   <li><strong>Image-image similarity</strong>: dado un embedding de imagen, encuentra las imagenes mas cercanas (clustering, deduplicacion, near-duplicate detection).</li>
 </ol>
-<p>El control fino que te da <code>transformers.CLIPModel</code> es fino de verdad: puedes extraer <code>image_embeds</code> y <code>text_embeds</code> por separado, congelar solo el vision o solo el text encoder, agregar tu propio projection head encima, y hacer linear probing. Esto ultimo es subestimado: he visto proyectos donde el equipo reentrena CLIP desde cero en vez de hacer linear probing sobre el embedding congelado, y terminan con menos accuracy y gastando 10x mas compute.</p>
+<p>El control fino que te da <code>transformers.CLIPModel</code> es fino de verdad: puedes extraer <code>image_embeds</code> y <code>text_embeds</code> por separado, congelar solo el vision o solo el text encoder, agregar tu propio projection head encima, y hacer linear probing. Esto ultimo es subestimado: he visto proyectos donde el equipo reentrena CLIP desde cero en vez de hacer linear probing sobre el embedding congelado, y terminan con menos accuracy y gastando mucho mas compute.</p>
 <h2>4. Implementacion Production-Ready: CrossModalSearchEngine</h2>
 <p>Vamos a construir algo que puedas deployar manana. Un servicio que toma imagenes y textos, los embebe, y permite retrieval bidireccional con normalizacion correcta, batching, y metricas.</p>
 <h3>4.1 Tipos y protocolos</h3>
@@ -298,7 +298,7 @@ class CrossModalConfig:
                 truncation=True,
                 max_length=77,  # contexto maximo del text encoder de CLIP
             ).to(self.config.device)
-            features = self.model.get_text_features(**inputs)
+            features = self.model.get_text_features(**inputs).float()  # fp32: el clamp 1e-12 no existe en fp16
             features = features / features.norm(dim=-1, keepdim=True).clamp(min=1e-12)
             embeddings.append(features.cpu().float().numpy())
         return np.concatenate(embeddings, axis=0)
@@ -315,8 +315,8 @@ class CrossModalConfig:
             inputs = self.processor(
                 images=images,
                 return_tensors="pt",
-            ).to(self.config.device)
-            features = self.model.get_image_features(**inputs)
+            ).to(self.config.device, self.config.dtype)  # pixel_values al dtype del modelo
+            features = self.model.get_image_features(**inputs).float()
             features = features / features.norm(dim=-1, keepdim=True).clamp(min=1e-12)
             embeddings.append(features.cpu().float().numpy())
         return np.concatenate(embeddings, axis=0)
@@ -400,22 +400,23 @@ class CrossModalConfig:
         ]</code></pre>
 <p>Hay tres cosas que vale la pena destacar del codigo anterior, porque son los bugs clasicos que he visto en code review:</p>
 <ol>
-  <li><code>features / features.norm(dim=-1, keepdim=True).clamp(min=1e-12)</code>: el <code>clamp</code> evita division por cero si por algun motivo el embedding tiene norma cero. Es una linea que parece paranoia, pero en la vida real pasa cuando un batch de imagenes totalmente negras pasa por el modelo.</li>
-  <li><code>np.argpartition(-scores, k - 1)</code> en vez de <code>np.argsort(-scores)</code>: argpartition te da los top-k en $O(M)$, argsort es $O(M \log M)$. Si tu indice tiene 10 millones de entradas, esto es la diferencia entre 100ms y 5 segundos por query.</li>
-  <li>La verificacion de norma L2 en <code>add_to_index()</code> es un sanity check que te salva de bugs silenciosos. CLIP te da embeddings ya normalizados a la salida, pero si alguien mete uno que no lo esta, vas a obtener similitudes que no son coseno, y todo el sistema se comporta extranamente sin un error explicito.</li>
+  <li><code>features / features.norm(dim=-1, keepdim=True).clamp(min=1e-12)</code>: el <code>clamp</code> evita division por cero si por algun motivo el embedding tiene norma cero. Es una linea que parece paranoia y con CLIP casi nunca dispara, pero un embedding degenerado sin ese guard se convierte en NaN que contamina el indice en silencio (por eso el <code>.float()</code> previo: en fp16 el valor <code>1e-12</code> se redondea a 0).</li>
+  <li><code>np.argpartition(-scores, k - 1)</code> en vez de <code>np.argsort(-scores)</code>: argpartition te da los top-k en $O(M)$, argsort es $O(M \log M)$. Si tu indice tiene 10 millones de entradas, esto es la diferencia entre decenas de milisegundos y mas de un segundo por query (orden de magnitud).</li>
+  <li>La verificacion de norma L2 en <code>add_to_index()</code> es un sanity check que te salva de bugs silenciosos. <code>get_text_features</code> y <code>get_image_features</code> NO devuelven embeddings normalizados: los normalizas tu, como en <code>encode_texts</code> / <code>encode_images</code>. Si alguien mete uno que no lo esta, vas a obtener similitudes que no son coseno, y todo el sistema se comporta extranamente sin un error explicito.</li>
 </ol>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
 <pre><code class="language-python">def inspect_embedding_distribution(engine: CrossModalSearchEngine, n_samples: int = 1000) -&gt; dict:
     """Verifica que los embeddings cumplen las propiedades geometricas esperadas.
 
     Para embeddings en una esfera unitaria, la norma L2 debe ser 1.0,
-    y la media de similitudes aleatorias debe ser ~0.0.
+    y la similitud media entre pares aleatorios debe ser estable frente a tu linea base
+    (en CLIP no es 0: por el "cone effect" ronda ~0.4-0.6 entre imagenes, mide la tuya).
     """
     if len(engine._index) &lt; n_samples:
         raise ValueError(f"Necesitas al menos {n_samples} embeddings en el indice")
     sample = np.stack([e.embedding for e in engine._index[:n_samples]], axis=0)
     norms = np.linalg.norm(sample, axis=-1)
-    # Similitudes entre pares aleatorios (deben estar cerca de 0 si el espacio es rico).
+    # Similitudes entre pares aleatorios (compara contra tu linea base; deriva = alerta).
     rng = np.random.default_rng(42)
     idx_a = rng.integers(0, n_samples, size=500)
     idx_b = rng.integers(0, n_samples, size=500)
@@ -427,7 +428,7 @@ class CrossModalConfig:
         "random_pair_similarity_mean": float(sims.mean()),
         "random_pair_similarity_std": float(sims.std()),
     }</code></pre>
-<p>Una utilidad pequena pero critica: si la media de similitudes aleatorias esta muy lejos de 0 (digamos >0.5), significa que tu espacio de embeddings esta colapsado y todos los items son similares entre si. Esto pasa cuando fine-tuneas con un learning rate muy agresivo o con un dataset muy pequeno. Si las normas no son 1.0, alguien metio embeddings sin normalizar al indice. Todo esto se detecta con esta funcion en menos de un segundo.</p>
+<p>Una utilidad pequena pero critica: si la media de similitudes aleatorias sube mucho respecto a tu linea base (en CLIP entre imagenes ya ronda ~0.4-0.6 de forma normal; algo como >0.8 es una alarma), significa que tu espacio de embeddings se esta colapsando y todos los items son similares entre si. Esto pasa cuando fine-tuneas con un learning rate muy agresivo o con un dataset muy pequeno. Si las normas no son 1.0, alguien metio embeddings sin normalizar al indice. Todo esto se detecta con esta funcion en menos de un segundo.</p>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <p><strong>Caso 1: Zero-shot classification sobre categorias custom.</strong></p>
 <pre><code class="language-python">engine = CrossModalSearchEngine(CrossModalConfig(model_name="openai/clip-vit-base-patch32"))
@@ -446,7 +447,8 @@ for label, score in zip(
     scores,
 ):
     print(f"{label:15s} -&gt; sim={score:.4f}")
-# Salida esperada: la categoria correcta dominara con sim &gt; 0.25 sobre las demas.</code></pre>
+# Salida esperada: la categoria correcta suele dar ~0.25-0.30 y las demas quedan
+# unos puntos por debajo (el valor absoluto es bajo en CLIP; importa el orden).</code></pre>
 <p><strong>Caso 2: Retrieval sobre un catalogo de imagenes.</strong></p>
 <pre><code class="language-python">engine = CrossModalSearchEngine(CrossModalConfig(batch_size=64))
 
@@ -474,7 +476,7 @@ for i, emb in enumerate(embs):
 print(f"Encontradas {len(duplicates)} posibles duplicaciones (sim &gt; 0.95)")</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <p><strong>Problema 1: "Mi zero-shot classifier funciona al 60% pero deberia estar al 80%".</strong></p>
-<p>La causa #1 es prompt deficiency: usar una sola plantilla tipo "a photo of a {class}". El paper original de CLIP reporta ganancias de 3-5 puntos usando prompt ensembling. Verificacion numerica:</p>
+<p>La causa #1 es prompt deficiency: usar una sola plantilla tipo "a photo of a {class}". El paper original de CLIP reporta cerca de 5 puntos en ImageNet combinando prompt engineering y prompt ensembling (con ~80 templates). Verificacion numerica:</p>
 <pre><code class="language-python">single = ["a photo of a golden retriever"]
 multi = [
     "a photo of a golden retriever",
@@ -485,38 +487,35 @@ multi = [
 ]
 # El truco: promediar las similitudes imagen-query sobre multiples templates.
 # Verificacion: corre la clasificacion con `single` y con `multi`.
-# La diferencia tipica es 3-5 puntos a favor de multi.</code></pre>
+# La ganancia suele ser de varios puntos a favor de multi (con solo 5 templates, menos que con ~80).</code></pre>
 <p><strong>Problema 2: "CLIP no puede leer texto en imagenes".</strong></p>
-<p>Confirmado: CLIP no fue entrenado para OCR. Si tu caso de uso requiere extraer texto de placas, facturas o capturas, CLIP te va a fallar. Verificacion: pasa una imagen con texto claro y compara la similitud de "a photo of a document containing the word INVOICE" vs "a photo of a document containing the word RECEIPT". Ambas daran ~0.28, indistinguibles. Solucion: usa un modelo OCR dedicado (Tesseract, EasyOCR, PaddleOCR) y pasale el texto extraido a CLIP como contexto multimodal separado, o concatenalo en el prompt: "a photo of a document with text: {ocr_output}".</p>
+<p>Casi: CLIP tiene una capacidad de lectura limitada (por eso existen los ataques tipograficos: un cartel que dice "iPod" pegado a una manzana), pero no fue entrenado como OCR y no extrae texto de forma fiable. Si tu caso de uso requiere extraer texto de placas, facturas o capturas, CLIP te va a fallar. Verificacion: pasa una imagen con texto claro y compara la similitud de "a photo of a document containing the word INVOICE" vs "a photo of a document containing the word RECEIPT". Es comun que ambas den similitudes casi iguales (~0.2-0.3), poco discriminantes. Solucion: usa un modelo OCR dedicado (Tesseract, EasyOCR, PaddleOCR) y pasale el texto extraido a CLIP como contexto multimodal separado, o concatenalo en el prompt: "a photo of a document with text: {ocr_output}".</p>
 <p><strong>Problema 3: "Mi accuracy cae 30 puntos en imagenes medicas".</strong></p>
-<p>Domain shift. CLIP fue entrenado en image-text pairs de internet (LAION-5B, WIT), y las radiografias, dermatoscopias o imagenes satelitales viven en una distribucion muy distinta. Deteccion: computa <code>inspect_embedding_distribution()</code> sobre tu dataset medico. Si <code>random_pair_similarity_mean > 0.3</code>, tu espacio esta colapsado porque el vision encoder no sabe que hacer con esas texturas. Soluciones: linear probing con un clasificador ligero sobre embeddings congelados, LoRA fine-tuning del vision encoder, o usar un modelo preentrenado en dominio (BiomedCLIP, GeoCLIP, PubMedCLIP).</p>
+<p>Domain shift. CLIP fue entrenado en image-text pairs de internet (WIT, ~400M pares privados de OpenAI; OpenCLIP usa LAION), y las radiografias, dermatoscopias o imagenes satelitales viven en una distribucion muy distinta. Deteccion: computa <code>inspect_embedding_distribution()</code> sobre tu dataset medico. Si <code>random_pair_similarity_mean</code> es mucho mayor que en tu linea base de imagenes generales (p. ej. >0.8), tu espacio esta colapsado porque el vision encoder no sabe que hacer con esas texturas. Soluciones: linear probing con un clasificador ligero sobre embeddings congelados, LoRA fine-tuning del vision encoder, o usar un modelo preentrenado en dominio (BiomedCLIP, PubMedCLIP, RemoteCLIP).</p>
 <p><strong>Problema 4: "La busqueda retorna resultados sin sentido".</strong></p>
-<p>No hay fiesta con esto. Casi siempre es una de tres: (a) embeddings no normalizados por bug de pipeline, (b) corpus en una escala de embedding distinta a la del query (alguien cambio de modelo a mitad de proyecto), o (c) el corpus es demasiado homogeneo y todas las similitudes se parecen. Diagnostico: corre <code>inspect_embedding_distribution()</code> y mira <code>random_pair_similarity_mean</code>. Si es >0.5, tienes problema (c). Si las normas no son 1.0, tienes (a). Si las normas son 1.0 pero los scores son todos ~0.2, tienes (b). Cada caso tiene fix distinto, pero el diagnostico es el mismo: la funcion de inspeccion.</p>
+<p>No hay fiesta con esto. Casi siempre es una de tres: (a) embeddings no normalizados por bug de pipeline, (b) corpus en una escala de embedding distinta a la del query (alguien cambio de modelo a mitad de proyecto), o (c) el corpus es demasiado homogeneo y todas las similitudes se parecen. Diagnostico: corre <code>inspect_embedding_distribution()</code> y mira <code>random_pair_similarity_mean</code>. Si esta muy por encima de tu linea base (p. ej. >0.8), tienes problema (c). Si las normas no son 1.0, tienes (a). Si las normas son 1.0 y la media es normal pero los resultados siguen sin sentido, sospecha (b): compara <code>model_name</code> y dimension del embedding entre corpus y query. Cada caso tiene fix distinto, pero el diagnostico es el mismo: la funcion de inspeccion.</p>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>Optimizacion 1: Half precision + ONNX export para serving.</strong></p>
-<pre><code class="language-python">from optimum.onnxruntime import ORTModelForVision2Seq
-
-ort_model = ORTModelForVision2Seq.from_pretrained(
-    "openai/clip-vit-base-patch32",
-    export=True,
-)
-ort_model.save_pretrained("./clip-onnx")</code></pre>
-<p>Trade-offs: hasta 2-3x speedup en CPU y 1.5x en GPU con una caida de accuracy tipicamente <0.5 puntos por la cuantizacion. Si estas en latency-sensitive (sub-100ms p99), vale la pena. Si estas offline batch processing, no vale la pena la complejidad adicional ni el riesgo de degradacion silenciosa.</p>
+<pre><code class="language-python"># CLIP no es un modelo vision-to-seq: se exporta con la CLI de optimum
+# (requiere: pip install "optimum[exporters]"):
+#   optimum-cli export onnx --model openai/clip-vit-base-patch32 ./clip-onnx
+# y luego se sirve con onnxruntime (CPUExecutionProvider o CUDAExecutionProvider).</code></pre>
+<p>Trade-offs: la ganancia de ONNX Runtime suele ser de 1.5-3x segun hardware (orden de magnitud, ilustrativo: mide la tuya); la exportacion en si no cambia el accuracy, y la cuantizacion (si la aplicas) suele costar poco, pero verificalo en tu set. Si estas en latency-sensitive (sub-100ms p99), vale la pena. Si estas offline batch processing, no vale la pena la complejidad adicional ni el riesgo de degradacion silenciosa.</p>
 <p><strong>Optimizacion 2: Embedding caching para corpus estaticos.</strong></p>
 <p>Si tu catalogo de imagenes no cambia, computa los embeddings una vez y serializalos a <code>np.savez_compressed</code>. Para 100K imagenes con ViT-B/32, son 100K x 512 x 4 bytes = 200MB en disco. Cargar esto en RAM toma <1 segundo. Recomputar todo cada vez que arranca tu servicio es desperdiciar GPU y electricidad; peor, hace a tu servicio fragil ante caidas del modelo en Hugging Face Hub. Usa <code>engine.save_index("./indice.npz")</code> al final de tu pipeline de ingestion y <code>engine.load_index("./indice.npz")</code> al arrancar.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li>CLIP te permite clasificar <strong>N categorias sin reentrenar</strong>, donde $N$ es literalmente cualquier conjunto de strings que puedas escribir. Eso es infraestructura, no un modelo mas.</li>
   <li>La magia esta en el <strong>embedding space conjunto</strong>: si entiendes geometria (normalizacion L2, producto punto como similitud coseno), todo lo demas es bookkeeping.</li>
-  <li>Los <strong>prompts importan tanto como el modelo</strong>: prompt ensembling gratis 3-5 puntos de accuracy. Usalo de una, no te de pena escribir 5 templates por categoria.</li>
+  <li>Los <strong>prompts importan tanto como el modelo</strong>: prompt ensembling suma varios puntos de accuracy (el paper reporta ~5 en ImageNet junto con prompt engineering). Usalo de una, no te de pena escribir 5 templates por categoria.</li>
   <li><strong>Domain shift es real</strong>: CLIP brilla en dominios web y se cae en medical/satelital/industrial. Mide antes de deployar, no despues de que el cliente te llame.</li>
-  <li>En produccion, <strong>normaliza siempre, valida siempre, cachea embeddings estaticos</strong>. El resto es connus.</li>
+  <li>En produccion, <strong>normaliza siempre, valida siempre, cachea embeddings estaticos</strong>. El resto es bookkeeping.</li>
 </ul>
 <p>Antes de que te lo lleves a produccion, pasate por este checklist:</p>
 <ol>
   <li>Embeddings normalizados L2? (norma = 1.0 +/- 1e-3, verificable con <code>inspect_embedding_distribution</code>)</li>
-  <li>Prompt ensembling con al menos 5 templates por categoria?</li>
-  <li>Distribucion de similitudes aleatorias centrada en 0 (media entre -0.1 y 0.1)?</li>
+  <li>Prompt ensembling con varios templates por categoria (5 como minimo)?</li>
+  <li>Distribucion de similitudes aleatorias estable frente a tu linea base (en CLIP no es 0: ~0.4-0.6 entre imagenes)?</li>
   <li>Embeddings de corpus persistidos en disco con <code>save_index</code>?</li>
   <li>Modelo en FP16 o cuantizado si estas en latency-sensitive?</li>
 </ol>

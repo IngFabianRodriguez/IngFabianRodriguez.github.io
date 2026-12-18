@@ -138,18 +138,18 @@ $$ \text{score}(n, p) = \sum_{i=1}^{k} w_i \cdot f_i(n, p) $$
 <ul>
   <li>$n$ es un nodo candidato del conjunto $N$.</li>
   <li>$p$ es el pod pendiente de ubicar.</li>
-  <li>$w_i$ es el peso (importancia) de la regla $i$. Suman $1.0$ entre todas las reglas activas.</li>
-  <li>$f_i(n, p)$ es la puntuacion del nodo $n$ segun la regla $i$, un valor entre $0$ y $10$.</li>
+  <li>$w_i$ es el peso (importancia) del plugin $i$: un entero configurable (por defecto 1 en casi todos).</li>
+  <li>$f_i(n, p)$ es la puntuacion del nodo $n$ segun el plugin $i$: un valor entre $0$ y $100$ en los plugins actuales (en la escala legada de las formulas de abajo, entre $0$ y $10$).</li>
   <li>$k$ es el numero de plugins de scoring activos (LeastRequestedPriority, BalancedResourceAllocation, NodeAffinity, TaintToleration, etc.).</li>
 </ul>
 <p>El scheduler <strong>filtra</strong> primero con predicados booleanos (<code>¿hay recursos?</code>, <code>¿tolera los taints?</code>, <code>¿cumple las afinidades?</code>) y <strong>rankea</strong> despues con el score. El nodo ganador es el que maximiza $\text{score}(n, p)$.</p>
 <p>Veamos las dos reglas mas determinantes. <strong>LeastRequestedPriority</strong> favorece nodos con mas recursos libres:</p>
 $$ f_{\text{LeastReq}}(n, p) = \frac{1}{2} \left[ \left(1 - \frac{R_{\text{cpu}}(n) + r_{\text{cpu}}(p)}{C_{\text{cpu}}(n)}\right) + \left(1 - \frac{R_{\text{mem}}(n) + r_{\text{mem}}(p)}{C_{\text{mem}}(n)}\right) \right] \cdot 10 $$
-<p>Donde $R_{\text{cpu}}(n)$ y $R_{\text{mem}}(n)$ son los recursos ya reservados por otros pods en el nodo, $r_{\text{cpu}}(p)$ y $r_{\text{mem}}(p)$ son los <code>requests</code> del pod nuevo, y $C_{\text{cpu}}(n)$, $C_{\text{mem}}(n)$ son las capacidades totales del nodo. El factor $\frac{1}{2}$ normaliza el promedio y el $\cdot 10$ escala el resultado al rango $[0, 10]$.</p>
+<p>Donde $R_{\text{cpu}}(n)$ y $R_{\text{mem}}(n)$ son los recursos ya reservados por otros pods en el nodo, $r_{\text{cpu}}(p)$ y $r_{\text{mem}}(p)$ son los <code>requests</code> del pod nuevo, y $C_{\text{cpu}}(n)$, $C_{\text{mem}}(n)$ son las capacidades totales del nodo. El factor $\frac{1}{2}$ normaliza el promedio y el $\cdot 10$ escala el resultado al rango $[0, 10]$ (escala legada; los plugins actuales, <code>NodeResourcesFit</code> con estrategia <code>LeastAllocated</code> y <code>NodeResourcesBalancedAllocation</code>, usan $[0, 100]$).</p>
 <p>Y <strong>BalancedResourceAllocation</strong> castiga el desbalance entre CPU y memoria para evitar nodos con un recurso agotado y otro ocioso:</p>
 $$ f_{\text{Balanced}}(n, p) = 10 - \sigma\left( \frac{R_{\text{cpu}}(n) + r_{\text{cpu}}(p)}{C_{\text{cpu}}(n)}, \frac{R_{\text{mem}}(n) + r_{\text{mem}}(p)}{C_{\text{mem}}(n)} \right) \cdot 10 $$
 <p>Donde $\sigma$ es la desviacion estandar entre los dos ratios de utilizacion. Cuanto mas parecidos, mas alto el score.</p>
-<p>Esa es la razon por la que el scheduler no amontona todo en un solo nodo. Y es la razon por la que <strong>declarar bien <code>resources.requests</code> y <code>resources.limits</code> no es opcional</strong>: sin ellos, $r_{\text{cpu}}(p) = 0$ y el score se vuelve inutil. El scheduler ubica los pods casi al azar, y los nodos se desbalancean.</p>
+<p>Esa es la razon por la que el scheduler no amontona todo en un solo nodo. Y es la razon por la que <strong>declarar bien <code>resources.requests</code> y <code>resources.limits</code> no es opcional</strong>: sin ellos, el scheduler no sabe cuanto ocupas realmente (para el scoring asume valores minimos por defecto) y el score deja de reflejar la carga real. Los pods se ubican mal y los nodos se desbalancean.</p>
 <p>El otro mecanismo matematico clave es el <strong>HorizontalPodAutoscaler (HPA)</strong>. Por defecto usa la formula:</p>
 $$ R_{\text{desired}} = \left\lceil R_{\text{current}} \cdot \frac{M_{\text{current}}}{M_{\text{target}}} \right\rceil $$
 <p>Donde:</p>
@@ -159,7 +159,7 @@ $$ R_{\text{desired}} = \left\lceil R_{\text{current}} \cdot \frac{M_{\text{curr
   <li>$M_{\text{current}}$ = valor actual de la metrica (CPU, memoria o custom como latencia p95, QPS).</li>
   <li>$M_{\text{target}}$ = valor objetivo definido en el manifiesto del HPA.</li>
 </ul>
-<p>Si tu metrica es CPU promedio y tu target es $70\%$ pero el cluster esta corriendo al $140\%$ del target (porque tienes 2 pods saturados), el HPA calcula $R_{\text{desired}} = \lceil 2 \cdot 2.0 \rceil = 4$. Si baja a $35\%$, las baja a $1$. Asi de simple, pero <strong>solo si el <code>metrics-server</code> esta corriendo y tus pods tienen <code>resources.requests</code> declarados</strong>.</p>
+<p>Si tu metrica es CPU promedio y tu target es $70\%$ pero el uso promedio de los 2 pods llega a $140\%$ de sus <code>requests</code>, el HPA calcula $R_{\text{desired}} = \lceil 2 \cdot 2.0 \rceil = 4$. Si despues baja a $35\%$ con 4 replicas, calcula $\lceil 4 \cdot 0.5 \rceil = 2$ (y nunca baja de <code>minReplicas</code>). Asi de simple, pero <strong>solo si el <code>metrics-server</code> esta corriendo y tus pods tienen <code>resources.requests</code> declarados</strong>.</p>
 <h2>2. Como kubectl + minikube resuelven esto por vos</h2>
 <p><code>kubectl</code> es el cliente CLI que habla con el <code>kube-apiserver</code> via REST + autenticacion (kubeconfig, tokens, RBAC). Cada comando (<code>kubectl apply</code>, <code>kubectl get pods</code>, <code>kubectl logs</code>) es una peticion HTTP al control plane. La torre recibe tu orden y la ejecuta. <strong>kubectl no ejecuta nada directamente</strong>. Es el telefono.</p>
 <p><code>minikube</code> es un cluster de un solo nodo que corre <strong>dentro de una VM o contenedor en tu laptop</strong>. Util para desarrollo local, CI, demos y para validar manifiestos antes de subirlos a EKS, GKE o AKS. NO para produccion real: es single-node, asi que no prueba escenarios de failover multi-nodo.</p>
@@ -205,13 +205,13 @@ kubectl edit deployment/inference           # Editar en vivo (no recomendado)
 kubectl rollout status deployment/inference
 kubectl rollout history deployment/inference
 kubectl rollout undo deployment/inference    # Vuelve a la version anterior</code></pre>
-<p><strong>Pilas con esto</strong>: el comando que mas rescata carreras es <code>kubectl get events --sort-by=.lastTimestamp -A</code>. El 80% de las incidencias estan registradas ahi. Si tu pod lleva 10 minutos en <code>Pending</code>, hay un evento explicando por que.</p>
+<p><strong>Pilas con esto</strong>: el comando que mas rescata carreras es <code>kubectl get events --sort-by=.lastTimestamp -A</code>. La mayoria de las incidencias estan registradas ahi. Si tu pod lleva 10 minutos en <code>Pending</code>, hay un evento explicando por que.</p>
 <h2>4. Implementacion Production-Ready: Inferencia ML con Auto-Scaling</h2>
 <p>Vamos a montar un servicio de inferencia completo en <code>minikube</code>: una API REST con FastAPI sirviendo un modelo de clasificacion, con HPA, health checks separados, ConfigMap y recursos bien declarados. Sirve para staging o para una demo a cliente.</p>
 <h3>4.1 Tipos y protocolos</h3>
 <p>El manifiesto define <strong>tipos de recursos Kubernetes</strong>:</p>
 <ul>
-  <li><code>Deployment</code>: garantiza N replicas de un pod corriendo. Si una muere, levanta otra. <strong>Es el que usas el 99% del tiempo</strong>.</li>
+  <li><code>Deployment</code>: garantiza N replicas de un pod corriendo. Si una muere, levanta otra. <strong>Es el que usas casi siempre</strong>.</li>
   <li><code>Service</code>: expone los pods como una IP virtual estable. Tipos: <code>ClusterIP</code> (interno), <code>NodePort</code> (para tests), <code>LoadBalancer</code> (para cloud).</li>
   <li><code>ConfigMap</code>: variables de entorno y archivos de configuracion no sensibles.</li>
   <li><code>Secret</code>: lo mismo pero base64 encoded (ojo: NO es cifrado, solo encoding).</li>
@@ -264,7 +264,7 @@ def predict_logic(features: list[float]) -&gt; tuple[int, float]:
     z = float(np.dot(x, WEIGHTS) + BIAS)
     prob = 1.0 / (1.0 + np.exp(-z))
     pred = 1 if prob &gt;= 0.5 else 0
-    return pred, prob
+    return pred, (prob if pred == 1 else 1.0 - prob)  # confianza en la clase predicha
 
 
 @app.get("/health")
@@ -474,7 +474,7 @@ kubectl run loadgen --rm -it --image=williamyeh/hey --restart=Never -- \
 
 # Mientras tanto, observar
 watch -n 2 'kubectl get hpa,pods -n ml-prod'</code></pre>
-<p>Verificacion numerica: arrancas con $R_{\text{current}} = 2$ y la CPU promedio llega a $140\%$ del target. El HPA calcula $R_{\text{desired}} = \lceil 2 \cdot \frac{140}{70} \rceil = 4$ y en 30 segundos deberias ver 4 pods corriendo.</p>
+<p>Verificacion numerica: arrancas con $R_{\text{current}} = 2$ y la CPU promedio llega a $140\%$ de los <code>requests</code> (el doble del target de $70\%$). El HPA calcula $R_{\text{desired}} = \lceil 2 \cdot \frac{140}{70} \rceil = 4$ y en menos de un minuto deberias ver 4 pods corriendo (sincroniza cada ~15 s, mas el arranque de los pods).</p>
 <p><strong>Caso 2: Rolling update sin downtime.</strong></p>
 <pre><code class="language-bash">docker build -t ml-inference:1.1.0 .
 minikube image load ml-inference:1.1.0
@@ -502,7 +502,7 @@ spec:
 <ol>
   <li>Bajar el <code>requests.memory</code> si el modelo no necesita tanto (perfila con <code>kubectl top</code>).</li>
   <li>Anadir nodos al cluster.</li>
-  <li>Usar un <code>PriorityClass</code> mas alto para抢占 scheduling de tenants menos criticos.</li>
+  <li>Usar un <code>PriorityClass</code> mas alto para que el scheduler haga preemption de pods de tenants menos criticos.</li>
 </ol>
 <p><strong>Problema 2: <code>CrashLoopBackOff</code>.</strong></p>
 <pre><code class="language-bash">kubectl logs &lt;pod&gt; -n ml-prod --previous</code></pre>
@@ -517,7 +517,7 @@ spec:
 <p>Causa numero uno: <code>metrics-server</code> no esta corriendo. Verifica:</p>
 <pre><code class="language-bash">kubectl get deployment metrics-server -n kube-system
 kubectl top pods -n ml-prod</code></pre>
-<p>Si <code>kubectl top</code> falla, el HPA ve $M_{\text{current}} = 0$ siempre y nunca escala. En <code>minikube</code> se arregla con <code>minikube addons enable metrics-server</code>. En EKS/GKE/AKS es un add-on que debes instalar explicitamente.</p>
+<p>Si <code>kubectl top</code> falla, el HPA no tiene metrica (veras <code>&lt;unknown&gt;/70%</code> en <code>kubectl get hpa</code>) y nunca escala. En <code>minikube</code> se arregla con <code>minikube addons enable metrics-server</code>. En EKS hay que instalarlo explicitamente (GKE y AKS lo traen por defecto).</p>
 <p><strong>Problema 4: Pod reiniciado sin causa aparente.</strong></p>
 <pre><code class="language-bash">kubectl get pod &lt;pod&gt; -n ml-prod -o jsonpath='{.status.containerStatuses[*].lastState.terminated.reason}'</code></pre>
 <p>Si devuelve <code>OOMKilled</code>, el contenedor exploto la <code>limits.memory</code>. Soluciones: subir el limite, o detectar memory leaks con <code>py-spy</code> o <code>memray</code>.</p>
@@ -568,7 +568,7 @@ kubectl top nodes                                            # uso sano (&lt;80%
 kubectl get hpa -A                                           # todos mostrando &lt;X&gt;/&lt;target&gt;%
 kubectl rollout history deployment/inference -n ml-prod     # historial completo</code></pre>
 <p>Mañana seguimos. Mientras tanto, <strong>deja el cluster de <code>minikube</code> apagado cuando no lo uses</strong>: consume RAM como si no hubiera manana. <code>minikube stop</code> y listo.</p>
-<p><strong>Brutal</strong> recordatorio final: si llegaste hasta aca y tu primer cluster lo armaste en un laptop con 8GB de RAM, ya le ganaste al 70% de los que dicen "yo se Kubernetes" en LinkedIn.</p>
+<p><strong>Brutal</strong> recordatorio final: si llegaste hasta aca y tu primer cluster lo armaste en un laptop con 8GB de RAM, ya le ganaste a muchos de los que dicen "yo se Kubernetes" en LinkedIn.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-215365-docker/">Anterior</a>

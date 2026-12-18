@@ -148,14 +148,14 @@ nav {
   <li><strong>Calcular features a fecha de "hoy"</strong> — funciona en prod pero rompe el backtesting y la reproducibilidad.</li>
 </ol>
 <p>La operación correcta se llama <strong>point-in-time join</strong> y Feast la implementa así:</p>
-$$f_{\text{PIT}}(e_i, t_i) = \left\{ f_j \,:\, \text{entity}_j = e_i.\text{entity},\ \tau_j \leq t_i \right\}$$
-<p>Donde cada símbolo se lee así: $f_j$ es el valor histórico de la feature, $\text{entity}_j$ es la entidad a la que pertenece (por ejemplo <code>user_id</code>), $e_i.\text{entity}$ es la entidad del evento que estamos procesando, y $\tau_j \leq t_i$ exige que el timestamp de la feature sea estrictamente anterior o igual al timestamp del evento. Sin esta restricción, tu modelo aprende del futuro y se embolata cuando lo pones en prod.</p>
+$$f_{\text{PIT}}(e_i, t_i) = f_{j^*}, \qquad j^* = \arg\max_{j \,:\, \text{entity}_j = e_i.\text{entity},\ \tau_j \leq t_i} \tau_j$$
+<p>Donde cada símbolo se lee así: $f_j$ es el valor histórico de la feature, $\text{entity}_j$ es la entidad a la que pertenece (por ejemplo <code>user_id</code>), $e_i.\text{entity}$ es la entidad del evento que estamos procesando, y $\tau_j \leq t_i$ exige que el timestamp de la feature sea anterior o igual al timestamp del evento (de todas las filas que cumplen, se toma la más reciente, y Feast además descarta las que superen el TTL de la FeatureView). Sin esta restricción, tu modelo aprende del futuro y se embolata cuando lo pones en prod.</p>
 <p>El otro invariante crítico es el <strong>online serving</strong>:</p>
 $$f_{\text{online}}(e) = \arg\max_{f \in F_e} \tau_f$$
 <p>Es decir: dame el último valor conocido de la feature para esa entidad, sin importar el timestamp. La latencia objetivo aquí es típicamente $\leq 10\,\text{ms}$.</p>
 <p>El invariante que une ambos mundos es la <strong>consistencia</strong>:</p>
 $$\text{training}(e_i) = \text{serving}(e_i) \quad \forall\, e_i \in E$$
-<p>Si el valor que vio el modelo durante training es exactamente el mismo que recibe en producción para la misma entidad en el mismo instante lógico, has resuelto el problema del 80% de los incidentes en prod.</p>
+<p>Si el valor que vio el modelo durante training es exactamente el mismo que recibe en producción para la misma entidad en el mismo instante lógico, has eliminado una de las fuentes más comunes de incidentes en prod.</p>
 <h2>2. Como Feast resuelve esto por vos</h2>
 <p>Feast tiene cuatro piezas que tienes que entender antes de escribir una línea de código:</p>
 <p><strong>Entities</strong>: las llaves de join. Un <code>user_id</code>, un <code>transaction_id</code>, un <code>merchant_id</code>. Cada feature view está anclada a una o más entities.</p>
@@ -173,7 +173,7 @@ online_store:
 offline_store:
   type: file</code></pre>
 <p>El flujo es: defines entities y feature views en Python, ejecutas <code>feast apply</code> para registrarlos en el registry, luego <code>feast materialize</code> para empujar el histórico al online store, y desde ahí <code>get_historical_features()</code> para training y <code>get_online_features()</code> para serving.</p>
-<p>Lo crítico: la definición de la feature vive en UN solo archivo Python. Training y serving leen exactamente la misma fuente. Si modificas el SQL, subes versión de la <code>FeatureView</code> y Feast lo registra con timestamp nuevo. Se acabó el "pipeline fantasma" en prod.</p>
+<p>Lo crítico: la definición de la feature vive en UN solo archivo Python. Training y serving leen exactamente la misma fuente. Si modificas el SQL, versionas la <code>FeatureView</code> (por ejemplo, con un sufijo <code>_v2</code> en el nombre) y <code>feast apply</code> la registra. Se acabó el "pipeline fantasma" en prod.</p>
 <h2>3. Feast: Uso Directo y Casos de Control Fino</h2>
 <p>Lo básico con Feast:</p>
 <pre><code class="language-python">from feast import FeatureStore
@@ -283,7 +283,7 @@ class FeatureRegistry:
         events[timestamp_col] = pd.to_datetime(events[timestamp_col], utc=True)
 
         result = self.fs.get_historical_features(
-            entity_df=events[[entity_col, timestamp_col]],
+            entity_df=events,  # las columnas extra (p. ej. label) se conservan en el resultado
             features=feature_refs,
         ).to_df()
 
@@ -329,7 +329,7 @@ class FeatureRegistry:
 
     def materialize(self, start: datetime, end: datetime) -&gt; None:
         """Empuja el rango [start, end] desde el offline store al online store."""
-        self.fs.materialize(feature_refs=[], start_date=start, end_date=end)
+        self.fs.materialize(start_date=start, end_date=end)
         logger.info("materialized range=[%s, %s]", start, end)
 
     @staticmethod
@@ -340,6 +340,11 @@ class FeatureRegistry:
         configurado, este assert te grita antes de entrenar.
         """
         feature_ts_cols = [c for c in df.columns if c.endswith("__ts")]
+        if not feature_ts_cols:
+            # Feast no devuelve por defecto el timestamp de cada feature en to_df():
+            # expone una columna '<feature>__ts' desde tu FeatureView si quieres auditar.
+            logger.warning("leakage_check_skipped: no hay columnas '*__ts' en el resultado")
+            return
         for col in feature_ts_cols:
             mask = df[col] &gt; df[event_ts_col]
             leaked = int(mask.sum())
@@ -484,15 +489,17 @@ registry.materialize(
     start=datetime.utcnow() - timedelta(days=7),
     end=datetime.utcnow(),
 )</code></pre>
-<p>Verificación numérica: tras <code>materialize()</code>, <code>len(registry.fs.get_online_features(...)) > 0</code> debe ser <code>True</code>. Si sigue en <code>0</code>, el siguiente sospechoso es que el <code>entity_df</code> interno de Feast no tiene overlap con el del <code>apply</code>. Verifica con:</p>
+<p>Verificación: tras <code>materialize()</code>, <code>get_online_features(...).to_dict()</code> ya no debe devolver <code>None</code> para las entidades materializadas. Si sigue vacío, el siguiente sospechoso es que las llaves del request no existen en lo materializado (por ejemplo, ids de distinto tipo: int vs str). Verifica con:</p>
 <pre><code class="language-python">import sqlite3
 conn = sqlite3.connect("data/online_store.db")
-print(conn.execute("SELECT COUNT(*) FROM feature_views_entity_rows").fetchone())</code></pre>
+# Feast crea una tabla por FeatureView: &lt;project&gt;_&lt;feature_view&gt;
+print(conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall())
+print(conn.execute("SELECT COUNT(*) FROM fraud_detection_user_transaction_features").fetchone())</code></pre>
 <p>Tres soluciones adicionales:</p>
 <ol>
   <li><strong>Aumentar el rango de <code>materialize</code></strong>: si tu feature es diaria y solo materializaste 1 hora, te quedas sin cobertura.</li>
-  <li><strong>Validar el TTL</strong>: Feast por defecto asume features diarias; si tu feature cambia cada minuto, necesitas un job de materialización continuo (cron cada 5min).</li>
-  <li><strong>Revisar el offline store</strong>: si tu Parquet está corrupto o vacío, <code>materialize</code> no falla pero no carga nada. Logs: <code>tail -f logs/feast.log | grep ERROR</code>.</li>
+  <li><strong>Validar el TTL</strong>: si el dato materializado es más viejo que el TTL de la <code>FeatureView</code>, el online store lo devuelve como <code>None</code>; ajusta el TTL y, si tu feature cambia cada minuto, usa un job de materialización continuo (cron cada 5min).</li>
+  <li><strong>Revisar el offline store</strong>: si tu Parquet está corrupto o vacío, <code>materialize</code> no falla pero no carga nada. Revisa los logs del job de materialización: <code>feast materialize</code> imprime el progreso por FeatureView.</li>
 </ol>
 <h3>Problema 2: AUC alto en training, bajo en prod (training-serving skew)</h3>
 <p>Síntoma: AUC 0.91 offline, 0.78 online. Es el bug del intro.</p>
@@ -509,7 +516,7 @@ print(report[report["delta_pct"] &gt; 25])</code></pre>
 </ol>
 <h3>Problema 3: leakage silencioso en training</h3>
 <p>Síntoma: tu AUC en validación es demasiado bueno (0.99) pero en prod se cae a 0.70.</p>
-<p>Diagnóstico: el <code>_assert_no_leakage</code> que metí en <code>get_training_set</code> lo detecta. Si se dispara, tu <code>FeatureView</code> está mal definido: probablemente el <code>event_timestamp</code> de la feature es el <code>created_at</code> en vez del <code>event_time</code> real.</p>
+<p>Diagnóstico: el <code>_assert_no_leakage</code> que metí en <code>get_training_set</code> lo detecta (siempre que expongas el timestamp de cada feature como columna <code>__ts</code>; si no, solo avisa que se omitió). Si se dispara, tu <code>FeatureView</code> está mal definido: probablemente el <code>event_timestamp</code> de la feature es el <code>created_at</code> en vez del <code>event_time</code> real.</p>
 <p>Solución:</p>
 <pre><code class="language-python"># MAL: en el FeatureView
 source = pd.read_parquet("features.parquet")  # tiene created_at, NO event_timestamp
@@ -522,18 +529,19 @@ features = source[["user_id", "feature_value", "event_timestamp"]]</code></pre>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>Materialización incremental</strong>: en lugar de materializar todo el histórico cada noche, materializa solo el delta desde la última corrida:</p>
 <pre><code class="language-python"># src/feature_registry/incremental.py
-from datetime import datetime, timedelta
+from datetime import datetime, timezone
 
-def get_last_materialization(registry: FeatureRegistry) -&gt; datetime:
-    """Lee del registry de Feast el último timestamp materializado."""
-    rows = registry.fs.list_materialization_intervals()
-    if not rows:
-        return datetime.utcnow() - timedelta(days=365)
-    return max(r[2] for r in rows)
+from feature_registry.engine import FeatureRegistry
 
-# Uso
-last_ts = get_last_materialization(registry)
-registry.materialize(start=last_ts, end=datetime.utcnow())</code></pre>
+
+def materialize_incremental(registry: FeatureRegistry) -&gt; None:
+    """Feast guarda los intervalos ya materializados de cada FeatureView
+    y solo carga desde el último intervalo hasta end_date."""
+    registry.fs.materialize_incremental(end_date=datetime.now(tz=timezone.utc))
+
+
+# Uso (equivale a la CLI: feast materialize-incremental &lt;end_date&gt;)
+materialize_incremental(FeatureRegistry(repo_path="."))</code></pre>
 <p>Trade-off: ahorras cómputo pero introduces dependencia en la metadata de Feast. Si borras el registry, pierdes el tracking y vuelves a materializar todo el histórico, que puede tardar horas.</p>
 <p><strong>Feature freshness tiers</strong>: no todas las features necesitan la misma latencia. Separa en tres tiers:</p>
 <table>

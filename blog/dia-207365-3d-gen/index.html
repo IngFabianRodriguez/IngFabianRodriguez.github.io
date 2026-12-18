@@ -147,7 +147,7 @@ $$
 <ul>
   <li>$\nabla_\theta \mathcal{L}_{SDS}(\theta)$: gradiente de la perdida SDS respecto a los parametros $\theta$ del modelo 3D. Es la cantidad que PyTorch pasa a <code>optimizer.step()</code>. Los $\theta$ son, en threestudio, los pesos de un MLP NeRF, los vertices de un mesh, o los parametros de un campo DMTet.</li>
   <li>$\mathbb{E}_{t, \epsilon, c}[\cdot]$: esperanza sobre tres distribuciones independientes. $t$ se muestrea uniforme entre 0.02 y 0.98 (los extremos producen gradientes ruidosos o triviales). $\epsilon$ es ruido gaussiano i.i.d. en el espacio latente. $c$ es un muestreo de camara (posicion, rotacion, FOV) de la distribucion $\mathcal{C}$ definida en tu config.</li>
-  <li>$w(t)$: funcion de peso que escala el gradiente segun el timestep. Una eleccion comun es $w(t) = \sigma_t^2 / (1+\sigma_t^2)$, una ponderacion tipo SNR que mejora la estabilidad frente a SDS vanilla.</li>
+  <li>$w(t)$: funcion de peso que escala el gradiente segun el timestep. Una eleccion comun (la de DreamFusion) es $w(t) = \sigma_t^2 = 1 - \bar\alpha_t$; otras variantes usan ponderaciones tipo SNR.</li>
   <li>$\hat\epsilon_\phi(z_t; y, t)$: prediccion de ruido del modelo de difusion 2D congelado $\phi$ (por ejemplo, Stable Diffusion 2.1). Recibe el latente ruidoso $z_t$, el embedding del texto $y$ y el timestep $t$.</li>
   <li>$z_t = \sqrt{\bar\alpha_t}\, \mathcal{E}(x) + \sqrt{1 - \bar\alpha_t}\,\epsilon$: ruido forward en el espacio latente. $\mathcal{E}$ es el encoder VAE del diffusion model.</li>
   <li>$\frac{\partial z}{\partial \theta}$: como cambia el render 2D latente $z$ cuando cambian los parametros 3D $\theta$. Esto es diferenciable gracias al differentiable rendering de threestudio.</li>
@@ -157,7 +157,7 @@ $$
 $$
 \nabla_\theta \mathcal{L}_{SDS}(\theta) \propto \mathbb{E}_t\left[w(t)\left(\nabla_{z_t} \log p_\phi(z_t | y)\right) \frac{\partial z}{\partial \theta}\right]
 $$
-<p>donde $\nabla_{z_t} \log p_\phi$ es el score aprendido por el diffusion model. SDS omite el Jacobiano $\frac{\partial z}{\partial x}$ del VAE encoder (computacionalmente caro), lo cual introduce un sesgo conocido: gradientes sub-optimales cerca del manifold. Esto explica por que los metodos mas nuevos (ProlificDreamer con VSD, Magic3D con dos etapas, Fantasia3D con DMTet) cambian la formulacion.</p>
+<p>donde $\nabla_{z_t} \log p_\phi$ es el score aprendido por el diffusion model. SDS omite el Jacobiano de la U-Net $\frac{\partial \hat\epsilon_\phi}{\partial z_t}$ (computacionalmente caro y mal condicionado), lo cual introduce un sesgo conocido: gradientes sub-optimales cerca del manifold. Esto explica por que los metodos mas nuevos (ProlificDreamer con VSD, Magic3D con dos etapas, Fantasia3D con DMTet) cambian la formulacion.</p>
 <h2>2. Como threestudio Resuelve Esto por Vos</h2>
 <p>Threestudio desacopla el problema en cuatro modulos intercambiables. Piensa en LEGO profesional: cada modulo tiene una interfaz estable y tu puedes cambiarlos independientemente.</p>
 <pre><code class="language-text">+--------------------+    +--------------------+    +--------------------+
@@ -178,35 +178,36 @@ $$
                  +------------------------------+</code></pre>
 <ul>
   <li><strong>geometry</strong>: NeRF (con backbones como <code>instant-ngp</code> o <code>default-mesh</code>), Gaussian Splatting, o un mesh directo con NVDiffRec. Cada uno tiene trade-offs de memoria y velocidad.</li>
-  <li><strong>guidance</strong>: el "critico" del ejemplo. Por defecto viene SDS (<code>sds-guidance</code>), VSD para ProlificDreamer (<code>vsd-guidance</code>), Zero123 para image-to-3D, IP-Adapter para guiar con imagenes de referencia.</li>
+  <li><strong>guidance</strong>: el "critico" del ejemplo. Por defecto viene SDS (<code>stable-diffusion-guidance</code>), VSD para ProlificDreamer (<code>stable-diffusion-vsd-guidance</code>), Zero123 para image-to-3D (<code>zero123-guidance</code>), IP-Adapter para guiar con imagenes de referencia (los nombres exactos dependen de la version: mira los YAML de <code>configs/</code>).</li>
   <li><strong>background</strong>: lo que se renderiza detras del objeto. Puede ser solido, un skybox predefinido, o un skybox generado por diffusion (concatenacion con SDS).</li>
   <li><strong>prompt processor</strong>: convierte texto en embeddings. Soporta variantes con negative prompts.</li>
 </ul>
 <p>El sistema central (<code>threestudio/systems/</code>) corre el loop: muestrea camaras, invoca el renderer sobre la geometria, calcula la perdida contra <code>guidance</code>, y hace backprop. Cada modulo se elige por linea de comando:</p>
-<pre><code class="language-bash">threestudio launch --config configs/dreamfusion-sd.yaml \
-    system.geometry.geometry_type=implicit-volume \
-    system.guidance.guidance_type=sds-guidance \
-    system.background.background_type=solid \
-    system.prompt_processor.prompt_processor_type=stable-diffusion</code></pre>
+<pre><code class="language-bash">python launch.py --config configs/dreamfusion-sd.yaml --train --gpu 0 \
+    system.geometry_type=implicit-volume \
+    system.guidance_type=stable-diffusion-guidance \
+    system.prompt_processor_type=stable-diffusion-prompt-processor \
+    system.prompt_processor.prompt="a zoomed out DSLR photo of a ceramic teapot"</code></pre>
 <p><code>--config</code> carga la receta base, y los <code>key=value</code> subsiguientes sobreescriben cualquier parametro. Esto es declarativo, explicito, y versionado - production friendly.</p>
 <h2>3. threestudio: Uso Directo y Casos de Control Fino</h2>
-<p>El caso mas simple, sin modificar codigo, es ejecutar DreamFusion sobre un prompt. Pero threestudio brilla cuando sustituyes modulos sin reescribir nada. Los tres escenarios canonicos:</p>
+<p>El caso mas simple, sin modificar codigo, es ejecutar DreamFusion sobre un prompt. Pero threestudio brilla cuando sustituyes modulos sin reescribir nada. Los tres escenarios canonicos (los tiempos son orientativos, no medidos aqui: dependen de la GPU y los steps):</p>
 <p><strong>Escenario 1</strong>: text-to-3D calidad DreamFusion basico. CONFIG: <code>configs/dreamfusion-sd.yaml</code>. Tiempo: 2-4 horas en un A100, ~10000 steps. Resultado: un NeRF que puedes exportar a mesh via marching cubes.</p>
 <p><strong>Escenario 2</strong>: text-to-3D calidad ProlificDreamer (VSD). CONFIG: <code>configs/prolificdreamer.yaml</code>. Diferencia clave: carga dos modelos de difusion. El segundo, una LoRA entrenada sobre los renders del modelo 3D, captura la distribucion de multiples vistas. Tiempo: 4-8 horas en A100. Calidad notablemente superior, especialmente en consistencia multi-vista.</p>
 <p><strong>Escenario 3</strong>: image-to-3D con Zero123. CONFIG: <code>configs/zero123.yaml</code>. Necesitas una imagen de referencia. El guidance usa Zero123 (modelo de novel view synthesis), no SDS. Tiempo: 1-2 horas. Ideal para asset creation: una sola foto del producto y reconstruyes el resto.</p>
 <p>Las flags que mas vas a tocar en cualquier receta:</p>
-<pre><code class="language-bash"># Escape de gradiente sobre la normal (suaviza geometria)
-system.geometry.normal_eps=0.05 \
+<pre><code class="language-bash"># Epsilon de la diferencia finita para las normales (suaviza la geometria)
+system.geometry.finite_difference_normal_eps=0.05
 # Tamano del batch de camaras por iteracion
-system.training.num_cameras_per_batch=4 \
-# Cada cuanto se renderiza un log de validacion
-system.training.check_val_every_n_epoch=10 \
-# Peso del albedo vs textura en la guia SDS
-system.loss.lambda_albedo=1.0 \
+data.batch_size=4
+# Cada cuantos steps se valida y se renderiza un log
+trainer.val_check_interval=200
+# Peso de la perdida SDS
+system.loss.lambda_sds=1.0
 # Limite de steps totales
-max_steps=10000</code></pre>
+trainer.max_steps=10000</code></pre>
+<p>(Claves de la familia de configs de threestudio; confirma los nombres exactos en el YAML de tu version.)</p>
 <h2>4. Implementacion Production-Ready: 3DGenPipeline</h2>
-<p>Voy a montarte un pipeline threestudio custom con: guia SDS mejorada, extraccion robusta de mesh, y utilidades de verificacion numerica para detectar el problema Janus antes de que llegue a un cliente.</p>
+<p>Voy a montarte un pipeline threestudio custom con: guia SDS mejorada, extraccion robusta de mesh, y utilidades de verificacion numerica para detectar el problema Janus antes de que llegue a un cliente. Aviso: los modulos custom de abajo son un esquema ilustrativo; varios nombres de metodos y rutas (por ejemplo <code>sample_cameras</code>, <code>query_sdf</code>, <code>ImplicitVolume.load</code>) no son API publica de threestudio y debes adaptarlos a la version que uses. Lo solido es la logica: SDS, el proxy de Janus y la verificacion del mesh (el proxy es una heuristica propia, no una metrica estandar).</p>
 <h3>4.1 Tipos y protocolos</h3>
 <p>Primero el esquema de configuracion. Lo registramos con <code>threestudio.register</code> para que el launcher lo reconozca como tipo valido en <code>--config</code>.</p>
 <pre><code class="language-python"># custom_three_gen/configs.py
@@ -253,9 +254,9 @@ class ThreeGenSystem(BaseSystem):
     def compute_janus_score(self, cams) -&gt; float:
         """Heuristica: varianza entre predicciones del guidance en K vistas.
 
-        Score bajo (~0.05) = el modelo converge a una vista canonica
-        (el simbolo de Janus). Score alto (~0.3+) = vistas coherentes
-        entre si, multi-vista consistente.
+        Score bajo (orientativo, ~0.05) = el modelo converge a una vista canonica
+        (el simbolo de Janus). Score alto (orientativo, ~0.3+) = vistas coherentes
+        entre si, multi-vista consistente. Umbrales a calibrar con tus corridas.
         """
         K = 8
         cams_jitter = cams.clone()
@@ -344,7 +345,7 @@ def extract_and_verify(checkpoint_path: str, output_path: str,
         proj = project_geometry(geom, d, resolution=128)
         projections.append(proj.flatten())
     P = np.stack(projections)
-    eigvals = np.linalg.eigvalsh(np.cov(P.T))
+    eigvals = np.linalg.eigvalsh(np.cov(P))  # 64x64 entre vistas (np.cov(P.T) seria 16384x16384)
     eigvals = np.sort(eigvals)[::-1]
     metrics["janus_proxy"] = float(eigvals[1] / (eigvals[0] + 1e-6))
     metrics["janus_flagged"] = int(metrics["janus_proxy"] &lt; 0.15)
@@ -378,21 +379,21 @@ def project_geometry(geom, direction, resolution: int) -&gt; np.ndarray:
         sdf = geom.query_sdf(torch.from_numpy(pts).float().cuda())
         sdf = sdf.cpu().numpy().reshape(resolution, resolution)
     return (sdf &lt; 0.02).astype(np.float32)</code></pre>
-<p><code>janus_proxy</code> es el truco: si el autovalor principal de la covarianza de proyecciones domina (>85% de la varianza explicada), todas las vistas se parecen demasiado entre si, lo que sugiere que el modelo colapso a "una sola cara canonica". El umbral 0.15 es empirico pero consistente en mis benchmarks sobre 200+ runs.</p>
+<p><code>janus_proxy</code> es el truco: si el autovalor principal de la covarianza de proyecciones domina (>85% de la varianza explicada), todas las vistas se parecen demasiado entre si, lo que sugiere que el modelo colapso a "una sola cara canonica". El umbral 0.15 es heuristico: calibralo con tus propias corridas antes de usarlo como compuerta.</p>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <p><strong>Caso 1: asset para tienda e-commerce.</strong> Un cliente te manda "una tetera azul con manchas blancas estilo chinoiserie". Generas con:</p>
-<pre><code class="language-bash">threestudio launch --config configs/prolificdreamer.yaml \
+<pre><code class="language-bash">python launch.py --config configs/prolificdreamer.yaml --train --gpu 0 \
     system.prompt_processor.prompt="a blue teapot with white chinoiserie \
 patterns, studio lighting" \
     system.prompt_processor.negative_prompt="blurry, low quality, \
 broken geometry, Janus artifact" \
-    max_steps=8000 \
+    trainer.max_steps=8000 \
     system.guidance.guidance_scale=15.0 \
-    system.geometry.normal_eps=0.025</code></pre>
+    system.geometry.finite_difference_normal_eps=0.025</code></pre>
 <pre><code class="language-python">from custom_three_gen.verify import extract_and_verify
 
 metrics = extract_and_verify(
-    "outputs/3dgen/run_$(date +%s)/last.ckpt",
+    "outputs/3dgen/RUN_ID/ckpts/last.ckpt",  # RUN_ID: la carpeta de tu corrida
     "teapot.glb",
     resolution=512,
 )
@@ -401,33 +402,32 @@ metrics = extract_and_verify(
 #   "janus_proxy": 0.22, "janus_flagged": 0, ... }</code></pre>
 <p><code>janus_proxy=0.22</code> indica proyecciones con varianza razonable entre vistas. Si te dio <code><0.15</code>, esa tetera tiene el problema clasico: cuatro bocas mirando en cuatro direcciones.</p>
 <p><strong>Caso 2: prop de personaje para game-jam.</strong> ProlificDreamer con VSD, mesh extraido a <code>low_poly</code> para entrar directo a Unity.</p>
-<pre><code class="language-bash">threestudio launch --config configs/prolificdreamer.yaml \
+<pre><code class="language-bash">python launch.py --config configs/prolificdreamer.yaml --train --gpu 0 \
     system.prompt_processor.prompt="a wooden shield with a raven emblem, \
 intricate carving" \
-    system.geometry.geometry_type=dmtet \
-    system.geometry.init_resolution=64 \
-    system.geometry.tet_resolution=128 \
-    max_steps=12000</code></pre>
+    system.geometry_type=tetrahedra-sdf-grid \
+    system.geometry.isosurface_resolution=128 \
+    trainer.max_steps=12000</code></pre>
 <pre><code class="language-python">import trimesh
 mesh = trimesh.load("shield.obj")
 target_faces = 5000
-mesh = mesh.simplify_quadric_decimation(target_faces)
+mesh = mesh.simplify_quadric_decimation(face_count=target_faces)  # keyword: el 1er positional es 'percent' en trimesh 4
 # Verificar metricas de juego (impacto en colisiones)
 assert mesh.is_watertight, "Necesario para Box-VHACD collision"
 mesh.export("shield_low.glb")</code></pre>
-<p>Verificacion numerica: si <code>is_watertight=False</code>, no podes generar una convex hull decente para fisicas en Unity/Unreal. Ese mesh es solo visual, no se puede usar para raycast. Threestudio aprende SDFs suaves pero la extraccion tiene que garantizar cierre.</p>
+<p>Verificacion numerica: si <code>is_watertight=False</code>, vas a tener problemas con calculo de volumen, masa e inercia y con la descomposicion convexa (VHACD) para fisicas en Unity/Unreal; ese mesh sirve como visual pero no como colisionador confiable. Threestudio aprende SDFs suaves pero la extraccion tiene que garantizar cierre.</p>
 <p><strong>Caso 3: personaje riggeable.</strong> Imagen de referencia con Zero123. Caso tipico: del concept art en 2D pasas al modelo 3D para rigging en Blender.</p>
-<pre><code class="language-bash">threestudio launch --config configs/zero123.yaml \
-    system.data.image_path=./inputs/character.png \
+<pre><code class="language-bash">python launch.py --config configs/zero123.yaml --train --gpu 0 \
+    data.image_path=./inputs/character.png \
     system.guidance.guidance_scale=5.0 \
-    max_steps=4000</code></pre>
+    trainer.max_steps=4000</code></pre>
 <pre><code class="language-python">metrics = extract_and_verify(
     "outputs/3dgen/character/last.ckpt",
     "character.glb",
     resolution=384,
 )
-# Verificacion: bounding box aspect ratio debe ser humanoide
-# (~2.0 alto:ancho). Si &lt;1.5, el personaje esta "aplastado"
+# Verificacion: un humanoide de pie tiene un eje dominante (alto frente a ancho y profundidad,
+# tipicamente >2). Si es &lt;1.6, el personaje esta "aplastado"
 assert metrics["bbox_aspect"] &gt; 1.6, (
     f"Aspect ratio {metrics['bbox_aspect']:.2f} "
     f"sugiere fallo de proporciones"
@@ -435,18 +435,19 @@ assert metrics["bbox_aspect"] &gt; 1.6, (
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <p><strong>Problema 1: Janus / multiple faces.</strong> El objeto tiene multiples "frentes", cada cara mirando en una direccion distinta. Es esa vaina clasica de texto-a-3D contra la que todo el mundo pelea.</p>
 <p>Como reproducir:</p>
-<pre><code class="language-python"># Sintoma: en el render log, las normales apuntan en &lt;2 direcciones
+<pre><code class="language-python"># Sintoma (pseudocodigo ilustrativo: TrainingLogger no es API de threestudio; usa tus propios logs):
+# en el render log aparecen varios "frentes" (normales frontales repetidas en distintos azimuts)
 from threestudio.utils.monitoring import TrainingLogger
 logger = TrainingLogger("./logs")
 normals = logger.load_field("estimated_normals", last_n=50)
 unique_dirs = torch.unique(torch.round(normals, decimals=1), dim=0)
-print(f"Direcciones unicas: {len(unique_dirs)}")  # &gt;4 = Janus confirmado</code></pre>
-<p>Deteccion numerica: la heuristica <code>janus_proxy</code> del script de verificacion. Si <code><0.15</code>, confirmado.</p>
+print(f"Direcciones unicas: {len(unique_dirs)}")  # &gt;4 = posible Janus (heuristica, no prueba)</code></pre>
+<p>Deteccion numerica: la heuristica <code>janus_proxy</code> del script de verificacion. Si <code><0.15</code>, sospecha fuerte (confirmalo mirando los renders).</p>
 <p>Soluciones (en orden de costo computacional):</p>
 <ol>
-  <li>Subir <code>system.geometry.normal_eps</code> de 0.05 a 0.1. Refuerza la suavidad de normales y rompe los frentes multiples.</li>
+  <li>Usar prompts dependientes de la vista ("front view", "side view", "back view" segun el azimut de la camara): es la mitigacion clasica de DreamFusion para que cada vista reciba la descripcion correcta.</li>
   <li>Cambiar el prompt para ser mas explicito: aniade "viewed from one angle" o "a single front-facing subject".</li>
-  <li>Migrar a ProlificDreamer con VSD (training mas largo pero elimina Janus en ~85% de los casos segun mi benchmark).</li>
+  <li>Migrar a ProlificDreamer con VSD (training mas largo, mejor consistencia multi-vista pero no elimina Janus del todo) o a un guidance multi-vista como MVDream/Zero123.</li>
   <li>Activar normal consistency loss: <code>system.loss.lambda_normal_consistency=1.0</code>.</li>
 </ol>
 <p><strong>Problema 2: OOM en GPU 24GB.</strong> Threestudio carga varios modelos simultaneamente: VAE, UNet, text encoder, NeRF, y posiblemente el segundo modelo de VSD. Si te pasas, te quedas sin VRAM y muere con <code>CUDA OOM</code>.</p>
@@ -459,21 +460,21 @@ print(f"VRAM peak: {peak:.2f} GB")  # &gt;22GB = al borde del OOM</code></pre>
 <p>Deteccion: monitora con <code>torch.cuda.memory_summary()</code> cada 100 steps en produccion.</p>
 <p>Soluciones:</p>
 <ol>
-  <li>Habilitar attention slicing: <code>system.guidance.enable_attention_slicing=True</code> (reduce VRAM del UNet ~30%).</li>
-  <li>Bajar resolucion del renderer a 64 en lugar de 128: <code>system.renderer.rasterizer.resolution=64</code>.</li>
-  <li>Usar <code>fp16</code> en el guidance: <code>system.guidance.dtype="fp16"</code>. Threestudio lo soporta nativamente.</li>
-  <li>Cargar text encoder en CPU: <code>system.guidance.text_encoder_device=cpu</code>. Pierdes velocidad pero recuperas ~3GB VRAM.</li>
+  <li>Habilitar attention slicing: <code>system.guidance.enable_attention_slicing=true</code> (menos VRAM del UNet a cambio de velocidad).</li>
+  <li>Bajar la resolucion de render a 64 en lugar de 128 (<code>data.width</code> / <code>data.height</code> en el YAML).</li>
+  <li>Usar pesos en half precision en el guidance: <code>system.guidance.half_precision_weights=true</code>.</li>
+  <li>Precomputar los text embeddings en el prompt processor y liberar el text encoder antes de entrenar: recuperas del orden de 1-3 GB de VRAM.</li>
 </ol>
 <p><strong>Problema 3: mesh extraido con agujeros / no manifold.</strong> El NeRF aprendio una densidad rara y al hacer marching cubes salen huecos imposibles de cerrar.</p>
 <p>Deteccion numerica: <code>mesh.is_watertight == 0</code> en el script de verificacion.</p>
 <p>Soluciones:</p>
 <ol>
-  <li>Subir <code>system.geometry.isosurface_threshold</code> de 0.5 a 0.6 o 0.8. Filtra regiones con densidad baja donde el marching cubes falla.</li>
-  <li>Aplicar <code>trimesh.repair.fill_holes(mesh)</code> post-extraccion. No siempre cierra, pero ayuda en el 80% de los casos.</li>
-  <li>Aumentar <code>system.geometry.max_elements</code> si usas tet-mesh. Mas nodos = menos aliasing.</li>
+  <li>Subir <code>system.geometry.isosurface_threshold</code> (la densidad minima que cuenta como superficie). Filtra regiones con densidad baja donde el marching cubes falla.</li>
+  <li>Aplicar <code>trimesh.repair.fill_holes(mesh)</code> post-extraccion. No siempre cierra, pero suele ayudar con huecos pequenos.</li>
+  <li>Aumentar <code>system.geometry.isosurface_resolution</code>. Mas resolucion = menos aliasing en la superficie extraida.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
-<p><strong>Optech 1: caching de embeddings de texto.</strong> El prompt embedding se calcula una vez al inicio, pero threestudio lo recalcula en cada iteracion si no sos cuidadoso. Esto te cuesta ~200ms por step en promedio - plata regalada que estas tirando.</p>
+<p><strong>Optimizacion 1: caching de embeddings de texto.</strong> El prompt processor de threestudio ya precomputa y cachea los embeddings, pero si escribes tu propio guidance o prompt processor puedes terminar recalculandolos en cada iteracion, y eso es tiempo regalado en cada step.</p>
 <pre><code class="language-python">@threestudio.register("cached-prompt-processor")
 class CachedPromptProcessor(
         threestudio.models.prompt.StableDiffusionPromptProcessor):
@@ -486,29 +487,28 @@ class CachedPromptProcessor(
                 prompt, negative_prompt
             )
         return self._cache[key]</code></pre>
-<p>Trade-off: usas ~50MB de RAM por prompt cacheado. Si tenes un catalogo fijo de prompts (caso e-commerce, asset library), vale oro. Si los prompts son dinamicos uno-a-uno, no - cada entrada seria cache miss y solo agregas overhead.</p>
-<p><strong>Optech 2: mixed precision + gradient checkpointing.</strong> En guidance SDS, el UNet consume ~70% del tiempo y ~60% de la VRAM. Con grad checkpointing reduces VRAM del UNet ~40% pagando ~15% de tiempo extra.</p>
-<pre><code class="language-bash">system.guidance.enable_gradient_checkpointing=True \
-system.guidance.dtype="fp16" \
-# Geometria NeRF/DMTet en fp32 - la precision mixta es CRITICA aqui
-system.geometry.dtype="fp32"</code></pre>
-<p>Trade-off: la geometria 3D SI necesita fp32 por estabilidad numerica. Mezclar (guia fp16, geometria fp32) te da ~2x speedup con cero perdida de calidad visible. NO hagas fp16 global: corrompe el entrenamiento del NeRF.</p>
+<p>Trade-off: usas poca RAM por prompt cacheado (un embedding de 77 tokens x 1024 dims en fp16 son ~150 KB). Si tenes un catalogo fijo de prompts (caso e-commerce, asset library), vale oro. Si los prompts son dinamicos uno-a-uno, no - cada entrada seria cache miss y solo agregas overhead.</p>
+<p><strong>Optimizacion 2: mixed precision + gradient checkpointing.</strong> En guidance SDS, el UNet domina el tiempo y la VRAM. El gradient checkpointing reduce VRAM del UNet a cambio de tiempo extra (orden de magnitud: decenas de % de VRAM por una fraccion menor de tiempo; mide en tu GPU).</p>
+<pre><code class="language-bash">system.guidance.half_precision_weights=true \
+system.guidance.enable_attention_slicing=true
+# La geometria NeRF/DMTet se queda en fp32 (la precision mixta es CRITICA aqui)</code></pre>
+<p>Trade-off: la geometria 3D SI necesita fp32 por estabilidad numerica. Mezclar (guia fp16, geometria fp32) suele dar un speedup apreciable sin perdida de calidad visible (mide el tuyo). NO hagas fp16 global: corrompe el entrenamiento del NeRF.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Si llegaste hasta aqui, tenes lo que el 90% de los tutoriales no te dan:</p>
 <ul>
-  <li><strong>Matematica explicita</strong>: sabes por que SDS funciona (score matching con estimador de Tweedie) y por que falla (Jacobiano $\frac{\partial z}{\partial x}$ del VAE omitido, falta de consistencia multi-vista).</li>
+  <li><strong>Matematica explicita</strong>: sabes por que SDS funciona (score matching con estimador de Tweedie) y por que falla (Jacobiano de la U-Net omitido, falta de consistencia multi-vista).</li>
   <li><strong>Arquitectura modular</strong>: podes cambiar entre NeRF, DMTet y Gaussian Splatting sin reescribir nada. Threestudio es el "sklearn" del text-to-3D.</li>
   <li><strong>Verificacion numerica</strong>: tus CI checks no son subjetivos. <code>janus_proxy</code> y <code>is_watertight</code> son banderas que rompen el build cuando algo va mal.</li>
 </ul>
 <p><strong>Mini-checklist para llevar al repo</strong>:</p>
 <ul>
-  <li>[ ] Configurar <code>normal_eps</code> por encima de 0.05 en cualquier receta base</li>
+  <li>[ ] Usar prompts dependientes de la vista (front/side/back) en cualquier receta base</li>
   <li>[ ] Activar <code>guidance_scale_decay</code> en las ultimas 2000 steps</li>
   <li>[ ] Implementar <code>compute_janus_score</code> cada 500 steps durante training</li>
   <li>[ ] Verificar <code>is_watertight == 1</code> antes de marcar la entrega como completa</li>
   <li>[ ] Cachear prompt embeddings si el dominio es cerrado (catalogo fijo)</li>
 </ul>
-<p><strong>Snippet final, ejecutable tal cual, para tu CI</strong>:</p>
+<p><strong>Snippet final, esquema para tu CI</strong> (adapta los fixtures <code>latest_ckpt</code> y <code>output_dir</code> y los nombres a tu version):</p>
 <pre><code class="language-python"># test_3dgen_pipeline.py - corre esto en CI despues de entrenar
 import pytest
 from custom_three_gen.verify import extract_and_verify
@@ -525,7 +525,7 @@ def test_no_janus_artifacts(latest_ckpt, output_dir):
     assert metrics["bbox_aspect"] &lt; 5.0, (
         "Bounding box extremadamente alargado - posible NaN en geometria"
     )</code></pre>
-<p>El setup que tienes ahora es el mismo patron que usan equipos generando $10^3$ assets por semana en estudios de juegos y e-commerce. No es magia ni suerte con la semilla: es disciplina numerica + verificacion automatizada. Pilas con la heuristica de Janus - te ahorra horas de QA manual que nadie te va a pagar. 🔧</p>
+<p>El setup que tienes ahora sigue el patron de cualquier pipeline de assets a escala: generar, medir y filtrar automaticamente. No es magia ni suerte con la semilla: es disciplina numerica + verificacion automatizada. Pilas con la heuristica de Janus - te ahorra horas de QA manual que nadie te va a pagar. 🔧</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-206365-gen-video/">Anterior</a>

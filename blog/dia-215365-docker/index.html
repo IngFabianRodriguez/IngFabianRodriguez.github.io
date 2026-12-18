@@ -160,9 +160,9 @@ $$\text{cache\_hit}(l_i) = \mathbb{1}\!\left[\text{digest}(l_i^{\text{prev}}) = 
 <p>El tiempo total de build $T$ es:</p>
 $$T = \sum_{i=1}^{n} t_i \cdot \mathbb{1}\!\left[\text{cache\_miss}(l_i)\right]$$
 <p>donde $t_i$ es el costo (en segundos) de ejecutar la instrucción $i$. En el peor caso (sin caché), $T_{\text{worst}} = O\left(\sum t_i\right)$, y como $t_i$ típicamente incluye <code>pip install torch</code> (60-180 s), <code>apt-get install</code> (20-60 s), <code>COPY</code> de modelos grandes (10-30 s), el peor caso duele. En el mejor caso (todo cacheado), $T_{\text{best}} = O(1)$ — solo se valida el digest por capa.</p>
-<p>BuildKit, el builder moderno (default desde Docker 23.x), paraleliza la resolución del DAG. Si dos capas $l_a$ y $l_b$ no tienen dependencia entre sí, se construyen en paralelo. Esto mejora la complejidad a:</p>
-$$T_{\text{BuildKit}} = O\!\left(\max_i t_i \cdot \log \text{depth}(G)\right)$$
-<p>en el caso optimista, donde $\text{depth}(G)$ es la longitud del camino más largo del grafo. La intuición: si tenés 8 capas en paralelo con $t_{\max} = 120$ s y profundidad 4, $T_{\text{BuildKit}} \approx 120 \cdot 2 = 240$ s, contra $T_{\text{worst}} \approx \sum t_i$ que fácilmente son 800-1200 s.</p>
+<p>BuildKit, el builder moderno (default desde Docker 23.x), paraleliza la resolución del DAG. Si dos stages independientes (por ejemplo dos <code>FROM ... AS</code> que no dependen entre sí) no se necesitan mutuamente, se construyen en paralelo; dentro de un mismo stage las capas siguen siendo secuenciales. El tiempo pasa a ser el del <strong>camino crítico</strong> del grafo:</p>
+$$T_{\text{BuildKit}} = \max_{P \in \text{caminos}(G)} \sum_{i \in P} t_i$$
+<p>La intuición: si tenés dos stages independientes de $120$ s y $90$ s que alimentan un stage final de $30$ s, en secuencial $T = 120 + 90 + 30 = 240$ s, mientras que con BuildKit $T_{\text{BuildKit}} = \max(120, 90) + 30 = 150$ s.</p>
 <h2>2. Como Dockerfile resuelve esto por vos: UnionFS y Copy-on-Write</h2>
 <p>Docker no inventó las capas. Lo que hizo fue empaquetar <strong>UnionFS + namespaces + cgroups</strong> de Linux en algo manejable. La pieza que nos importa para entender el caché del build es <strong>Copy-on-Write (CoW)</strong>.</p>
 <pre><code class="language-text">Docker Image (multi-layer)
@@ -178,14 +178,14 @@ $$T_{\text{BuildKit}} = O\!\left(\max_i t_i \cdot \log \text{depth}(G)\right)$$
 | Layer 1: FROM python:3.11-slim-bookworm  |  &lt;-- casi nunca cambia
 +------------------------------------------+</code></pre>
 <p>Cada $l_i$ se almacena como un <strong>diff</strong> del filesystem respecto a $l_{i-1}$ usando <code>overlay2</code> (el driver por defecto). Cuando ejecutás <code>docker run</code>, el kernel arma una vista unificada montando las capas en orden: la lectura es virtual, pero la escritura se hace en una capa <em>writable ephemeral</em> encima (la <em>container layer</em>).</p>
-<p>El ahorro de memoria con $k$ contenedores corriendo desde la misma imagen es:</p>
-$$M_{\text{shared}} = \sum_{i=1}^{n} \text{size}(l_i) \cdot (k - 1)$$
-<p>Si tenés 50 pods sirviendo el mismo modelo desde la misma imagen de 1.5 GB, cada uno no duplica 1.5 GB en RAM; el kernel deduplica via <code>overlayfs</code>. Eso no es magia, es el factor $(k-1)$ verificado con <code>docker ps --size</code> y <code>cat /proc/&lt;pid>/mountinfo</code> desde el host.</p>
+<p>El ahorro de disco con $k$ contenedores corriendo en el mismo host desde la misma imagen es:</p>
+$$D_{\text{ahorro}} = \sum_{i=1}^{n} \text{size}(l_i) \cdot (k - 1)$$
+<p>Si tenés 50 contenedores en el mismo host desde la misma imagen de 1.5 GB, no ocupan 50 × 1.5 GB en disco: las capas de solo lectura se almacenan una vez (<code>overlayfs</code>) y cada contenedor solo agrega su capa writable. Eso no es magia, es el factor $(k-1)$, verificable con <code>docker ps --size</code> (SIZE vs virtual size). La memoria de proceso (el modelo cargado en RAM) sí es por contenedor.</p>
 <h2>3. Dockerfile: uso directo y casos de control fino</h2>
 <p>El caso directo es obvio: <code>docker build -t modelo:v1 .</code> y <code>docker run -p 8080:8080 modelo:v1</code>. Pero el control fino vive en el archivo, no en el comando. Cosas que podés manipular directo:</p>
 <ul>
-  <li><code>FROM</code>: imagen base. Elegir <code>python:3.11-slim</code> vs <code>python:3.11</code> es la diferencia entre ~145 MB y ~920 MB. Esto es aritmética: si después agregás <code>RUN pip install torch</code>, no duplica el Python base, lo reemplaza en una capa superior. La diferencia es lo que viaja por la red cuando hacés <code>docker pull</code> (especialmente doloroso en clusters con <code>imagePullPolicy: Always</code>).</li>
-  <li><code>COPY</code> vs <code>ADD</code>: <code>ADD</code> tiene side effects (descomprime tarballs remotos, descarga URLs). En el 95% de los casos, usá <code>COPY</code>. Es determinista y predecible.</li>
+  <li><code>FROM</code>: imagen base. Elegir <code>python:3.11-slim</code> vs <code>python:3.11</code> es la diferencia entre ~145 MB y ~920 MB. Esto es aritmética: si después agregás <code>RUN pip install torch</code>, no duplica el Python base: se apila en una capa superior y la base se descarga una sola vez. La diferencia es lo que viaja por la red cuando hacés <code>docker pull</code> (especialmente doloroso en clusters con <code>imagePullPolicy: Always</code>).</li>
+  <li><code>COPY</code> vs <code>ADD</code>: <code>ADD</code> tiene side effects (descomprime tarballs locales, descarga URLs). Casi siempre, usá <code>COPY</code>. Es determinista y predecible.</li>
   <li><code>WORKDIR</code>: si lo encadenás con <code>RUN cd /algo && ...</code>, ese <code>cd</code> se pierde en cada <code>RUN</code> nuevo (cada <code>RUN</code> es su propio shell). <code>WORKDIR</code> persiste.</li>
   <li><code>USER</code>: si no lo seteás, el contenedor corre como <code>root</code>. En producción querés un usuario no-root para reducir blast radius ante un escape.</li>
   <li><code>ENTRYPOINT</code> vs <code>CMD</code>: <code>ENTRYPOINT</code> define el ejecutable; <code>CMD</code> define los argumentos default. Para servicios, <code>ENTRYPOINT ["python"]</code> con <code>CMD ["serve.py"]</code>.</li>
@@ -210,7 +210,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
 # Instalación de system deps. Esta capa cambia solo si la lista cambia.
-# Si la pones al FINAL del Dockerfile, rompes el cache de pip install.
+# Va ANTES de instalar deps de Python: asi no se reinstala con cada cambio de codigo.
 RUN apt-get update &amp;&amp; \
     apt-get install -y --no-install-recommends \
         build-essential \
@@ -241,21 +241,22 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# Copiamos SOLO el venv desde builder. Esto es multi-stage build.
-COPY --from=builder /app/.venv /app/.venv
-
 # Usuario no-root. UID alto (10001) para no chocar con host users.
 RUN groupadd -g 10001 mluser &amp;&amp; \
-    useradd -u 10001 -g mluser -M -s /usr/sbin/nologin mluser &amp;&amp; \
-    chown -R mluser:mluser /app
+    useradd -u 10001 -g mluser -M -s /usr/sbin/nologin mluser
+
+# Copiamos SOLO el venv desde builder (multi-stage). --chown evita un
+# "chown -R" posterior que duplicaria el tamano de la capa.
+COPY --from=builder --chown=mluser:mluser /app/.venv /app/.venv
 USER mluser
 
 # Codigo copiado AL FINAL. Esto es deliberado: invalida cache solo aqui.
 COPY --chown=mluser:mluser src/ ./src/
 
 # Health check nativo. Si /healthz falla, Docker marca "unhealthy".
+# python:slim no trae curl: usamos el propio Python.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -f http://localhost:8080/healthz || exit 1
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz', timeout=3)" || exit 1
 
 EXPOSE 8080
 
@@ -267,8 +268,8 @@ ENTRYPOINT ["python", "-m", "src.serve"]</code></pre>
   <li><code>poetry install</code> corre solo si esa pareja de archivos cambió.</li>
   <li>Después copiás <code>src/</code>, lo que invalida el cache, pero todo lo anterior se reusa.</li>
 </ol>
-<p>Si el orden estuviera invertido (código primero, deps después), cada cambio a <code>src/</code> invalidaría la capa de <code>poetry install</code>. En un proyecto con PyTorch eso son 3-5 minutos de CI por commit. No es opinión; es la fórmula $T = \sum t_i$ de la sección 1.2 con un dígito adicional por cada <code>cache_miss</code>.</p>
-<p><strong>Etapa <code>runtime</code></strong>: la imagen final hereda solo el venv + el código. Tamaño esperado: ~380 MB (vs ~1.4 GB si fuera single-stage con el código + torch + cuda runtime mezclados). Eso importa porque cada GB en un registry privado (ECR, GCR, Harbor) tiene un costo recurrente, y cada GB que viaja al clúster alarga el tiempo de <code>pod startup</code> (Kubernetes hace pull antes de <code>scheduling</code>).</p>
+<p>Si el orden estuviera invertido (código primero, deps después), cada cambio a <code>src/</code> invalidaría la capa de <code>poetry install</code>. En un proyecto con PyTorch eso son 3-5 minutos de CI por commit. No es opinión; es la fórmula $T = \sum t_i \cdot \mathbb{1}[\text{cache\_miss}]$ de la sección 1.2.</p>
+<p><strong>Etapa <code>runtime</code></strong>: la imagen final hereda solo el venv + el código. El tamaño depende de tus dependencias (un servicio sin PyTorch queda en cientos de MB; con torch y CUDA, varios GB, y multi-stage evita arrastrar además compiladores y caches). Eso importa porque cada GB en un registry privado (ECR, GCR, Harbor) tiene un costo recurrente, y cada GB que viaja al clúster alarga el tiempo de <code>pod startup</code> (Kubernetes hace pull antes de <code>scheduling</code>).</p>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
 <p>Después de buildear, verificá el resultado:</p>
 <pre><code class="language-bash"># 1. Tamano por capa. Lo que mas pesa es lo que mas duele.
@@ -308,7 +309,7 @@ def chequeos(path: str) -&gt; list[str]:
             if "/var/lib/apt/lists" not in ventana:
                 errores.append(
                     f"L{i}: apt-get install sin limpieza de "
-                    "/var/lib/apt/lists — infla la imagen ~50 MB"
+                    "/var/lib/apt/lists — infla la imagen decenas de MB"
                 )
         if s.startswith("USER root"):
             errores.append(f"L{i}: USER root detectado — no recomendado en runtime")
@@ -321,11 +322,13 @@ if __name__ == "__main__":
         print("\n".join(issues))
         sys.exit(1)
     print("OK: Dockerfile sin anti-patrones detectados")</code></pre>
-<p>Numéricamente, el costo de NO limpiar <code>/var/lib/apt/lists/*</code> es aproximadamente 40-60 MB por capa de <code>apt-get install</code>, confirmado en imágenes Debian/Ubuntu. Es una de las fugas más comunes que vas a encontrar auditando Dockerfiles legacy.</p>
+<p>Numéricamente, el costo de NO limpiar <code>/var/lib/apt/lists/*</code> son decenas de MB por capa de <code>apt-get install</code> (del orden de 20-60 MB según la distro: mídelo con <code>du -sh /var/lib/apt/lists</code>). Es una de las fugas más comunes que vas a encontrar auditando Dockerfiles legacy.</p>
 <h2>5. Ejemplos de uso en casos reales</h2>
 <h3>Caso 1: servicio de inferencia para un transformer</h3>
 <pre><code class="language-dockerfile"># Servicio de inferencia. Caso: el codigo cambia 2x/semana,
 # el modelo (.safetensors) cambia solo cuando hay reentrenamiento.
+# Fragmento: etapa runtime del Dockerfile de la seccion 4 (asume la etapa builder
+# y el usuario mluser definidos alli).
 FROM python:3.11.6-slim-bookworm AS runtime
 
 ENV PATH="/app/.venv/bin:${PATH}"
@@ -333,7 +336,7 @@ WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
 COPY src/inference/ ./src/inference/
 COPY --chown=mluser:mluser config.yaml .
-HEALTHCHECK CMD curl -f http://localhost:8080/healthz || exit 1
+HEALTHCHECK CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz', timeout=3)" || exit 1
 EXPOSE 8080
 ENTRYPOINT ["python", "-m", "src.inference.serve"]</code></pre>
 <pre><code class="language-bash"># Los pesos NO van en la imagen: vienen de un volumen montado.
@@ -346,7 +349,7 @@ docker run --rm \
 <pre><code class="language-dockerfile">FROM nvidia/cuda:12.1.1-cudnn8-runtime-ubuntu22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update &amp;&amp; apt-get install -y python3.11 python3-pip &amp;&amp; \
+RUN apt-get update &amp;&amp; apt-get install -y python3 python3-pip &amp;&amp; \
     rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir \
     torch==2.3.0+cu121 \
@@ -356,8 +359,8 @@ WORKDIR /workspace
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY src/ ./src/
-ENTRYPOINT ["python", "-m", "src.train"]</code></pre>
-<p>Acá el orden importa distinto: <code>requirements.txt</code> va antes porque las deps son pesadas (~3 min de install) y el código cambia mucho. Mismo principio, distinta ejecución. Verificación: dos commits consecutivos sin tocar <code>requirements.txt</code> deben reutilizar la capa de pip y bajar el tiempo de build de 4 min a ~30 s.</p>
+ENTRYPOINT ["python3", "-m", "src.train"]</code></pre>
+<p>Acá el orden importa distinto: <code>requirements.txt</code> va antes porque las deps son pesadas (~3 min de install) y el código cambia mucho. Mismo principio, distinta ejecución. Verificación: dos commits consecutivos sin tocar <code>requirements.txt</code> deben reutilizar la capa de pip y bajar el tiempo de build de varios minutos a segundos (orden de magnitud: mídelo en tu CI).</p>
 <h3>Caso 3: reproducibilidad de paper para peer review</h3>
 <pre><code class="language-dockerfile"># Para revision/peer review: la imagen debe correr bit-identico al paper.
 FROM python:3.10.13-slim-bullseye
@@ -366,15 +369,17 @@ COPY requirements.lock .
 RUN pip install --no-cache-dir -r requirements.lock
 COPY paper_code/ ./paper_code/
 ENTRYPOINT ["python", "-m", "paper_code.reproduce"]</code></pre>
-<p><code>PYTHONHASHSEED=0</code> congela el hash de los <code>set</code> y <code>dict</code> (crítico para reproducibilidad entre runs en distintos sistemas). El <code>requirements.lock</code> (no <code>.txt</code>) fija versiones exactas. Sin lock, mañana <code>pip install</code> resuelve a otra versión y el resultado numérico cambia. La verificación es trivial: dos ejecuciones en hosts distintos deben producir los mismos <code>metrics.json</code>.</p>
+<p><code>PYTHONHASHSEED=0</code> fija la semilla del hash de <code>str</code>/<code>bytes</code>, lo que vuelve determinista el orden de iteración de los <code>set</code> entre runs (los <code>dict</code> ya conservan el orden de inserción). El <code>requirements.lock</code> (no <code>.txt</code>) fija versiones exactas. Sin lock, mañana <code>pip install</code> resuelve a otra versión y el resultado numérico cambia. La verificación es simple: dos ejecuciones en hosts distintos deben producir los mismos <code>metrics.json</code>, siempre que además fijes las semillas de numpy/torch y uses algoritmos deterministas (en GPU algunos kernels no lo son).</p>
 <h2>6. Debugging: cuando todo se va a la mierda</h2>
 <h3>Problema 1: el build tarda 18 minutos en cada commit</h3>
 <p><strong>Síntoma</strong>: $T_{\text{build}}$ se acerca a $\sum t_i$ cada vez, no respeta el cache.</p>
 <p><strong>Código que reproduce</strong>:</p>
 <pre><code class="language-dockerfile"># Dockerfile "malo" — invalida cache con cualquier cambio.
 FROM python:3.11
-COPY . .                              # &lt;-- primer error: invalida cache
-RUN pip install -r requirements.txt  # &lt;-- siempre se re-ejecuta
+# primer error: copiar todo el codigo ANTES de instalar deps invalida el cache
+COPY . .
+# por eso esta capa se re-ejecuta siempre
+RUN pip install -r requirements.txt
 CMD ["python", "serve.py"]</code></pre>
 <p><strong>Detección numérica</strong>:</p>
 <pre><code class="language-bash">docker builder prune -af       # limpiar cache para test reproducible
@@ -385,12 +390,13 @@ time docker build -t test:v1 .              # segunda vez: deberia ser 5-10x mas
 <ol>
   <li>Mover <code>COPY</code> solo-de-manifests (<code>pyproject.toml</code>, <code>requirements.txt</code>, <code>package.json</code>) <strong>antes</strong> de <code>pip install</code>. Es la regla nº1.</li>
   <li>Usar <code>--mount=type=cache</code> con BuildKit para cachear <code>/root/.cache/pip</code> entre builds sin que esa caché se incluya en la imagen.</li>
-  <li>Combinar <code>apt-get update && apt-get install -y ... && rm -rf /var/lib/apt/lists/*</code> en <strong>una sola capa</strong> (cada <code>RUN</code> es una capa separada, los <code>RUN</code> consecutivos no comparten filesystem en build-time).</li>
+  <li>Combinar <code>apt-get update && apt-get install -y ... && rm -rf /var/lib/apt/lists/*</code> en <strong>una sola capa</strong> (cada <code>RUN</code> es una capa separada: si limpias en un <code>RUN</code> posterior, los archivos ya quedaron guardados en la capa anterior y la imagen no se achica).</li>
 </ol>
 <h3>Problema 2: la imagen pesa 3.4 GB y el disco del registry está lleno</h3>
 <p><strong>Síntoma</strong>: <code>docker image ls</code> muestra <code>modelo:v1</code> con 3.4 GB. Causa típica: incluiste <code>pip install torch</code> sin multi-stage, y la imagen base tiene <code>cuda-devel</code> (no <code>cuda-runtime</code>).</p>
 <p><strong>Código que reproduce</strong>:</p>
-<pre><code class="language-dockerfile">FROM nvidia/cuda:12.1.1-devel-ubuntu22.04   # &lt;-- 5 GB base!
+<pre><code class="language-dockerfile"># base -devel: pesada (varios GB)
+FROM nvidia/cuda:12.1.1-devel-ubuntu22.04
 RUN pip install torch
 COPY . .</code></pre>
 <p><strong>Detección numérica</strong>: cada capa individual mayor a 100 MB merece auditoría.</p>
@@ -398,7 +404,7 @@ COPY . .</code></pre>
     awk '$1 ~ /GB$/ {print "Layer gigante: " $0}'</code></pre>
 <p><strong>Soluciones</strong>:</p>
 <ol>
-  <li>Cambiar <code>-devel</code> por <code>-runtime</code> (5 GB → 1.2 GB base). La diferencia es que <code>-devel</code> trae compiladores, headers y herramientas; <code>-runtime</code> solo lo necesario para ejecutar binarios CUDA ya compilados.</li>
+  <li>Cambiar <code>-devel</code> por <code>-runtime</code> (la base baja varios GB; mide con <code>docker image ls</code>). La diferencia es que <code>-devel</code> trae compiladores, headers y herramientas; <code>-runtime</code> solo lo necesario para ejecutar binarios CUDA ya compilados.</li>
   <li>Usar <strong>multi-stage build</strong>: <code>FROM ... AS builder</code> para compilar/instalar, <code>FROM ... AS runtime</code> para la imagen final. Lo que se queda en la imagen final es solo lo necesario para correr.</li>
   <li>Pasar a <strong>distroless</strong> (<code>gcr.io/distroless/python3-debian12</code>) o <code>python:3.11-alpine</code> para imágenes mínimas. Alpine tiene caveats con <code>musl</code> vs <code>glibc</code> (no recomendado si usás PyTorch con CUDA), pero para servicios Python puros es excelente: ~50 MB base.</li>
 </ol>
@@ -425,7 +431,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 # Codigo al final: invalida cache solo en la ultima capa.
 COPY src/ ./src/</code></pre>
-<p>Resultado medible: build sin cache mounts ~3 min; con cache mounts en CI (segunda corrida) ~12 s. La diferencia es $T_{\text{BuildKit}}$ atacando las capas que cambian poco (las de <code>pip install</code>). Si querés ir más allá, podés montar <code>/go/pkg/mod</code> para Go, <code>/root/.cargo/registry</code> para Rust, <code>/root/.npm</code> para Node.</p>
+<p>Resultado esperable (orden de magnitud, mídelo en tu CI): cuando cambia <code>requirements.txt</code>, el build pasa de minutos (descargar todo de nuevo) a segundos, porque los wheels ya están en el cache mount. Si querés ir más allá, podés montar <code>/go/pkg/mod</code> para Go, <code>/root/.cargo/registry</code> para Rust, <code>/root/.npm</code> para Node.</p>
 <h3>Tecnica 2: distroless + multi-stage para máximo endurecimiento</h3>
 <p>Para servicios donde no necesitás shell ni <code>apt</code> en runtime, distroless es una imagen que solo trae el runtime. No hay shell, no hay gestor de paquetes. Reduce superficie de ataque y tamaño.</p>
 <pre><code class="language-dockerfile">FROM python:3.11-slim AS builder
@@ -439,7 +445,7 @@ COPY --from=builder /app /app
 USER nonroot
 WORKDIR /app
 ENV PATH=/home/nonroot/.local/bin:$PATH
-ENTRYPOINT ["python", "-m", "src.serve"]</code></pre>
+ENTRYPOINT ["python3", "-m", "src.serve"]</code></pre>
 <p>Trade-off explícito: no podés hacer <code>docker exec -it &lt;contenedor> bash</code> porque no hay shell. Vas a tener que debuggear via <code>docker logs</code>, sidecars (<code>kubectl debug</code>), o <code>nsenter</code> desde el host. Pero ganás que un atacante que logra RCE dentro del contenedor no puede instalar nada nuevo.</p>
 <h2>8. Conclusion: por que esto te salva el pellejo en produccion</h2>
 <ul>

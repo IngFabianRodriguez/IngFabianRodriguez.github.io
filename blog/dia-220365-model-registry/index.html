@@ -139,8 +139,8 @@ nav {
 <p>El Model Registry es exactamente eso, pero con modelos de ML:</p>
 <ul>
   <li>El <strong>folio de matricula</strong> es el <code>run_id</code> de MLflow, un UUID inmutable.</li>
-  <li>Las <strong>anotaciones</strong> son las <strong>versiones</strong> (v1, v2, v3) y los <strong>stages/aliases</strong> (None, Staging, Production, Archived; o en MLflow 2.x: <code>@champion</code>, <code>@challenger</code>).</li>
-  <li>El <strong>estado del folio</strong> es la <strong>transicion de stage</strong>: la maquina de estados finitos que gobierna cuando un modelo puede pasar de <code>Staging</code> a <code>Production</code>.</li>
+  <li>Las <strong>anotaciones</strong> son las <strong>versiones</strong> (v1, v2, v3) y los <strong>stages/aliases</strong> (None, Staging, Production, Archived, hoy deprecados desde MLflow 2.9; o los aliases: <code>@champion</code>, <code>@challenger</code>).</li>
+  <li>El <strong>estado del folio</strong> es la <strong>transicion de stage</strong>: la maquina de estados finitos que tu defines para gobernar cuando un modelo puede pasar de <code>Staging</code> a <code>Production</code> (MLflow acepta cualquier transicion: la politica la pones tu).</li>
   <li>El <strong>certificado de tradicion</strong> es el <strong>lineage</strong>: la cadena inmutable <code>data_hash -> code_commit -> params -> metrics -> artifact_bytes</code>.</li>
 </ul>
 <p>La diferencia brutal con tu carpeta de <code>model_v17.pkl</code>: en la Notaria no existe "el modelo final" sin dueno. Todo tiene folio, todo tiene anotacion, todo tiene fecha, todo tiene propietario. En tu Dropbox si existe, pero nadie sabe cual es "el bueno" ni quien lo firmo.</p>
@@ -157,7 +157,7 @@ $$v_{i,j} = \langle r_{i,j}, \; a_{i,j}, \; s_{i,j}, \; t_{i,j} \rangle$$
 </ul>
 <p><strong>Definicion 2 — Transicion de stage como automata.</strong> Sea $\Sigma = \{ \text{None}, \text{Staging}, \text{Production}, \text{Archived} \}$ el conjunto de stages. La funcion de transicion $\delta: \Sigma \times \Sigma \to \{0, 1\}$ decide si una transicion es legal:</p>
 $$\delta(s_{\text{origen}}, s_{\text{destino}}) = \mathbb{1}[\text{transicion valida}]$$
-<p>El automata estandar de MLflow permite $\delta = 1$ para: $\text{None} \to \text{Staging}$, $\text{None} \to \text{Production}$, $\text{Staging} \to \text{Production}$, $\text{Production} \to \text{Archived}$, y sus inversas para rollback. Pero <strong>no</strong> permite $\text{None} \to \text{Archived}$ directo (salta la cadena de custodia) ni $\text{Archived} \to \text{Production}$ directo (debe re-inscribirse desde Staging).</p>
+<p>MLflow <strong>no</strong> impone ese automata: <code>transition_model_version_stage</code> acepta cualquier transicion entre stages. La politica es tuya, y una razonable es $\delta = 1$ para: $\text{None} \to \text{Staging}$, $\text{Staging} \to \text{Production}$, $\text{Production} \to \text{Archived}$, y $\text{Archived} \to \text{Production}$ solo mediante un rollback explicito. Y $\delta = 0$ para $\text{None} \to \text{Archived}$ directo (salta la cadena de custodia) y $\text{None} \to \text{Production}$ (sin pasar por Staging). Esa validacion la programas en tu capa de negocio, no la hace MLflow.</p>
 <p><strong>Definicion 3 — Lineage como DAG.</strong> Sea $G = (V, E)$ el grafo de lineage de un run:</p>
 $$V = \{ \text{commitHash}, \text{dataHash}, \text{params}, \text{metrics}, \text{artifact} \}$$
 $$E = \{ (\text{commitHash}, \text{params}), (\text{dataHash}, \text{metrics}), (\text{params}, \text{artifact}), (\text{metrics}, \text{artifact}) \}$$
@@ -168,7 +168,7 @@ $$s_{i,j} = \text{SHA256}(\text{bytes serializados del modelo})$$
 <h2>2. Como <code>mlflow.register_model</code> resuelve esto por vos</h2>
 <p><code>mlflow.register_model</code> es la <strong>puerta de entrada</strong> desde un experimento (Tracking) al Model Registry. Internamente hace tres cosas en una transaccion:</p>
 <ol>
-  <li><strong>Copia (o referencia) el artefacto</strong> desde el artifact store del run (S3, GCS, Azure Blob, disco local) al artifact store del registry. En MLflow >= 2.0 esta copia es perezosa: el binario puede quedarse en el store original y solo se <strong>referencia</strong> mediante URI.</li>
+  <li><strong>Referencia el artefacto</strong> del run (S3, GCS, Azure Blob, disco local): al registrar desde <code>runs:/...</code> el campo <code>source</code> de la version apunta al artefacto del run, no se copia. Consecuencia operativa: si tu politica de retencion purga el run, purgas el modelo (por eso existe <code>verify_lineage_unbroken</code> mas abajo).</li>
   <li><strong>Inserta una fila</strong> en la tabla <code>registered_models</code> con el nombre del modelo (si es primera vez).</li>
   <li><strong>Inserta una fila</strong> en <code>model_versions</code> con <code>version = N + 1</code>, <code>run_id</code>, <code>current_stage = 'None'</code>, y <code>source</code> apuntando al artefacto.</li>
 </ol>
@@ -211,7 +211,7 @@ result = mlflow.register_model(
 print(f"Version registrada: {result.version}")
 print(f"Run origen: {result.run_id}")
 print(f"Stage inicial: {result.current_stage}")</code></pre>
-<p><code>result</code> es un objeto <code>ModelVersion</code> con atributos <code>.name</code>, <code>.version</code>, <code>.stage</code>, <code>.run_id</code>, <code>.description</code>, <code>.tags</code>, <code>.last_updated_timestamp</code>, <code>.status</code> (entre <code>PENDING_REGISTRATION</code>, <code>READY</code>, <code>FAILED</code>, <code>DELETED</code>).</p>
+<p><code>result</code> es un objeto <code>ModelVersion</code> con atributos <code>.name</code>, <code>.version</code>, <code>.current_stage</code>, <code>.run_id</code>, <code>.description</code>, <code>.tags</code>, <code>.last_updated_timestamp</code>, <code>.status</code> (entre <code>PENDING_REGISTRATION</code>, <code>FAILED_REGISTRATION</code> y <code>READY</code>).</p>
 <p><strong>Control fino via <code>MlflowClient</code> (la API real de produccion):</strong></p>
 <pre><code class="language-python">from mlflow import MlflowClient
 
@@ -235,13 +235,13 @@ client.set_registered_model_alias(
 # El servicio de inferencia carga por alias y por stage indistintamente:
 import mlflow.pyfunc
 model_a = mlflow.pyfunc.load_model("models:/fraud_detector_v1/Staging")     # por stage
-model_b = mlflow.pyfunc.load_model("models:/fraud_detector_v1@champion")    # por alias</code></pre>
+model_b = mlflow.pyfunc.load_model("models:/fraud_detector_v1@challenger")  # por alias</code></pre>
 <p>Cuatro cosas que la API directa te oculta pero el cliente te expone:</p>
 <ol>
   <li><strong>Idempotencia controlada</strong>: registrar el mismo <code>run_id</code> dos veces crea dos versiones distintas (v2 y v3). Si quieres deduplicar, valida con <code>search_model_versions()</code> antes.</li>
   <li><strong>Asociacion de stage a version, no a run</strong>: un run puede apuntar a varias versiones si registro varios <code>artifact_path</code> distintos (por ejemplo, modelo "base" y modelo "calibrado").</li>
-  <li><strong>Bloqueo de transiciones</strong>: una version con <code>status=FAILED</code> no se puede transicionar hasta que el registro termine exitosamente.</li>
-  <li><strong>Notificaciones programaticas</strong>: via <code>set_model_version_tag</code> puedes enlazar a tu sistema de alerting cuando se promueve a Production.</li>
+  <li><strong>Estado de registro</strong>: una version nace en <code>PENDING_REGISTRATION</code> y pasa a <code>READY</code> cuando el artefacto esta listo; valida <code>status == "READY"</code> antes de promover.</li>
+  <li><strong>Notificaciones</strong>: <code>set_model_version_tag</code> deja marcas (por ejemplo <code>validated_by</code>), pero MLflow open source no dispara alertas por si solo: tu CI debe observar el cambio (polling o webhooks del proveedor que uses).</li>
 </ol>
 <h2>4. Implementacion production-ready: <code>notaria_ml.py</code></h2>
 <p>Este es el esqueleto que uso en mis proyectos. Tres archivos atomicos: tipos, motor, utilidades.</p>
@@ -285,9 +285,14 @@ class RegistryPort(Protocol):
 from __future__ import annotations
 import hashlib
 import logging
+import pathlib
+import tempfile
 import time
+
+import mlflow
+import mlflow.artifacts
 from mlflow import MlflowClient
-from mlflow.exceptions import RestException
+from mlflow.exceptions import MlflowException
 
 from .types import ModelFingerprint, RegistryPort, Stage
 
@@ -301,13 +306,20 @@ class MlflowRegistryAdapter(RegistryPort):
         self._client = MlflowClient(tracking_uri=tracking_uri)
 
     def register(self, run_id: str, name: str) -&gt; ModelFingerprint:
+        # create_model_version NO crea el modelo registrado: hay que crearlo antes
+        # (mlflow.register_model si lo hace; el cliente de bajo nivel no).
+        try:
+            self._client.create_registered_model(name)
+        except MlflowException as e:
+            if e.error_code != "RESOURCE_ALREADY_EXISTS":
+                raise
         try:
             mv = self._client.create_model_version(
                 name=name,
                 source=f"runs:/{run_id}/model",
                 run_id=run_id,
             )
-        except RestException as e:
+        except MlflowException as e:
             logger.error(
                 "registry.register_failed",
                 extra={"run_id": run_id, "name": name, "err": str(e)},
@@ -324,6 +336,7 @@ class MlflowRegistryAdapter(RegistryPort):
         return self._fingerprint_from(current)
 
     def transition(self, name: str, version: int, target: Stage) -&gt; None:
+        # Los stages estan deprecados desde MLflow 2.9: en codigo nuevo prefiere aliases.
         if target == Stage.PRODUCTION:
             # Politica por defecto: archivar al champion actual.
             self._client.transition_model_version_stage(
@@ -347,12 +360,21 @@ class MlflowRegistryAdapter(RegistryPort):
         return self._fingerprint_from(mv)
 
     def _fingerprint_from(self, mv) -&gt; ModelFingerprint:
-        # En produccion: descargar bytes reales via _client.download_artifacts(mv.run_id, "model")
-        # y hashear el contenido. Aqui usamos el URI como proxy ilustrativo.
-        art = self._client.get_model_version_download_uri(
-            name=mv.name, version=mv.version
-        )
-        digest = hashlib.sha256(art.encode("utf-8")).hexdigest()
+        # Hash del CONTENIDO del artefacto (no de su URI): si alguien reemplaza los
+        # bytes bajo la misma URI, el digest cambia. Descarga el modelo, asi que en
+        # produccion cachea el resultado por (name, version).
+        with tempfile.TemporaryDirectory() as tmp:
+            local = pathlib.Path(
+                mlflow.artifacts.download_artifacts(
+                    artifact_uri=f"models:/{mv.name}/{mv.version}", dst_path=tmp
+                )
+            )
+            h = hashlib.sha256()
+            for p in sorted(local.rglob("*")):
+                if p.is_file():
+                    h.update(str(p.relative_to(local)).encode("utf-8"))  # el nombre tambien cuenta
+                    h.update(p.read_bytes())
+        digest = h.hexdigest()
         return ModelFingerprint(
             name=mv.name,
             version=int(mv.version),
@@ -389,6 +411,7 @@ class RegistryService:
 from __future__ import annotations
 from dataclasses import dataclass
 from mlflow import MlflowClient
+from mlflow.exceptions import MlflowException
 
 
 @dataclass(frozen=True, slots=True)
@@ -443,7 +466,7 @@ def verify_lineage_unbroken(name: str, version: int, tracking_uri: str) -&gt; bo
         # Intenta resolver el run; falla si fue purgado
         client.get_run(mv.run_id)
         return True
-    except RestException:
+    except MlflowException:
         return False</code></pre>
 <h2>5. Ejemplos de uso en casos reales</h2>
 <p><strong>Caso 1 — Promocion con sanity check numerico antes de Production.</strong></p>
@@ -488,8 +511,9 @@ print(f"Version actual en prod antes del rollback: v{prod_before.version}")
 
 previous = service.rollback("fraud_detector_v1")
 print(f"Rollback ejecutado a v{previous.version} (run_id={previous.run_id})")
-# El servicio de inferencia, al re-leer "models:/fraud_detector_v1@champion",
-# apuntara a la version recien re-promocionada en menos de 5 segundos.</code></pre>
+# El servicio de inferencia, al re-leer "models:/fraud_detector_v1/Production",
+# apuntara a la version recien re-promocionada (si usas aliases, mueve el alias
+# con set_registered_model_alias en vez de transicionar stages).</code></pre>
 <p><strong>Caso 3 — Comparar dos candidatos antes de promover.</strong></p>
 <pre><code class="language-python">import json
 d = diff_versions(
@@ -501,7 +525,7 @@ print(json.dumps({
     "params_changed": d.params_delta,   # p.ej. {"learning_rate": ("0.01", "0.005")}
 }, indent=2))</code></pre>
 <h2>6. Debugging: cuando todo se va a la mierda</h2>
-<p><strong>Problema A — <code>Model not found</code> al cargar <code>models:/name@stage</code> desde el servicio.</strong></p>
+<p><strong>Problema A — <code>Model not found</code> al cargar <code>models:/name/Production</code> o <code>models:/name@alias</code> desde el servicio.</strong></p>
 <p>Causa real: alguien movio de stage la version que tu servicio tenia cacheada, o alguien elimino el <code>registered_model</code> completo, o el alias nunca se seteo.</p>
 <p>Reproduccion minima:</p>
 <pre><code class="language-python"># diagnostico_model_not_found.py
@@ -514,43 +538,42 @@ for v in client.search_model_versions("name='fraud_detector_v1'"):
 
 # 2) Detectar la rotura: si expected_versions ∩ {v.current_stage='Production'} = ∅
 expected_version = 7
+# search_model_versions no filtra por current_stage: filtra por nombre y luego en Python
 in_prod = {
-    int(v.version) for v in client.search_model_versions(
-        "name='fraud_detector_v1' and current_stage='Production'"
-    )
+    int(v.version)
+    for v in client.search_model_versions("name='fraud_detector_v1'")
+    if v.current_stage == "Production"
 }
 if expected_version not in in_prod:
     raise RuntimeError(
         f"Modelo esperado v{expected_version} NO esta en Production. "
         f"Encontrados: {sorted(in_prod)}"
     )</code></pre>
-<p>Soluciones: (1) usar aliases (<code>@champion</code>) en vez de <code>@Production</code> porque las promociones de alias son transaccionales y atomicas; (2) implementar un <em>model resolver</em> que, en arranque del pod, descubra la version canonica en lugar de hardcodear el numero; (3) emitir alerta cuando <code>len(get_latest_versions('Production')) == 0</code>, porque eso ya de por si es anomalia.</p>
+<p>Soluciones: (1) usar aliases (<code>@champion</code>) en vez de stages, porque mover un alias es una operacion unica y atomica; (2) implementar un <em>model resolver</em> que, en arranque del pod, descubra la version canonica en lugar de hardcodear el numero; (3) emitir alerta cuando <code>len(get_latest_versions('Production')) == 0</code>, porque eso ya de por si es anomalia.</p>
 <p><strong>Problema B — Race condition entre <code>transition_model_version_stage</code> y <code>load_model</code>.</strong></p>
 <p>Si dos servicios compiten por promover a Production simultaneamente, el segundo corre con un <code>current_stage</code> que el primero aun no commiteo. El servicio que carga el modelo en ese intervalo puede quedar sirviendo el champion viejo o el nuevo, sin determinismo.</p>
-<pre><code class="language-python"># deteccion_numeric_race.py
-import time
+<pre><code class="language-python"># deteccion_race.py
 from mlflow import MlflowClient
 
 client = MlflowClient("http://mlflow.internal:5000")
-window_ms = 1000
-events: list[tuple[str, int]] = []
 
-# Pseudocodigo operacional:
-for _ in range(2):
-    mv = client.get_model_version(name="fraud_detector_v1", version=8)
-    events.append((mv.current_stage, mv.last_updated_timestamp))
-    if len(events) == 2 and abs(events[1][1] - events[0][1]) &lt; window_ms:
-        # Dos lecturas con menos de 1s de diferencia en el mismo stage = race probable
-        print(f"RACE: {events}")</code></pre>
+# Invariante: si promoviste con archive_existing_versions=True, hay exactamente
+# UNA version en Production. Dos promociones concurrentes pueden dejar dos.
+in_prod = [
+    v for v in client.search_model_versions("name='fraud_detector_v1'")
+    if v.current_stage == "Production"
+]
+if len(in_prod) != 1:
+    print(f"INVARIANTE ROTO: versiones en Production = {[v.version for v in in_prod]}")</code></pre>
 <p>Soluciones: (1) usar un lock distribuido (Redis <code>SETNX</code> con TTL) envolviendo la transicion; (2) en MLflow 2.x, los aliases resuelven el race porque la operacion <code>set_registered_model_alias</code> es un unico <code>UPDATE</code> transaccional en la tabla <code>registered_model_aliases</code>; (3) hacer la transicion idempotente validando que <code>version</code> y <code>current_stage</code> previos coincidan antes de aplicar.</p>
 <h2>7. Optimizaciones de produccion</h2>
-<p><strong>Optimizacion 1 — Aliases en vez de stages (MLflow 2.x).</strong> Los stages son un enum fijo (<code>Staging</code>, <code>Production</code>, <code>Archived</code>) y rigido. Los aliases son strings arbitrarios y <strong>multiples por version</strong>: puedes tener <code>v12</code> con alias <code>@champion</code>, <code>@legacy-billing</code> y <code>@analitica-mexico</code> al mismo tiempo. Esto te habilita <strong>gradual rollouts</strong> (10% del trafico a <code>@challenger</code>, 90% a <code>@champion</code>) sin tener que duplicar el artefacto. Trade-off: pierdes el automata estricto de stages, por lo que tu mismo debes validar transiciones permitidas con pre/post hooks.</p>
-<p><strong>Optimizacion 2 — Registry como indice frio, no como hot path.</strong> Tu servicio de inferencia debe cachear <code>models:/name@champion</code> localmente y solo re-resolver cada N minutos. Cada llamada a <code>load_model</code> pega contra el MLflow server, y en produccion con 5k QPS eso te derrumba el registry y anade latencia variable al p99. Cargarlo al <strong>arranque</strong> del proceso via <code>MlflowClient</code> + <code>pickle</code> local (o <code>mlflow.pyfunc.load_model</code> una sola vez) reduce el p99 de cold-start de ~4.7s a ~110ms en mis benchmarks. Trade-off: si cambias el alias <code>@champion</code> justo despues del arranque, ese pod no lo ve hasta el proximo ciclo. Para eso existe un sidecar de "model reload" que publica un SIGHUP al contenedor.</p>
+<p><strong>Optimizacion 1 — Aliases en vez de stages (MLflow 2.x).</strong> Los stages son un enum fijo (<code>Staging</code>, <code>Production</code>, <code>Archived</code>) y rigido. Los aliases son strings arbitrarios y <strong>multiples por version</strong>: puedes tener <code>v12</code> con alias <code>@champion</code>, <code>@legacy-billing</code> y <code>@analitica-mexico</code> al mismo tiempo. Esto te habilita <strong>gradual rollouts</strong> (10% del trafico a <code>@challenger</code>, 90% a <code>@champion</code>) sin tener que duplicar el artefacto. Trade-off: pierdes el flujo fijo de stages, por lo que tu mismo debes validar transiciones permitidas con pre/post hooks. Los aliases tampoco enrutan trafico: el registry solo te dice que version es cada alias, el split 10%/90% lo implementas tu en el servicio.</p>
+<p><strong>Optimizacion 2 — Registry como indice frio, no como hot path.</strong> Tu servicio de inferencia debe cachear <code>models:/name@champion</code> localmente y solo re-resolver cada N minutos. Cada llamada a <code>load_model</code> pega contra el MLflow server, y en produccion con 5k QPS eso te derrumba el registry y anade latencia variable al p99. Cargarlo al <strong>arranque</strong> del proceso (<code>mlflow.pyfunc.load_model</code> una sola vez) elimina esa dependencia del hot path y la latencia de cargar el modelo en cada request (mide tu p99 antes y despues). Trade-off: si cambias el alias <code>@champion</code> justo despues del arranque, ese pod no lo ve hasta el proximo ciclo. Para eso existe un sidecar de "model reload" que publica un SIGHUP al contenedor.</p>
 <h2>8. Conclusion: por que esto te salva el pellejo en produccion</h2>
 <p>Un Model Registry disciplinado te da cinco superpoderes que tu Dropbox jamas podra:</p>
 <ul>
   <li><strong>Trazabilidad criptografica</strong>: cada modelo tiene un <code>sha256</code> y un <code>run_id</code> inmutables. Auditor feliz, vos feliz.</li>
-  <li><strong>Reversibilidad en segundos</strong>: <code>service.rollback(name)</code> ejecuta una transicion de stage en menos de 2s, no en 40 minutos re-entrenando.</li>
+  <li><strong>Reversibilidad en segundos</strong>: <code>service.rollback(name)</code> ejecuta una transicion de stage en segundos, no en 40 minutos re-entrenando.</li>
   <li><strong>Aislamiento entre equipos</strong>: data scientist registra <code>challenger</code>, SRE promueve a <code>champion</code>, auditoria observa el lineage DAG sin tocar pesos ni conocer la arquitectura.</li>
   <li><strong>Compliance automatico</strong>: el <code>current_stage</code> y los <code>tags</code> son la columna vertebral de cualquier sistema de governance (EU AI Act, ISO 42001, el SOC2 que te pide tu cliente enterprise).</li>
   <li><strong>Idempotencia en CI/CD</strong>: tu pipeline corre <code>mlflow models serve -m models:/x@champion --port 5000</code> y siempre apunta al champion actual, sin hardcodear paths.</li>

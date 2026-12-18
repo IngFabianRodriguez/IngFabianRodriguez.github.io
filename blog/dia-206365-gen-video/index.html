@@ -123,28 +123,28 @@ nav {
 
   <article class="article-body">
 <h2>Introducción: Cuando el "director" de IA te arruina el plano</h2>
-<p>A las 2 de la madrugada, viendo cómo un cliente bogotano de retail esperaba su primer spot publicitario generado con Runway, me cayó la ficha: en producción, generar video con IA no se parece en nada a generar imágenes. Donde Stable Diffusion te entrega una imagen "perfecta" en 4 segundos, aquí cada clip de 10 segundos cuesta aproximadamente medio dólar, 90 segundos de latencia, y un chance no despreciable de que el personaje salga con tres dedos o de que el carro del segundo 3 se convierta en camión en el segundo 7.</p>
+<p>A las 2 de la madrugada, viendo cómo un cliente bogotano de retail esperaba su primer spot publicitario generado con Runway, me cayó la ficha: en producción, generar video con IA no se parece en nada a generar imágenes. Donde Stable Diffusion te entrega una imagen "perfecta" en 4 segundos, aquí cada clip de 10 segundos cuesta entre medio dólar y un dólar, hasta ~90 segundos de latencia, y un chance no despreciable de que el personaje salga con tres dedos o de que el carro del segundo 3 se convierta en camión en el segundo 7.</p>
 <p>No hay fiesta. Si tratás Gen Video como si fuera Gen Imagen con esteroides, te vas a quemar el presupuesto en una semana y vas a tener al cliente pidiendo reembolso. La diferencia entre un demo que impresiona en Twitter y un sistema en producción que factura es entender que estas APIs son pipelines asíncronos costosos con problemas de consistencia temporal que la mayoría de blogs ignora por completo.</p>
 <p>Este artículo es para el equipo técnico que ya sabe qué es un modelo de difusión y necesita tomar decisiones reales: cuándo vale la pena integrar Runway, cómo orquestarlo sin perder plata, y qué tan brutal es el costo si no hacés las cuentas a tiempo.</p>
 <h2>1. ¿Qué es Gen Video con Runway? (Y por qué debería importarte)</h2>
 <h3>1.1 La analogía cotidiana: el muralista paciente</h3>
 <p>Pensá en un muralista trabajando sobre una pared de 30 metros en pleno centro de La Candelaria. No pinta toda la pared de una vez. Trabaja metro por metro, pero cada metro nuevo debe fluir con el anterior: la luz de las 4pm debe continuar del metro 12 al 13, los trazos de la camiseta del personaje deben mantener el mismo grosor, y el horizonte no puede saltar dos grados entre dos secciones contiguas. Si el muralista se distrae y pinta el cielo del metro 7 en azul cielo y el del metro 8 en azul marino, <strong>te das cuenta al toque</strong>.</p>
-<p>Generar video con Runway es exactamente eso. Una red neuronal está pintando 24 cuadros por segundo (o 30, según el destino), donde cada cuadro depende del anterior. El detalle crítico es que el modelo <strong>no genera cada cuadro de forma independiente</strong>: hay módulos de atención espacio-temporal que penalizan las inconsistencias cuadro a cuadro y mantienen la coherencia de movimiento.</p>
-<p>Runway (la empresa) lleva desde 2018 democratizando modelos generativos para creadores. Hoy expone comercialmente las familias <strong>Gen-3 Alpha</strong> (calidad máxima, ~90s de latencia por clip de 10s), <strong>Gen-3 Alpha Turbo</strong> (mismo concepto, ~40s por clip), y desde 2025 liberó <strong>Gen-4</strong> con mejor consistencia de personaje multi-shot. Todos comparten la misma arquitectura conceptual: latent video diffusion con conditioning de texto e imagen opcional.</p>
+<p>Generar video con Runway es exactamente eso. Una red neuronal produce 24 cuadros por segundo (o 30, según el destino) y el clip entero se denoisa en conjunto, no cuadro a cuadro. El detalle crítico es que el modelo <strong>no genera cada cuadro de forma independiente</strong>: hay módulos de atención espacio-temporal que penalizan las inconsistencias cuadro a cuadro y mantienen la coherencia de movimiento.</p>
+<p>Runway (la empresa) lleva desde 2018 democratizando modelos generativos para creadores. Hoy expone comercialmente las familias <strong>Gen-3 Alpha</strong> (calidad máxima, del orden de ~90s de latencia por clip de 10s), <strong>Gen-3 Alpha Turbo</strong> (mismo concepto, la mitad de crédito por segundo y bastante más rápido, del orden de ~40s por clip), y desde 2025 liberó <strong>Gen-4</strong> con mejor consistencia de personaje multi-shot. Todos comparten la misma arquitectura conceptual: latent video diffusion con conditioning de texto e imagen opcional.</p>
 <h3>1.2 La matemática formal: latent video diffusion</h3>
-<p>La familia Gen se entrena como un Denoising Diffusion Probabilistic Model (DDPM) pero aplicado sobre el espacio latente de un autoencoder variacional (VAE) entrenado en video. Vamos parte por parte.</p>
+<p>Runway no publica los detalles internos de sus modelos; el esquema general de la literatura de video es un Denoising Diffusion Probabilistic Model (DDPM) aplicado sobre el espacio latente de un autoencoder variacional (VAE) entrenado en video. Vamos parte por parte.</p>
 <p>El proceso directo (forward) añade ruido gaussiano a un video latente $z_0 \in \mathbb{R}^{T \times C \times H \times W}$ durante $N$ pasos de difusión:</p>
 $$q(z_t \mid z_{t-1}) = \mathcal{N}\!\left(z_t;\, \sqrt{1 - \beta_t}\, z_{t-1},\; \beta_t \mathbf{I}\right)$$
 <ul>
   <li>$z_t$: el video latente ruidoso en el paso $t$.</li>
-  <li>$\beta_t \in (10^{-4}, 0.02)$: schedule de varianza, típicamente cosine, controlado por el timestep.</li>
+  <li>$\beta_t \in (10^{-4}, 0.02)$: schedule de varianza, típicamente lineal entre $10^{-4}$ y $0.02$ como en DDPM (o con schedule cosine), controlado por el timestep.</li>
   <li>$\mathbf{I}$: tensor identidad; estamos añadiendo ruido isotrópico por píxel-latente.</li>
   <li>$\sqrt{1 - \beta_t}$: factor de escala que <strong>atenúa</strong> levemente la señal original antes de añadir ruido, para mantener la varianza acotada.</li>
 </ul>
 <p>El proceso inverso (lo que aprende la red) quita ruido paso a paso:</p>
 $$p_\theta(z_{t-1} \mid z_t) = \mathcal{N}\!\left(z_{t-1};\, \mu_\theta(z_t, t, c),\; \Sigma_\theta(z_t, t)\right)$$
 <ul>
-  <li>$\mu_\theta$: la predicción de la media hecha por una <strong>U-Net 3D</strong> con bloques de atención espacio-temporal.</li>
+  <li>$\mu_\theta$: la predicción de la media hecha por una red con bloques de atención espacio-temporal (típicamente una <strong>U-Net 3D</strong> o un transformer de difusión; Runway no publica cuál).</li>
   <li>$\Sigma_\theta$: covarianza, usualmente fijada a $\sigma_t^2 \mathbf{I}$ para estabilidad de entrenamiento.</li>
   <li>$c$: el conditioning externo (prompt de texto o imagen de keyframe).</li>
   <li>$\theta$: los pesos del modelo.</li>
@@ -155,21 +155,22 @@ $$p_\theta(z_{t-1} \mid z_t) = \mathcal{N}\!\left(z_{t-1};\, \mu_\theta(z_t, t, 
 <p>Tu arquitectura deja de ser <code>request → response</code> síncrona y se vuelve <strong>job queue asíncrono</strong> con manejo activo de costos. Tres cambios estructurales.</p>
 <p><strong>1. Latencia incompatible con HTTP request/response tradicional.</strong> Generar 10 segundos toma entre 40 y 90 segundos según el modelo. Si tu usuario espera en el navegador, se va. Necesitas un patrón de <code>submit → poll o webhook</code>. Runway expone <code>task_id</code>; tu backend lo guarda en Postgres y un worker hace polling o recibe callback cuando el clip está listo.</p>
 <p><strong>2. Storage tier separado.</strong> Los MP4 resultantes pesan entre 5 y 50 MB por clip. No los guardes junto con assets estáticos que servís directamente al frontend. Lo normal es subirlos a S3 o Cloudflare R2 con lifecycle hacia Glacier después de 30 días, y servir solo URLs firmadas por CloudFront con TTL de 1 hora.</p>
-<p><strong>3. Cost calculator como ciudadano de primera clase.</strong> Cada generación cuesta dinero real (aproximadamente USD 0.5 por segundo en Gen-3 Alpha). Un usuario malicioso o un loop mal programado puede fundir una tarjeta de crédito corporativa en horas.</p>
+<p><strong>3. Cost calculator como ciudadano de primera clase.</strong> Cada generación cuesta dinero real (del orden de USD 0.10 por segundo en Gen-3 Alpha, 10 créditos de USD 0.01, y USD 0.05 en Turbo; verifica la tabla de créditos vigente). Un usuario malicioso o un loop mal programado puede fundir una tarjeta de crédito corporativa en horas.</p>
 <p>Aquí un orquestador mínimo viable en producción:</p>
 <pre><code class="language-python">import asyncio
 import httpx
 from dataclasses import dataclass
 
-RUNWAY_SUBMIT = "https://api.dev.runwayml.com/v1/text_to_video"
+RUNWAY_SUBMIT = "https://api.dev.runwayml.com/v1/image_to_video"  # Gen-3 en la API publica es image-to-video
 RUNWAY_POLL = "https://api.dev.runwayml.com/v1/tasks/{task_id}"
-COST_PER_SECOND_USD = 0.50  # Gen-3 Alpha, plan estándar 2025
+COST_PER_SECOND_USD = 0.05  # gen3a_turbo: 5 creditos/s x USD 0.01 (Gen-3 Alpha: 0.10). Verifica la tabla vigente
 
 
 @dataclass(frozen=True)
 class VideoRequest:
     prompt: str
-    duration_sec: int          # 1..10 en Gen-3
+    duration_sec: int          # la API acepta 5 o 10 en Gen-3
+    prompt_image_url: str      # keyframe de entrada (image-to-video)
     aspect_ratio: str = "1280:768"
 
     @property
@@ -187,8 +188,9 @@ async def submit_job(
         RUNWAY_SUBMIT,
         headers={"Authorization": f"Bearer {api_key}",
                  "X-Runway-Version": "2024-11-06"},
-        json={"model": "gen3_alpha",
-              "prompt": req.prompt,
+        json={"model": "gen3a_turbo",
+              "promptImage": req.prompt_image_url,
+              "promptText": req.prompt,
               "duration": req.duration_sec,
               "ratio": req.aspect_ratio},
         timeout=30,
@@ -209,7 +211,8 @@ async def poll_until_ready(
     while elapsed &lt; max_wait_sec:
         r = await client.get(
             RUNWAY_POLL.format(task_id=task_id),
-            headers={"Authorization": f"Bearer {api_key}"},
+            headers={"Authorization": f"Bearer {api_key}",
+                     "X-Runway-Version": "2024-11-06"},
         )
         r.raise_for_status()
         body = r.json()
@@ -232,7 +235,7 @@ async def poll_until_ready(
 <tbody>
 <tr>
   <td><strong>Image-to-video</strong>: keyframe generado primero en SDXL/Flux, luego animado con Runway. Da control sobre estilo y reduce alucinaciones de personaje.</td>
-  <td>Iterar el prompt regenerando desde cero cada vez. Cada iteración cuesta USD 0.5–1.0 y casi nunca converge.</td>
+  <td>Iterar el prompt regenerando desde cero cada vez. Cada iteración de un clip de 10 s cuesta del orden de USD 0.5–1.0 y casi nunca converge.</td>
 </tr>
 <tr>
   <td><strong>Multi-shot con personaje consistente</strong>: fijar un <code>character_id</code> (Gen-4) o reutilizar el mismo keyframe como conditioning de cada clip.</td>
@@ -250,16 +253,16 @@ async def poll_until_ready(
 </table>
 <h2>4. Trade-offs en Producción</h2>
 <ul>
-  <li><strong>Calidad vs latencia</strong>: Gen-3 Alpha Turbo cuesta ~75% menos y rinde en 40s. Para iteración interna es lo que usás. Alpha solo para entrega final.</li>
-  <li><strong>Consistencia vs creatividad</strong>: subir la temperatura del muestreo da movimiento más diverso pero rompe la coherencia del personaje. Para spots de marca querés temperatura baja.</li>
-  <li><strong>Costo vs control</strong>: si necesitás un personaje preciso que existe (tu mascota de marca), financía un fine-tune con LoRA. Si es contenido genérico, no vale la pena.</li>
+  <li><strong>Calidad vs latencia</strong>: Gen-3 Alpha Turbo cuesta ~50% menos (5 vs 10 créditos por segundo) y rinde más rápido (~40s). Para iteración interna es lo que usás. Alpha solo para entrega final.</li>
+  <li><strong>Consistencia vs creatividad</strong>: pedir movimientos más agresivos (o cambiar el seed) da resultados más diversos pero rompe la coherencia del personaje; estas APIs no exponen una temperatura de muestreo como un LLM. Para spots de marca querés movimiento sobrio y prompts estables.</li>
+  <li><strong>Costo vs control</strong>: si necesitás un personaje preciso que existe (tu mascota de marca), evalúa un fine-tune (LoRA sobre un modelo abierto, o un plan enterprise con modelo personalizado si el proveedor lo ofrece). Si es contenido genérico, no vale la pena.</li>
   <li><strong>Resolución vs duración</strong>: Gen-3 está limitado a 10s y 1280×768 (o 768×1280 vertical). Para 4K o más largo necesitás otro stack (Stable Video Diffusion, Sora privada, etc.).</li>
   <li><strong>Sync vs async</strong>: si tu caso de uso tolera 90 segundos, async es trivial. Si necesitás "ahora", Gen Video no es tu herramienta. Punto.</li>
 </ul>
 <h2>5. Casos de Uso Reales</h2>
 <p><strong>1. Waymark (plataforma de video advertising SMB).</strong> Documentaron públicamente entre 2023 y 2024 cómo pasaron de videografía humana a un pipeline donde un porcentaje alto del spot se genera con Runway más edición humana. Reportaron reducciones de tiempo de producción del orden de horas a decenas de minutos por pieza, manteniendo la calidad para clientes locales que antes no podían costear producción audiovisual profesional.</p>
 <p><strong>2. Generación de B-roll para cortometrajes independientes.</strong> Hay un patrón documentado en foros de cine indie (2024-2025) donde se usa Gen-3 Alpha para insertar planos de transición o establishing shots que serían imposibles de rodar (secuencias tipo drone, planos de archivo). El postproceso con DaVinci Resolve para color grading final es indispensable; el output crudo no se entrega directamente.</p>
-<p><strong>3. Marketing automation con fallback inteligente.</strong> Plataformas que producen newsletters y landings a escala usan Gen Video como fallback cuando el cliente no subió un asset. El CTR cae entre 10% y 20% vs video real grabado, pero el costo marginal de producción es prácticamente cero. Vale para newsletters y retargeting; no vale para brand campaigns donde la firma de calidad importa.</p>
+<p><strong>3. Marketing automation con fallback inteligente.</strong> Plataformas que producen newsletters y landings a escala usan Gen Video como fallback cuando el cliente no subió un asset. El CTR suele ser menor que con video real grabado (mide tu A/B), pero el costo marginal de producción es prácticamente cero. Vale para newsletters y retargeting; no vale para brand campaigns donde la firma de calidad importa.</p>
 <h2>6. Cuándo NO Usarlo</h2>
 <ul>
   <li><strong>Video largo (>30s).</strong> Runway Gen-3 y Gen-4 están pensados para clips cortos. Más allá, concatenar se rompe visualmente. Si necesitás un comercial de 60s coherente, sigue siendo más barato contratar un editor con DaVinci.</li>
@@ -282,7 +285,7 @@ Moderación      Pre-check con CLIP-Safety, post-check con deepware scanner</cod
 <p>Antes de meter Runway (o cualquier API de Gen Video) en producción, validá punto por punto:</p>
 <ul>
   <li><strong>¿Tu caso de uso tolera clips de 5–10 segundos?</strong> Si necesitás un minuto continuo y coherente, esta no es tu herramienta.</li>
-  <li><strong>¿Tenés presupuesto aprobado por segundo de video generado?</strong> A USD 0.5/s un video de 60 segundos cuesta USD 30 solo de generación. Hacé las cuentas de CAC antes de prometerle nada a un cliente.</li>
+  <li><strong>¿Tenés presupuesto aprobado por segundo de video generado?</strong> A USD 0.10/s (Gen-3 Alpha) un video de 60 segundos cuesta USD 6 solo de generación en una pasada, y USD 30 si necesitás unas cinco iteraciones. Hacé las cuentas de CAC antes de prometerle nada a un cliente.</li>
   <li><strong>¿Tenés pipeline de moderación de salida?</strong> El contenido generado puede pasar filtros éticos automáticos y aun así ser legalmente problemático (derechos de imagen, marcas terceros, parecidos razonables con personas reales).</li>
   <li><strong>¿Tenés observability de costos con tagging por usuario y equipo?</strong> Si no, alguien te va a facturar USD 5k en un fin de semana largo y nadie se va a hacer responsable.</li>
   <li><strong>¿Tenés human-in-the-loop en la entrega final?</strong> Hoy por hoy, Gen Video es insumo creativo, no producto final. Un editor de 5 minutos sigue siendo mejor que cualquier promesa de fully automated.</li>

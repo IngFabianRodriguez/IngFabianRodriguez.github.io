@@ -136,7 +136,7 @@ nav {
 $$G = (V, E)$$
 <p>Donde:</p>
 <ul>
-  <li>$V$ es el conjunto de vértices (tareas, en Airflow llamadas <code>TaskInstance</code>, en kfp <code>ContainerOp</code> o <code>component</code>)</li>
+  <li>$V$ es el conjunto de vértices (tareas: en Airflow cada ejecución concreta es una <code>TaskInstance</code>; en kfp, un <code>component</code>)</li>
   <li>$E \subseteq V \times V$ es el conjunto de aristas dirigidas (dependencias)</li>
 </ul>
 <p>La <strong>condición acíclica</strong> es formal: no existe ningún camino $v_0 \to v_1 \to \cdots \to v_k = v_0$ donde $v_k$ regrese a $v_0$. Si tu DAG tiene ciclos, el scheduler entra en loop infinito o te lo rechaza al cargar.</p>
@@ -144,7 +144,7 @@ $$G = (V, E)$$
 $$T(v) = \begin{cases} 0 & \text{si } \deg^-(v) = 0 \text{ (sin dependencias)} \\ 1 + \max_{(u,v) \in E} T(u) & \text{en otro caso} \end{cases}$$
 <p>Donde $\deg^-(v)$ es el in-degree (número de dependencias entrantes). El <strong>camino crítico</strong> es la secuencia de tareas con la mayor duración acumulada:</p>
 $$L_{critical} = \max_{p \in \text{paths}(v_{start}, v_{end})} \sum_{v \in p} w(v)$$
-<p>Donde $w(v)$ es la duración estimada de la tarea $v$. Este es el lower bound de tiempo total de ejecución del pipeline: si tu tarea crítica dura 4 horas, <strong>tu pipeline mínimo tarda 4 horas</strong>, sin importar cuánto paralelices lo demás.</p>
+<p>Donde $w(v)$ es la duración estimada de la tarea $v$. Este es el lower bound de tiempo total de ejecución del pipeline: si tu camino crítico dura 4 horas, <strong>tu pipeline mínimo tarda 4 horas</strong>, sin importar cuánto paralelices lo demás.</p>
 <p>En Airflow, esto se traduce en <code>execution_date</code> (cuándo <em>debería</em> haber corrido según el schedule), <code>dag_run</code> (la ejecución concreta) y <code>task_instance</code> (cada tarea individual con su estado). En kfp, se traduce en <code>PipelineRun</code>, <code>TaskRun</code> y <code>Artifact</code> (los outputs tipados que pasan entre componentes).</p>
 <h2>2. Como Airflow y kfp resuelven esto por vos</h2>
 <p><strong>Apache Airflow</strong> tiene tres componentes clave:</p>
@@ -174,7 +174,7 @@ $$L_{critical} = \max_{p \in \text{paths}(v_{start}, v_{end})} \sum_{v \in p} w(
 │  - Reporta estado de vuelta a la DB                 │
 └─────────────────────────────────────────────────────┘</code></pre>
 <p>El scheduler hace un loop continuo: parsea los <code>.py</code> de los DAGs, decide qué <code>DagRun</code> crear según el <code>schedule_interval</code> (cron o <code>@daily</code>), y cuando todas las dependencias upstream de una <code>TaskInstance</code> están en estado <code>success</code>, la enqueue al executor.</p>
-<p><strong>Kubeflow Pipelines</strong> (kfp) toma otro enfoque: cada paso es un contenedor Docker, el DAG se define en Python pero se compila a un <strong>Argo Workflow</strong> (CRD de Kubernetes), y el motor es el propio Kubernetes scheduler. La metadata se guarda en <strong>ML Metadata (MLMD)</strong>, una base que trackea no solo el linaje del pipeline, sino también los artefactos ML (datasets, modelos, métricas) con tipos y versiones.</p>
+<p><strong>Kubeflow Pipelines</strong> (kfp) toma otro enfoque: cada paso es un contenedor Docker, el DAG se define en Python y se compila a una especificación de pipeline (IR en YAML) que el backend ejecuta sobre Kubernetes (en la práctica con Argo Workflows), y el motor de ejecución es el propio Kubernetes. La metadata se guarda en <strong>ML Metadata (MLMD)</strong>, una base que trackea no solo el linaje del pipeline, sino también los artefactos ML (datasets, modelos, métricas) con tipos y versiones.</p>
 <pre><code class="language-text">┌─────────────────────────────────────────────────────┐
 │       kfp SDK (Python DSL o @component decorator)   │
 │  Define components -&gt; compile -&gt; upload to KFP UI   │
@@ -207,6 +207,7 @@ $$L_{critical} = \max_{p \in \text{paths}(v_{start}, v_{end})} \sum_{v \in p} w(
 from airflow import DAG
 from airflow.operators.python import PythonOperator
 from airflow.operators.bash import BashOperator
+from kubernetes.client import models as k8s
 
 default_args = {
     "owner": "ml-platform",
@@ -215,6 +216,8 @@ default_args = {
     "execution_timeout": timedelta(hours=2),
     "sla": timedelta(hours=6),
 }
+# Nota: en Airflow 2.4+ el parametro preferido es schedule=...; schedule_interval
+# sigue funcionando en 2.x pero se elimina en Airflow 3.
 
 with DAG(
     dag_id="daily_training_pipeline",
@@ -244,11 +247,19 @@ with DAG(
         task_id="train_model",
         bash_command="python /opt/ml/train.py --date {{ ds }} --model-version {{ var.value.model_version }}",
         executor_config={
-            "KubernetesExecutor": {
-                "request_memory": "16Gi",
-                "request_cpu": "8",
-                "limit_memory": "32Gi",
-            }
+            "pod_override": k8s.V1Pod(
+                spec=k8s.V1PodSpec(
+                    containers=[
+                        k8s.V1Container(
+                            name="base",
+                            resources=k8s.V1ResourceRequirements(
+                                requests={"memory": "16Gi", "cpu": "8"},
+                                limits={"memory": "32Gi"},
+                            ),
+                        )
+                    ]
+                )
+            )
         },
     )
 
@@ -261,30 +272,28 @@ from kfp.dsl import component, Input, Output, Dataset, Model, Metrics
 
 @component(
     base_image="python:3.11-slim",
-    packages_to_install=["pandas", "scikit-learn", "great-expectations==0.18.0"],
+    packages_to_install=["pandas", "pyarrow"],
 )
-def validate_data(
-    input_data: Input[Dataset],
-    validation_report: Output[Dataset],
-    min_rows: int = 1000,
-) -&gt; bool:
-    import pandas as pd
-    import great_expectations as gx
-
-    df = pd.read_parquet(input_data.path)
-    context = gx.get_context(mode="ephemeral")
-    data_assistant = context.assistants.onboarding_assistant
-    result = data_assistant.run(df)
-
-    passed = result["success"]
-    with open(validation_report.path, "w") as f:
-        f.write(str(result))
-    return passed
+def ingest(train_data: Output[Dataset], val_data: Output[Dataset]) -&gt; None:
+    """Placeholder: aqui va tu extraccion real; escribe train y val por separado."""
+    ...
 
 
 @component(
     base_image="python:3.11-slim",
-    packages_to_install=["pandas", "xgboost", "scikit-learn"],
+    packages_to_install=["pandas", "pyarrow"],
+)
+def validate_data(input_data: Input[Dataset], min_rows: int = 1000) -&gt; bool:
+    import pandas as pd
+
+    df = pd.read_parquet(input_data.path)
+    # Reglas minimas; para checks mas ricos usa Great Expectations con su API de checkpoints
+    return bool(len(df) &gt;= min_rows and df.isna().mean().max() &lt; 0.2)
+
+
+@component(
+    base_image="python:3.11-slim",
+    packages_to_install=["pandas", "pyarrow", "xgboost", "scikit-learn"],
 )
 def train_model(
     train_data: Input[Dataset],
@@ -307,14 +316,15 @@ def train_model(
     clf = xgb.XGBClassifier(
         learning_rate=learning_rate,
         n_estimators=n_estimators,
-        use_label_encoder=False,
         eval_metric="logloss",
     )
     clf.fit(X_train, y_train)
     y_pred_proba = clf.predict_proba(X_val)[:, 1]
     auc = roc_auc_score(y_val, y_pred_proba)
 
-    clf.save_model(model.path + "/model.json")
+    import os
+    os.makedirs(model.path, exist_ok=True)
+    clf.save_model(os.path.join(model.path, "model.json"))
     metrics.log_metric("val_auc", auc)
 
 
@@ -326,18 +336,14 @@ def training_pipeline(
     learning_rate: float = 0.1,
     n_estimators: int = 100,
 ):
-    ingest_task = dsl.ContainerOp(
-        name="ingest",
-        image="myregistry/ingest:latest",
-        arguments=["--date", dsl.RUN_ID_PLACEHOLDER],
-    )
+    ingest_task = ingest()
 
-    validate_task = validate_data(input_data=ingest_task.output)
+    validate_task = validate_data(input_data=ingest_task.outputs["train_data"])
 
     with dsl.Condition(validate_task.output == True):
         train_task = train_model(
-            train_data=ingest_task.output,
-            val_data=ingest_task.output,
+            train_data=ingest_task.outputs["train_data"],
+            val_data=ingest_task.outputs["val_data"],
             learning_rate=learning_rate,
             n_estimators=n_estimators,
         )
@@ -349,7 +355,7 @@ if __name__ == "__main__":
 <h2>4. Implementacion Production-Ready: ML Training Pipeline con Idempotencia y Lineage</h2>
 <p>Vamos a construir un sistema completo: pipeline de training diario con ingest, validate, train, evaluate, y model registration, con <strong>idempotencia</strong> (puedes correrlo N veces el mismo día sin romper nada) y <strong>lineage tracking</strong> (sabes exactamente qué datos generaron qué modelo).</p>
 <h3>4.1 Tipos y protocolos</h3>
-<p>Primero, los tipos. Airflow es dinámico (todo es string en XCom), pero kfp tiene tipado fuerte. Vamos a usar <strong>Pydantic</strong> para validar metadata y <strong>enums</strong> para estados:</p>
+<p>Primero, los tipos. Airflow es dinámico (XCom guarda JSON sin tipos), pero kfp tiene tipado fuerte. Vamos a usar <strong>Pydantic</strong> para validar metadata y <strong>enums</strong> para estados:</p>
 <pre><code class="language-python"># pipeline_types.py
 from enum import Enum
 from datetime import datetime
@@ -461,14 +467,6 @@ def _validate_and_extract(**context) -&gt; str:
     return "data_extracted"
 
 
-def _branch_extraction(**context) -&gt; str:
-    """Decide si salta extraction o no (idempotencia)."""
-    result = context["ti"].xcom_pull(task_ids="extract")
-    if result == "data_already_exists":
-        return "skip_extract"
-    return "validate_data"
-
-
 def _train_and_log(**context) -&gt; dict:
     """Entrena y registra en MLflow con linaje completo."""
     import mlflow
@@ -496,7 +494,7 @@ def _train_and_log(**context) -&gt; dict:
         params = {"learning_rate": 0.05, "max_depth": 6, "n_estimators": 200}
         mlflow.log_params(params)
 
-        clf = xgb.XGBClassifier(**params, use_label_encoder=False, eval_metric="logloss")
+        clf = xgb.XGBClassifier(**params, eval_metric="logloss")
         clf.fit(X_train, y_train)
 
         y_pred_proba = clf.predict_proba(X_val)[:, 1]
@@ -560,7 +558,7 @@ def _promote_to_staging(**context) -&gt; None:
         name="production_model",
         version=mv.version,
         stage="Staging",
-    )
+    )  # En MLflow &gt;= 2.9 las stages estan deprecadas: prefiere client.set_registered_model_alias(...)
     logger.info(f"Modelo version {mv.version} promovido a Staging")
 
 
@@ -585,13 +583,6 @@ with DAG(
 
     extract = PythonOperator(task_id="extract", python_callable=_validate_and_extract)
 
-    branch_extract = BranchPythonOperator(
-        task_id="branch_extract",
-        python_callable=_branch_extraction,
-    )
-
-    skip_extract = EmptyOperator(task_id="skip_extract")
-
     validate_data = PythonOperator(
         task_id="validate_data",
         python_callable=validate_with_great_expectations,
@@ -612,14 +603,13 @@ with DAG(
         trigger_rule=TriggerRule.NONE_FAILED_MIN_ONE_SUCCESS,
     )
 
-    init &gt;&gt; extract &gt;&gt; branch_extract
-    branch_extract &gt;&gt; [skip_extract, validate_data]
-    skip_extract &gt;&gt; validate_data
-    validate_data &gt;&gt; train &gt;&gt; branch_promote
+    # La idempotencia vive dentro de extract (reusa el dataset si ya existe): no hace falta
+    # una rama, re-ejecutar el dia no duplica nada.
+    init &gt;&gt; extract &gt;&gt; validate_data &gt;&gt; train &gt;&gt; branch_promote
     branch_promote &gt;&gt; [promote, discard]
     [promote, discard] &gt;&gt; finalize</code></pre>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
-<p>Una utilidad para <strong>calcular el camino crítico</strong> de un DAG programáticamente (lo que Airflow internamente hace para estimar duración):</p>
+<p>Una utilidad para <strong>calcular el camino crítico</strong> de un DAG programáticamente (Airflow no lo calcula por ti: sirve para analizar tus propios DAGs y estimar su duración mínima):</p>
 <pre><code class="language-python"># dag_analytics.py
 from collections import defaultdict, deque
 from typing import Dict, List, Tuple
@@ -657,26 +647,26 @@ def critical_path(
         graph[upstream].append(downstream)
         in_degree[downstream] += 1
 
-    earliest_finish: Dict[str, float] = {}
+    earliest_start: Dict[str, float] = {t: 0.0 for t in tasks}
     predecessor: Dict[str, str] = {}
 
     queue = deque([t for t in tasks if in_degree[t] == 0])
 
     while queue:
         node = queue.popleft()
-        node_ef = earliest_finish.get(node, 0) + tasks[node]
+        node_finish = earliest_start[node] + tasks[node]
 
         for neighbor in graph[node]:
-            if neighbor not in earliest_finish or node_ef &gt; earliest_finish[neighbor]:
-                earliest_finish[neighbor] = node_ef - tasks[neighbor]
+            if node_finish &gt; earliest_start[neighbor]:
+                earliest_start[neighbor] = node_finish
                 predecessor[neighbor] = node
 
             in_degree[neighbor] -= 1
             if in_degree[neighbor] == 0:
                 queue.append(neighbor)
 
-    end_node = max(earliest_finish, key=lambda n: earliest_finish[n] + tasks[n])
-    total_duration = earliest_finish[end_node] + tasks[end_node]
+    end_node = max(tasks, key=lambda n: earliest_start[n] + tasks[n])
+    total_duration = earliest_start[end_node] + tasks[end_node]
 
     path = []
     current = end_node
@@ -712,27 +702,26 @@ def hparam_sweep_pipeline(
     learning_rates: List[float] = [0.01, 0.05, 0.1],
     max_depths: List[int] = [4, 6, 8],
 ):
-    ingest_task = dsl.ContainerOp(
-        name="ingest",
-        image="myregistry/ingest:latest",
-    )
+    # ingest y train_model: componentes de la seccion anterior.
+    # evaluate_model (devuelve el AUC como float) y register_best_model: componentes tuyos.
+    ingest_task = ingest()
 
     # Fan-out: crea N combinaciones
     with dsl.ParallelFor(learning_rates) as lr:
         with dsl.ParallelFor(max_depths) as depth:
             train_task = train_model(
-                train_data=ingest_task.output,
-                val_data=ingest_task.output,
+                train_data=ingest_task.outputs["train_data"],
+                val_data=ingest_task.outputs["val_data"],
                 learning_rate=lr,
                 n_estimators=depth * 50,
             )
 
             evaluate_task = evaluate_model(
                 model=train_task.outputs["model"],
-                test_data=ingest_task.outputs["test"],
+                test_data=ingest_task.outputs["val_data"],
             )
 
-            with dsl.Condition(evaluate_task.outputs["metrics"] &gt;= 0.80):
+            with dsl.Condition(evaluate_task.output &gt;= 0.80):
                 register_task = register_best_model(model=train_task.outputs["model"])</code></pre>
 <p>Aquí <code>dsl.ParallelFor</code> genera dinámicamente $|L| \times |D|$ tareas. Con 3 LR × 3 depths = 9 tareas en paralelo. Si cada una tarda 20min y tenés 10 nodos K8s, el sweep completo baja de 3h a 20min. La matemática del speedup es $\text{Speedup} = \frac{T_{serial}}{T_{parallel}} = \frac{N \cdot t_{task}}{t_{task}} = N$ en el caso ideal (perfecto paralelismo sin overhead).</p>
 <p><strong>Caso 2: Backfill controlado en Airflow</strong></p>
@@ -744,17 +733,18 @@ airflow dags backfill \
     daily_ml_training</code></pre>
 <p>El <code>--reset-dagruns</code> limpia los runs fallidos previos; sin esto, Airflow los salta y tu backfill queda incompleto sin avisarte. Si tu DAG tiene <code>max_active_runs=1</code>, Airflow serializa los runs del backfill para no saturar la infra.</p>
 <p><strong>Caso 3: Sensor para esperar datos upstream</strong></p>
-<pre><code class="language-python">from airflow.sensors.filesystem import FileSensor
+<pre><code class="language-python">from airflow.providers.sftp.sensors.sftp import SFTPSensor
 
-wait_for_data = FileSensor(
+wait_for_data = SFTPSensor(
     task_id="wait_for_partner_feed",
-    filepath="/data/partner/{{ ds }}/feed_*.parquet",
-    fs_conn_id="partner_sftp",
+    path="/data/partner/{{ ds }}",
+    file_pattern="feed_*.parquet",
+    sftp_conn_id="partner_sftp",
     poke_interval=300,  # chequea cada 5min
     timeout=3600 * 4,  # falla si no aparece en 4h
     mode="reschedule",  # libera el worker slot mientras espera
 )</code></pre>
-<p>Usa <code>mode="reschedule"</code> siempre, no <code>mode="poke"</code>. En modo poke, el worker queda ocupado todo el tiempo del sensor; en reschedule, el worker se libera y el scheduler re-evalúa después. Si tenés 50 sensores con poke, te quedas sin workers rápido.</p>
+<p>Usa <code>mode="reschedule"</code> casi siempre, no <code>mode="poke"</code> (poke solo si esperas segundos). En modo poke, el worker queda ocupado todo el tiempo del sensor; en reschedule, el worker se libera y el scheduler re-evalúa después. Si tenés 50 sensores con poke, te quedas sin workers rápido.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <p><strong>Problema 1: DAG no aparece en la UI</strong></p>
 <p>Detección: revisas la UI y no ves tu DAG. La causa típica es un <strong>error de sintaxis en el archivo del DAG</strong> que hace fallar el parseo silenciosamente.</p>
@@ -762,7 +752,7 @@ wait_for_data = FileSensor(
 airflow dags list | grep daily_ml_training  # si vacio, hay problema de parsing
 
 # Ver el error exacto
-airflow dags report  # muestra errores de parsing en los ultimos runs</code></pre>
+airflow dags list-import-errors  # muestra los errores de parsing de los archivos de DAG</code></pre>
 <p>Soluciones:</p>
 <ol>
   <li>Corré <code>python /opt/airflow/dags/ml_training_dag.py</code> directamente. Si hay error de sintaxis, lo ves al toque.</li>
@@ -771,25 +761,28 @@ airflow dags report  # muestra errores de parsing en los ultimos runs</code></pr
 </ol>
 <p><strong>Problema 2: Tareas zombies</strong></p>
 <p>Una tarea zombie es aquella que el scheduler cree que está corriendo pero el proceso real murió (OOM kill, node failure). El scheduler espera su heartbeat hasta el <code>scheduler_zombie_task_threshold</code> (default 300s).</p>
-<pre><code class="language-python"># Encuentra zombies activos
-from airflow.models import TaskInstance
-from airflow.utils.state import State
+<pre><code class="language-python"># Encuentra zombies: TaskInstances en RUNNING cuyo job no hace heartbeat
+from datetime import timedelta
+
 from airflow import settings
+from airflow.jobs.job import Job   # Airflow 2.6+ (antes: airflow.jobs.base_job.BaseJob)
+from airflow.models import TaskInstance
+from airflow.utils import timezone
+from airflow.utils.state import State
 
 session = settings.Session()
+limite = timezone.utcnow() - timedelta(seconds=300)   # = scheduler_zombie_task_threshold
 zombies = (
     session.query(TaskInstance)
-    .filter(TaskInstance.state == State.SCHEDULED)
-    .filter(TaskInstance.job_id.isnot(None))
+    .join(Job, TaskInstance.job_id == Job.id)
+    .filter(TaskInstance.state == State.RUNNING)
+    .filter(Job.latest_heartbeat &lt; limite)
     .all()
 )
 
-# Si un TI esta en SCHEDULED con job_id pero el job no existe en la DB -&gt; zombie
 for ti in zombies:
-    job_exists = session.query(Job).filter(Job.id == ti.job_id).first() is not None
-    if not job_exists:
-        logger.error(f"Zombie detectado: {ti.dag_id}.{ti.task_id} run={ti.run_id}")</code></pre>
-<p>Solución: configurá <code>scheduler_zombie_task_threshold</code> bajo (60-120s) y activá <code>scheduler_health_check_threshold</code>. En producción real, un zombie es síntoma de OOM, así que revisá también los logs de Kubernetes (<code>kubectl logs &lt;pod> --previous</code>).</p>
+    print(f"Zombie detectado: {ti.dag_id}.{ti.task_id} run={ti.run_id}")</code></pre>
+<p>Solución: ajustá <code>scheduler_zombie_task_threshold</code> a tu heartbeat (bajarlo demasiado genera falsos positivos) y arreglá la causa de fondo. En producción real, un zombie es síntoma de OOM, así que revisá también los logs de Kubernetes (<code>kubectl logs &lt;pod> --previous</code>).</p>
 <p><strong>Problema 3: Backpressure no funciona y se acumulan runs</strong></p>
 <p>Si <code>max_active_runs=1</code> pero ves 5 runs simultáneos, casi siempre es porque <strong>una tarea externa está llamando a la API de Airflow</strong> (<code>TriggerDagRunOperator</code> mal configurado) y saltándose el control.</p>
 <pre><code class="language-bash"># Diagnostico
@@ -820,7 +813,7 @@ def process_chunk(chunk: dict):
 
 chunks = get_chunks()
 processed = process_chunk.expand(chunk=chunks)</code></pre>
-<p>Trade-off: Dynamic Task Mapping te da escalabilidad (10k+ tasks) pero requiere Airflow 2.3+ y complica el debugging (los task_ids se generan dinámicamente como <code>process_chunk__chunk_0</code>, <code>process_chunk__chunk_1</code>, etc.).</p>
+<p>Trade-off: Dynamic Task Mapping te da escalabilidad (por defecto hasta 1024 instancias por task; sube <code>max_map_length</code> si necesitas más) pero requiere Airflow 2.3+ y complica el debugging (hay un único <code>task_id</code> con una instancia por <code>map_index</code>: <code>process_chunk [0]</code>, <code>process_chunk [1]</code>, etc.).</p>
 <p><strong>Optimizacion 2: Pools para limitar concurrencia en recursos compartidos</strong></p>
 <p>Si 50 tasks golpean el mismo Postgres simultáneamente, te quedás sin conexiones. Los pools limitan cuántas tasks de un tipo corren en paralelo:</p>
 <pre><code class="language-bash"># Definir pool via CLI
@@ -849,7 +842,7 @@ extract = PythonOperator(
   <li>¿Los secrets vienen de un secrets backend (Vault, AWS SM), no de variables de Airflow?</li>
   <li>¿Tienes un DAG de "health check" que verifica que los sensors externos responden?</li>
 </ol>
-<p>Mañana seguimos con algo que va directo al corazón de esto: cómo diseñar el <strong>feature store</strong> que alimenta estos pipelines sin que se vuelva un cementerio de datos sucios. Eso sí o sí lo tenemos que desmontar bien.</p>
+<p>Mañana seguimos con algo que va directo al corazón de esto: <strong>CI/CD para ML</strong>, o cómo automatizar los tests, la validación de modelos y el despliegue de estos pipelines sin que cada release sea una apuesta.</p>
 <p>Pilas con esos DAGs. Que no haya fiesta cuando se caigan en producción. 🔥</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">

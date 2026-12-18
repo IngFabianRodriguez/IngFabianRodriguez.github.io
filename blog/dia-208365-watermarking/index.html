@@ -124,7 +124,7 @@ nav {
   <article class="article-body">
 <h2>Introduccion: cuando tu modelo escupe 100.000 imagenes y nadie sabe cuales son tuyas</h2>
 <p>Te cuento la escena real. Un proveedor de e-commerce me llama porque su equipo legal encontró 14.000 imagenes "generadas por IA" circulando en Pinterest que son, literalmente, output de su Stable Diffusion fine-tuneado con 8 meses de curation interna. No tienen como probarlo. Los logs son efímeros, el checkpoint no es prueba, y demandar a un creador individual en Vietnam o India cuesta mas que el daño economico en si.</p>
-<p>Ahi entra el <strong>watermarking</strong>. No el logo gigante que un diseñador pega en Figma. El otro. El invisible. El que sobrevive a JPEG al 75%, a un resize 0.5x, y a un screenshot por WhatsApp. Si vos estas generando imagenes en produccion — Stable Diffusion, DALL-E, SDXL, Flux, Midjourney via API, lo que sea — y no tienes una capa de provenance invisible, el problema no es si te van a copiar. Es cuando.</p>
+<p>Ahi entra el <strong>watermarking</strong>. No el logo gigante que un diseñador pega en Figma. El otro. El invisible. El que sobrevive a JPEG moderado y a ruido leve (resize y crop son los ataques que mas lo danan: por eso hay que medirlo). Si vos estas generando imagenes en produccion — Stable Diffusion, DALL-E, SDXL, Flux, Midjourney via API, lo que sea — y no tienes una capa de provenance invisible, el problema no es si te van a copiar. Es cuando.</p>
 <p>Este articulo es sobre el stack que de verdad se usa en produccion cuando el watermark tiene que ser <strong>invisible, robusto y recuperable</strong> sin metadatos. Y si, hoy toca meterle las manos a la matematica, porque la libreria que vamos a desarmar vive en el dominio de la frecuencia, no en el pixel.</p>
 <h2>1. Que es Watermarking? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana: el billete con hilo de seguridad</h3>
@@ -149,7 +149,7 @@ nav {
 </tr>
 <tr>
   <td>Sobrevive corte y doblez</td>
-  <td>Sobrevive resize, JPEG, crop parcial</td>
+  <td>Sobrevive JPEG moderado y ruido leve; resize y crop son su punto debil</td>
 </tr>
 <tr>
   <td>Necesita luz UV / trasluz</td>
@@ -157,7 +157,7 @@ nav {
 </tr>
 <tr>
   <td>Imposible de clonar sin fabricacion</td>
-  <td>Imposible de remover sin destruir la imagen</td>
+  <td>Dificil de remover sin degradar la imagen (con un ataque dirigido, no imposible)</td>
 </tr>
 </tbody>
 </table>
@@ -172,9 +172,9 @@ $$X_{u,v} = \sum_{i=0}^{N-1}\sum_{j=0}^{N-1} x_{i,j} \, C(u) \, C(v) \, \cos\lef
   <li>$X_{u,v}$: coeficiente en la "frecuencia" $(u,v)$ (espectro).</li>
   <li>$u=0, v=0$: componente DC — el brillo promedio del bloque.</li>
   <li>$u,v$ grandes: componente AC de alta frecuencia — los detalles finos, el ruido, las texturas.</li>
-  <li>Los coeficentes de <strong>frecuencia media</strong> (zona intermedia del bloque $8 \times 8$) son los interesantes: suficientemente altos para sobrevivir una compresion JPEG agresiva, suficientemente bajos para que el ojo no los note cuando los modificas.</li>
+  <li>Los coeficientes de <strong>frecuencia media</strong> (zona intermedia del bloque: $8 \times 8$ en JPEG, $4 \times 4$ por defecto en <code>imwatermark</code>) son los interesantes: suficientemente altos para sobrevivir una compresion JPEG agresiva, suficientemente bajos para que el ojo no los note cuando los modificas.</li>
 </ul>
-<p>Para incrustar un bit $b \in \{0, 1\}$ en un coeficiente seguimos la regla spread-spectrum:</p>
+<p>Como modelo conceptual, la regla clasica spread-spectrum para incrustar un bit $b \in \{0, 1\}$ en un coeficiente es la siguiente (<code>imwatermark</code> implementa una variante mas simple, sin clave secreta: la describo en la seccion 2):</p>
 $$X'_{u,v} = X_{u,v} + \alpha \cdot (-1)^{b} \cdot w_{u,v} \cdot S_{c}$$
 <p>Donde:</p>
 <ul>
@@ -185,11 +185,11 @@ $$X'_{u,v} = X_{u,v} + \alpha \cdot (-1)^{b} \cdot w_{u,v} \cdot S_{c}$$
 </ul>
 <p>Para <strong>recuperar</strong> la marca en el decoder computamos la correlacion entre los coeficientes extraidos y la secuencia pseudoaleatoria:</p>
 $$\rho = \sum_{u,v} X^{*}_{u,v} \cdot w_{u,v} \cdot S_c$$
-<p>El signo de $\rho$ (o su distancia a cero si la magnitud esta normalizada) determina el bit. Si $\rho > 0$: el bit extraido es 1. Si $\rho < 0$: el bit extraido es 0.</p>
+<p>El signo de $\rho$ (o su distancia a cero si la magnitud esta normalizada) determina el bit. Como el embedding usa $(-1)^b$: si $\rho > 0$, el bit extraido es 0. Si $\rho < 0$, el bit extraido es 1.</p>
 <p>El truco matematico importante: la DCT es una <strong>transformacion ortonormal</strong>. Eso significa que la correlacion $\rho$ en el dominio de la frecuencia equivale a una correlacion en el dominio del pixel pero con la ventaja de que puedes <strong>ignorar las frecuencias donde el ruido JPEG no llega</strong>. Eso es robustez por construccion.</p>
 <p><code>imwatermark</code> no usa solo DCT. Su metodo estrella <code>dwtDct</code> encadena Discrete Wavelet Transform + DCT. La DWT descompone la imagen en cuatro sub-bandas $\{LL, LH, HL, HH\}$ usando el wavelet de Haar:</p>
 $$L[n] = \frac{1}{\sqrt{2}}(x[2n] + x[2n+1]), \quad H[n] = \frac{1}{\sqrt{2}}(x[2n] - x[2n+1])$$
-<p>La marca se incrusta en las sub-bandas de detalle ($LH, HL$), nunca en la aproximacion ($LL$), porque modificar $LL$ es modificar el brillo promedio — visible al ojo. Las sub-bandas de detalle tienen energia alta donde hay bordes, y ojo humano es relativamente insensible a perturbaciones pequenas en regiones de alta varianza.</p>
+<p>Ojo con un detalle: en el esquema conceptual de la literatura la marca puede ir en las sub-bandas de detalle ($LH, HL$), donde el ojo es menos sensible pero JPEG descarta mas energia. <code>imwatermark</code> (<code>dwtDct</code>) hace lo contrario: embebe en la sub-banda de aproximacion $LL$ (que concentra la baja frecuencia y sobrevive mejor a la compresion), sobre bloques DCT de $4 \times 4$ de esa banda, y por defecto solo en los canales de crominancia, asi que el brillo (Y) queda intacto. No hay clave secreta: el payload se codifica comparando coeficientes de frecuencia media y se repite en muchos bloques (voto mayoritario al decodificar).</p>
 <h2>2. Como <code>imwatermark</code> resuelve esto por vos</h2>
 <p>El flujo interno de <code>imwatermark</code> cuando llamas a <code>encoder.encode(bgr, 'dwtDct')</code>:</p>
 <pre><code class="language-text">PIL/cv2 BGR ndarray
@@ -199,28 +199,28 @@ $$L[n] = \frac{1}{\sqrt{2}}(x[2n] + x[2n+1]), \quad H[n] = \frac{1}{\sqrt{2}}(x[
     │
     ▼
 [2] DWT (Haar) por canal → {LL, LH, HL, HH} en escala
-    │                       └─ LH, HL son el "hilo de seguridad"
+    │                       └─ LL es donde se embebe (dwtDct)
     ▼
-[3] DCT-II 4x4 sobre cada sub-banda de detalle
+[3] DCT-II por bloques de 4x4 sobre la banda LL
     │
     ▼
-[4] Embedding: X' = X + α·(-1)^b · w   (con w seeded por la clave)
+[4] Embedding: ajusta coeficientes de frecuencia media para codificar el bit
     │           └─ scales=[Y, U, V]: controla fuerza por canal
     │           └─ default scales=[0, 36, 36] → luminosidad intacta
     ▼
-[5] DCT-II inversa sobre cada sub-banda
+[5] DCT-II inversa sobre cada bloque
     │
     ▼
 [6] DWT inversa → imagen reconstruida
     │
     ▼
 [7] YCrCb → BGR, uint8 clip, retorna ndarray</code></pre>
-<p>El decoder espeja ese grafo sin la fase de embedding: extrae coeficientes, computa la correlacion con el mismo patron pseudoaleatorio, y vota bit por bit. Si el patron y los <code>scales</code> matchean, recuperamos la cadena original con BER (Bit Error Rate) tipicamente debajo del 5% post-JPEG al 75%.</p>
+<p>El decoder espeja ese grafo sin la fase de embedding: extrae coeficientes, compara los de frecuencia media por bloque y vota bit por bit sobre las repeticiones. Si el algoritmo, los canales activos en <code>scales</code> y el <code>block</code> matchean, recuperamos la cadena original con un BER (Bit Error Rate) bajo tras JPEG moderado (el valor exacto depende de la imagen: mide el tuyo).</p>
 <p>Hay tres metodos disponibles:</p>
 <ul>
-  <li><strong><code>dwtDct</code></strong> (default, ~70-350ms en GPU, 1-2s en CPU): DWT + DCT puro. Veloz, robusto a JPEG/resize. Es lo que el 90% de casos necesita.</li>
-  <li><strong><code>dwtDctSvd</code></strong> (~3x mas lento): anade SVD sobre los coeficientes DCT. Mas robusto a crop parciales y ataques geometricos.</li>
-  <li><strong><code>rivaGan</code></strong> (red neuronal basada en atencion, ~10x mas lento): encoder/decoder entrenados como red adversaria. Robusto a screen-recording y crop extremo, pero requiere cargar modelos ONNX y solo soporta exactamente 32 bits por imagen.</li>
+  <li><strong><code>dwtDct</code></strong> (default, del orden de cientos de ms por imagen en CPU; la libreria no usa GPU): DWT + DCT puro. Veloz y robusto a JPEG moderado. Suficiente para la mayoria de casos.</li>
+  <li><strong><code>dwtDctSvd</code></strong> (mas lento): anade SVD sobre los coeficientes DCT. Mas robusto que <code>dwtDct</code> a recompresion y ruido; los ataques geometricos (crop, resize) siguen siendo su punto debil.</li>
+  <li><strong><code>rivaGan</code></strong> (red neuronal basada en atencion, bastante mas lento): encoder/decoder entrenados como red adversaria. El mas robusto de los tres a ataques geometricos y recompresion, pero requiere cargar modelos ONNX y solo soporta exactamente 32 bits por imagen.</li>
 </ul>
 <h2>3. <code>imwatermark</code>: Uso Directo y Casos de Control Fino</h2>
 <p>El caso "hello world" antes de cualquier abstraccion. Imagen minima <strong>256x256</strong> en BGR (numpy uint8):</p>
@@ -232,14 +232,14 @@ bgr = cv2.imread("generada_por_nuestro_sd.png")  # ndarray uint8, shape (H, W, 3
 
 encoder = WatermarkEncoder()
 wm = "model:flux-dev-2026-q1;build:42a7"
-encoder.set_watermark("bytes", wm.encode("utf-8"))  # 41 chars * 8 = 328 bits
+encoder.set_watermark("bytes", wm.encode("utf-8"))  # 33 chars * 8 = 264 bits
 bgr_wm = encoder.encode(bgr, "dwtDct")
 
 cv2.imwrite("generada_marcada.png", bgr_wm)
-print(f"bits incrustados: {encoder.get_length()}")  # 328</code></pre>
+print(f"bits incrustados: {encoder.get_length()}")  # 264</code></pre>
 <pre><code class="language-python"># --- Decoding ---
 bgr_wm = cv2.imread("generada_marcada.png")
-decoder = WatermarkDecoder("bytes", 328)
+decoder = WatermarkDecoder("bytes", 264)
 recovered = decoder.decode(bgr_wm, "dwtDct")
 print(recovered.decode("utf-8"))
 # -&gt; "model:flux-dev-2026-q1;build:42a7"</code></pre>
@@ -252,7 +252,7 @@ strong = encoder.encode(bgr, "dwtDct", scales=[0, 50, 50], block=4)
 
 # Marca balanceada, default de la libreria
 balanced = encoder.encode(bgr, "dwtDct", scales=[0, 36, 36], block=4)</code></pre>
-<p>Cuidado: el decoder tiene que usar <strong>exactamente los mismos parametros</strong> que el encoder. Si encolo una imagen con <code>scales=[0, 36, 36]</code> y la decodifico con <code>scales=[0, 50, 50]</code>, el BER se dispara aunque la imagen sea la misma. Lo vemos en el debugger mas adelante.</p>
+<p>Cuidado: el decoder tiene que usar <strong>exactamente los mismos parametros</strong> que el encoder. Si codifico una imagen con <code>scales=[0, 36, 36]</code> y la decodifico leyendo otros canales (por ejemplo <code>scales=[36, 0, 0]</code>) o con otro <code>block</code>, el BER se dispara aunque la imagen sea la misma (al decodificar importa sobre todo que canales estan activos y el tamano de bloque, mas que el valor exacto de la fuerza). Lo vemos en el debugger mas adelante.</p>
 <h2>4. Implementacion Production-Ready: <code>MarcaService</code></h2>
 <p>Un script suelto no sirve en produccion. Necesitas un wrapper con tipos, errores explicitos, y utilidades de verificacion. Te dejo una arquitectura minima que copy-paste y extiendes. La dividi en archivos atomicos, cada uno con una sola responsabilidad — SRP de los manuales, no opinion.</p>
 <h3>4.1 Tipos y protocolos</h3>
@@ -266,8 +266,8 @@ from typing import Literal, Protocol
 
 
 class Algorithm(str, Enum):
-    DWT_DCT = "dwtDct"          # default, 70-350ms GPU
-    DWT_DCT_SVD = "dwtDctSvd"   # robusto a crop geometricos
+    DWT_DCT = "dwtDct"          # default, solo CPU
+    DWT_DCT_SVD = "dwtDctSvd"   # mas robusto a recompresion
     RIVAGAN = "rivaGan"         # DL-based, 32 bits exactos
 
 
@@ -422,7 +422,8 @@ def psnr(original: np.ndarray, modified: np.ndarray) -&gt; float:
 def snr(original: np.ndarray, modified: np.ndarray) -&gt; float:
     """Signal-to-Noise Ratio, mas legible que PSNR para debugging humano."""
     signal = float(np.mean(original.astype(np.float64) ** 2))
-    noise = float(np.mean((original - modified).astype(np.float64) ** 2))
+    # castear ANTES de restar: en uint8 la resta da la vuelta (10 - 20 = 246)
+    noise = float(np.mean((original.astype(np.float64) - modified.astype(np.float64)) ** 2))
     if noise == 0:
         return float("inf")
     return 10.0 * np.log10(signal / noise)</code></pre>
@@ -455,7 +456,7 @@ for img_path in outputs_dir.glob("*.png"):
 
     marked = embed(bgr, payload, spec)
     cv2.imwrite(str(img_path), marked)</code></pre>
-<p>Para una imagen 1024x1024, <code>embed()</code> tarda ~250ms en CPU, ~40ms en GPU. En un batch de 5.000 imagenes son ~3.3 minutos GPU o ~21 minutos CPU. Registra siempre el <code>scales</code> que usaste en metadata externa (DB, manifest). Si no, en seis meses cuando cambies el default nadie va a poder verificar imagenes viejas.</p>
+<p>Para una imagen 1024x1024, <code>embed()</code> tarda del orden de ~250ms en CPU (orden de magnitud: mide el tuyo; no hay camino GPU). En un batch de 5.000 imagenes son ~21 minutos en un solo proceso, y se paraleliza por proceso. Registra siempre el <code>scales</code> que usaste en metadata externa (DB, manifest). Si no, en seis meses cuando cambies el default nadie va a poder verificar imagenes viejas.</p>
 <h3>Caso B: detectar si una imagen sospechosa viene de tu modelo</h3>
 <pre><code class="language-python">import cv2
 
@@ -514,22 +515,22 @@ for scales in [(0, 18, 18), (0, 36, 36), (0, 50, 50)]:
         rec = extract(img, N_BITS, spec)
         ber = bit_error_rate(PAYLOAD, rec)
         print(f"  {label:8s} BER={ber:.4f}")</code></pre>
-<p>Output esperado en una imagen foto real 1024x1024:</p>
+<p>Output ilustrativo (orden de magnitud; los valores exactos dependen de la imagen, corre el script sobre las tuyas). Fijate en la fila <code>half</code>: tras un resize sin realinear, la cuadricula de bloques se desalinea y la marca se pierde:</p>
 <pre><code class="language-text">scales=(0, 18, 18)  PSNR=52.30 dB
   original  BER=0.0000
   jpg90     BER=0.0203
   jpg75     BER=0.0892
-  half      BER=0.0000
+  half      BER~0.5 (marca perdida)
 scales=(0, 36, 36)  PSNR=46.15 dB
   original  BER=0.0000
   jpg90     BER=0.0000
   jpg75     BER=0.0215
-  half      BER=0.0000
+  half      BER~0.5 (marca perdida)
 scales=(0, 50, 50)  PSNR=42.08 dB
   original  BER=0.0000
   jpg90     BER=0.0000
   jpg75     BER=0.0042
-  half      BER=0.0000</code></pre>
+  half      BER~0.5 (marca perdida)</code></pre>
 <p>PSNR entre 40-50 dB es <strong>invisible</strong> para el ojo humano (umbral tipico ~30 dB para "notar algo"). La escala 36 es el sweet spot: imperceptible y robusta hasta JPEG 75. Mas alla solo sirve si tu pipeline downstream recomprime agresivamente.</p>
 <h2>6. Debugging: cuando todo se va a la mierda</h2>
 <h3>Problema 1: "Decoder returns garbage" despues de un flujo de compresion</h3>
@@ -543,16 +544,15 @@ spec = WatermarkSpec(algorithm=Algorithm.DWT_DCT, scales=(0, 36, 36), block=4)
 img = cv2.imread("/tmp/base.png")
 marked = embed(img, b"secret_payload_42", spec)
 
-# Caso A:encoder con scales (0, 36, 36), decoder con el default
-# (que en el codigo viejo era scales=[0,32,32])
+# Caso A: encoder con scales (0, 36, 36), decoder leyendo otros canales (36, 0, 0)
 wrong_spec = WatermarkSpec(
     algorithm=Algorithm.DWT_DCT,
-    scales=(0, 32, 32),  # &lt;- mismatch, BER se dispara
+    scales=(36, 0, 0),  # &lt;- mismatch (otros canales), BER se dispara
     block=4,
 )
 recovered = extract(marked, 136, wrong_spec)
 print(f"BER con scales mismatch: {bit_error_rate(b'secret_payload_42', recovered):.4f}")
-# -&gt; 0.4926
+# -&gt; ~0.5 (azar)
 
 # Caso B: el mas comun — encoder scales correctos, decoder scales correctos,
 # pero la imagen paso por un re-encode JPEG al 60%
@@ -560,17 +560,17 @@ _, buf = cv2.imencode(".jpg", marked, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
 jpg60 = cv2.imdecode(buf, cv2.IMREAD_COLOR)
 recovered = extract(jpg60, 136, spec)
 print(f"BER post-JPEG60: {bit_error_rate(b'secret_payload_42', recovered):.4f}")
-# -&gt; 0.3107  -&gt; BER &gt; 0.10, consideramos la marca irrecuperable</code></pre>
-<p><strong>Deteccion numerica</strong>: BER > 0.10 en el decoder es senal casi segura de (a) params mismatched, (b) compresion agresiva que supero el umbral, o (c) crop geometrico fuera del region central donde vive la sub-banda LH.</p>
+# -&gt; tipicamente muy por encima de 0.10 (depende de la imagen: mide la tuya) -&gt; marca irrecuperable</code></pre>
+<p><strong>Deteccion numerica</strong>: BER > 0.10 en el decoder es senal casi segura de (a) params mismatched, (b) compresion agresiva que supero el umbral, o (c) crop o resize que desalinea la cuadricula de bloques sobre la que se embebio.</p>
 <p><strong>Soluciones reales</strong>:</p>
 <ol>
   <li>Persistir <code>WatermarkSpec</code> completo (incluido <code>scales</code> y <code>block</code>) en metadata paralela a la imagen. Versionarlo por build.</li>
   <li>Si tu pipeline produce JPEG, <strong>no recomprimir por debajo de calidad 85</strong>. Anade esto al contrato del pipeline.</li>
-  <li>Si necesitas robustez a JPEG agresivo, salta a <code>dwtDctSvd</code> (BER post-JPEG60 baja de 0.31 a ~0.08 en mis pruebas). El costo es 3x latencia.</li>
+  <li>Si necesitas robustez a JPEG agresivo, prueba <code>dwtDctSvd</code> (suele tolerar mejor la recompresion; mide el BER post-JPEG60 en tu set). El costo es mas latencia.</li>
 </ol>
 <h3>Problema 2: "el decoder truena con index out of range"</h3>
-<p><strong>Sintoma</strong>: stacktrace con <code>IndexError</code> o <code>cv2.error</code> al pasar imagenes pequenas (<code>< 256x256</code>).</p>
-<p><strong>Causa raiz</strong>: limite duro de la libreria. El header <code>pybind</code> registra un check interno.</p>
+<p><strong>Sintoma</strong>: stacktrace con <code>RuntimeError</code> (o un <code>IndexError</code> / <code>cv2.error</code> aguas abajo) al pasar imagenes pequenas (<code>< 256x256</code>).</p>
+<p><strong>Causa raiz</strong>: limite duro de la libreria: <code>imwatermark</code> exige que la imagen tenga al menos 256x256 pixeles de area y lanza <code>RuntimeError("image too small, should be larger than 256x256")</code>.</p>
 <p><strong>Deteccion numerica</strong> — agregar antes de pasar al engine:</p>
 <pre><code class="language-python">from marca.engine import _validate_bgr
 
@@ -596,17 +596,17 @@ encoder.set_watermark("bits", [1, 0, 1, 1, 0, 0, 1, 1] * 4)  # exactamente 32
 decoder = WatermarkDecoder("bits", n_bits)  # MISMOS 32</code></pre>
 <h3>Problema 4 (bonus): "BER perfecto pero el payload es el incorrecto"</h3>
 <p><strong>Sintoma</strong>: BER = 0.0 pero al hacer <code>recovered.decode("utf-8")</code> sale un reemplazo <code>\ufffd</code>.</p>
-<p><strong>Causa</strong>: empacaste <code>bytes</code> directamente sin verificar que sea UTF-8 valido, o un caracter multibyte se partio en una frontera de bloque de 8 bits.</p>
+<p><strong>Causa</strong>: empacaste <code>bytes</code> directamente sin verificar que sea UTF-8 valido, o truncaste el payload en medio de un caracter multibyte.</p>
 <p><strong>Solucion</strong>: usa siempre bytes UTF-8 de longitud multiplo de 1 byte (osea, cualquier cosa, pero <strong>no confundir caracteres con bytes</strong>). Si tu mensaje tiene "ñoño" es 6 bytes, no 4.</p>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>7.1 Embedding en crominancia unicamente — <code>scales=(0, 36, 36)</code></h3>
-<p><strong>Trade-off real</strong>: por defecto <code>imwatermark</code> mete los <code>scales</code> en U y V (crominancia Cb, Cr) y deja Y en 0. Esto explota una verdad perceptual: el ojo humano es 4-5 veces mas sensible a variaciones de luminancia (Y) que de crominancia (Cb/Cr). Modificar Y degrada calidad visible por el mismo BER que modificar U/V.</p>
+<p><strong>Trade-off real</strong>: por defecto <code>imwatermark</code> mete los <code>scales</code> en U y V (crominancia Cb, Cr) y deja Y en 0. Esto explota una verdad perceptual: el ojo humano es bastante mas sensible a variaciones de luminancia (Y) que de crominancia (Cb/Cr). Modificar Y degrada calidad visible por el mismo BER que modificar U/V.</p>
 <table>
 <thead>
 <tr>
   <th>Configuracion</th>
-  <th>PSNR tipico</th>
-  <th>BER post-JPEG75</th>
+  <th>PSNR (ilustrativo)</th>
+  <th>BER post-JPEG75 (ilustrativo)</th>
   <th>Visible al ojo?</th>
 </tr>
 </thead>
@@ -633,7 +633,7 @@ decoder = WatermarkDecoder("bits", n_bits)  # MISMOS 32</code></pre>
 </table>
 <p><strong>Regla</strong>: arranca con <code>(0, 36, 36)</code>. Solo sube a multi-canal si necesitas robustez a JPEG < 70% y estas dispuesto a aceptar banding en cielos y piel. No modificar Y casi nunca vale la pena.</p>
 <h3>7.2 Cache de encoders/decoders con TTL</h3>
-<p><code>imwatermark</code> reusa los modelos ONNX de <code>rivaGan</code> entre llamadas, pero los encoders DCT en CPU son livianos. El truco real para <strong>DWT_DCT en GPU</strong> es mantener un solo encoder global por proceso y reutilizarlo. En el <code>engine.py</code> de arriba el dict <code>_ENCODERS</code> ya hace esto. En produccion lo extiendes con TTL:</p>
+<p>Los encoders DCT de <code>imwatermark</code> corren en CPU y son livianos; lo que si cuesta es cargar los modelos ONNX de <code>rivaGan</code>, asi que ahi conviene mantener un solo encoder global por proceso y reutilizarlo. En el <code>engine.py</code> de arriba el dict <code>_ENCODERS</code> ya hace esto. En produccion lo extiendes con TTL:</p>
 <pre><code class="language-python">import time
 from threading import Lock
 
@@ -658,16 +658,16 @@ class TTLEncoderCache:
                 self._cache.pop(oldest, None)
                 self._ts.pop(oldest, None)
             return encoder</code></pre>
-<p>Ganancia en mis benchmarks: warm-up de 280ms a 35ms por imagen despues del primer hit (cuando el patron pseudoaleatorio se cachea). En un worker con muchas imagenes identicas en formato (mismo tamano, mismo <code>WatermarkSpec</code>), ahorra minutos por hora.</p>
+<p>Ganancia: para <code>dwtDct</code> es pequena (mide antes de complicarte); para <code>rivaGan</code> evita recargar el modelo en cada llamada, que es el costo dominante del primer hit.</p>
 <h2>8. Conclusion: por que esto te salva el pellejo en produccion</h2>
 <p>Resumen rapido para que te lo lleves al runbook:</p>
 <ul>
-  <li><strong>Watermarking invisible</strong> en el dominio de la frecuencia (DWT+DCT) sobrevive JPEG, resize y crop suave. El visible es para marketing, el invisible es para legal.</li>
-  <li><code>imwatermark</code> con <code>dwtDct</code> y <code>scales=(0, 36, 36)</code> es la combinacion default que sirve al 80% de pipelines de imagenes generadas.</li>
+  <li><strong>Watermarking invisible</strong> en el dominio de la frecuencia (DWT+DCT) sobrevive JPEG moderado y ruido leve; resize y crop lo degradan. El visible es para marketing, el invisible es para legal.</li>
+  <li><code>imwatermark</code> con <code>dwtDct</code> y <code>scales=(0, 36, 36)</code> es la combinacion por defecto y un buen punto de partida para pipelines de imagenes generadas.</li>
   <li>Persiste SIEMPRE el <code>WatermarkSpec</code> completo junto al artefacto (build id, scales, block). Si no, en 6 meses nadie puede verificar.</li>
   <li><code>scales</code> desbalanceados = BER de 0.5 aunque la imagen sea correcta. Encoders/decoders hablan el mismo idioma o no hablan.</li>
   <li>PSNR > 40 dB es invisible. PSNR < 35 dB muestra banding. Mide antes de cambiar defaults en produccion.</li>
-  <li>Crop agresivo central mata <code>dwtDct</code>. Si tu pipeline recorta agresivamente, salta a <code>dwtDctSvd</code> o <code>rivaGan</code>.</li>
+  <li>Crop agresivo central mata <code>dwtDct</code>. Si tu pipeline recorta agresivamente, salta a <code>rivaGan</code> o realinea la imagen antes de decodificar.</li>
 </ul>
 <pre><code class="language-python"># Mini-checklist antes de desplegar
 assert spec.algorithm is not Algorithm.RIVAGAN or _models_loaded
@@ -675,7 +675,7 @@ assert spec.scales[0] == 0, "no toques Y, vas a ver banding"
 assert all(s &gt;= 0 for s in spec.scales)
 assert spec.block in (2, 4, 8)
 assert len(payload) * 8 == N_BITS_PASSED_TO_DECODER</code></pre>
-<p>Y para cerrar: <strong>pilas con esto, parce.</strong> La batalla legal por imagenes IA en 2026 no la va a ganar quien tenga el mejor modelo, sino quien pueda probar el provenance. El watermark invisible es tu notario digital, y dejar el <code>imwatermark</code> por fuera del pipeline es firmar tus obras con lapiz y esperar que el juez te crea.</p>
+<p>Y para cerrar: <strong>pilas con esto, parce.</strong> La batalla legal por imagenes IA en 2026 no la va a ganar quien tenga el mejor modelo, sino quien pueda probar el provenance. El watermark invisible es tu notario digital, y dejar una capa de watermark por fuera del pipeline es firmar tus obras con lapiz y esperar que el juez te crea (y ojo: <code>imwatermark</code> no usa clave, asi que es una pista de procedencia, no una prueba criptografica).</p>
 <p>🪙</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">

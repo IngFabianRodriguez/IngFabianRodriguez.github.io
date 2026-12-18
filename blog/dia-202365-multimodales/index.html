@@ -123,7 +123,7 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: cuando el modelo aprendio a "ver"</h2>
-<p>Hace 4 anos integre un sistema de OCR + preguntas en espanol para una aseguradora. El pipeline tenia tres microservicios: deteccion de texto, normalizacion con spaCy y un clasificador BERT. Cuando salio el primer LLaVA en abril del 2023, mi primera reaccion fue cinismo: "otro demo de Twitter que en produccion se cae". Pero cuando lo medi en mi workload real, la latencia mediana cayo de 1.8s a 340ms y el accuracy de los campos extraidos subio del 78% al 91%. No fue magia. Fue una decision de arquitectura: dejaron de pegar embeddings con cinta y empezaron a entrenar vision-lenguaje en serio, dentro del mismo modelo.</p>
+<p>Hace 4 anos integre un sistema de OCR + preguntas en espanol para una aseguradora. El pipeline tenia tres microservicios: deteccion de texto, normalizacion con spaCy y un clasificador BERT. Cuando salio el primer LLaVA en abril del 2023, mi primera reaccion fue cinismo: "otro demo de Twitter que en produccion se cae". Pero cuando lo probe en mi workload, el cambio fue de orden de magnitud (cifras ilustrativas, no un benchmark publicado: mide en tu caso): la latencia mediana bajo de ~1.8 s a una fraccion de segundo y el accuracy de los campos extraidos subio de ~78% a ~91%. No fue magia. Fue una decision de arquitectura: dejaron de pegar embeddings con cinta y empezaron a entrenar vision-lenguaje en serio, dentro del mismo modelo.</p>
 <p>El dolor real es ese: cada vez que un cliente te pasa un PDF con una tabla, una foto, un sello y un texto manuscrito, el pipeline tradicional rompe en algun borde. Los multimodales no son la solucion magica, pero son la primera arquitectura que entiende la imagen como entrada y como contexto simultaneamente, sin obligarte a hackear un puente fragil entre servicios.</p>
 <p>Por que te deberia morder: porque Hugging Face ya expone <code>LlavaForConditionalGeneration</code> listo para <code>from_pretrained</code>, y el costo de entrada ya no es de investigacion — es de ingenieria bien hecha.</p>
 <h2>1. Que es un multimodal? (Y por que deberia importarte)</h2>
@@ -151,7 +151,7 @@ $$\text{Attention}(Q, K, V) = \text{softmax}\!\left(\frac{Q K^\top}{\sqrt{d_k}}\
 <p>Clave: como $X_{\text{input}}$ contiene tokens visuales reales en el mismo embedding space que los tokens de texto, cada palabra atendera a las regiones de la imagen que le sean relevantes. Esta es la diferencia con concatenar embeddings "pegados con cinta" — los pesos de atencion se entrenan en vision-lenguaje, no en texto solo.</p>
 <p>El objetivo de entrenamiento ignora la loss en los tokens de imagen:</p>
 $$\mathcal{L} = -\sum_{m=1}^{M} \log P(y_m \mid y_{&lt;m}, Z; \theta)$$
-<p>Solo se calcula cross-entropy sobre los tokens de texto generados. Esto evita que el modelo "aprenda a dibujar" y lo enfoca en alinear vision-lenguaje — los parametros $\theta$ del LLM y del ViT no se mueven inicialmetne; solo el proyector $W_P$ recibe gradiente.</p>
+<p>Solo se calcula cross-entropy sobre los tokens de texto generados. Esto evita que el modelo "aprenda a dibujar" y lo enfoca en alinear vision-lenguaje — los parametros $\theta$ del LLM y del ViT no se mueven inicialmente; solo el proyector $W_P$ recibe gradiente.</p>
 <h2>2. Como <code>LlavaForConditionalGeneration</code> resuelve esto por vos</h2>
 <p><code>LlavaForConditionalGeneration</code> no es magia negra: es la union limpia de tres piezas preentrenadas en una sola clase.</p>
 <pre><code class="language-text">+----------------+       +-----------------+       +-------------------+
@@ -166,9 +166,10 @@ $$\mathcal{L} = -\sum_{m=1}^{M} \log P(y_m \mid y_{&lt;m}, Z; \theta)$$
                                  |
                                  v
                          Full causal attention
-                         (text attends image,
-                          image attends nothing)</code></pre>
-<p>El codificador de vision queda congelado durante el alignment pretraining; solo el proyector (y opcionalmente el LLM con LoRA) recibe gradientes. Esto reduce los parametros entrenables a $\approx 6\text{M}$ en lugar de los $7\text{B}$ totales — un entrenamiento barato en una sola A100.</p>
+                         (cada token atiende solo a los
+                          anteriores: el texto ve la imagen,
+                          la imagen no ve el texto)</code></pre>
+<p>El codificador de vision queda congelado durante el alignment pretraining; solo el proyector (y opcionalmente el LLM con LoRA) recibe gradientes. Esto reduce los parametros entrenables a $\approx 21\text{M}$ (MLP de dos capas $1024 \to 4096 \to 4096$) en lugar de los $\approx 7\text{B}$ totales — un entrenamiento barato frente a entrenar el modelo completo.</p>
 <p><code>LlavaProcessor</code> envuelve tres objetos: <code>image_processor</code> (resize + normalizacion de CLIP), <code>tokenizer</code> (SentencePiece del LLM) y un <code>chat_template</code> que sabe donde inyectar el <code>&lt;image></code> token. Por eso nunca tienes que construir a mano la concatenacion $X_{\text{input}}$ — el processor lo hace, en una sola llamada.</p>
 <h2>3. <code>LlavaForConditionalGeneration</code>: Uso Directo y Casos de Control Fino</h2>
 <p>Caso directo, listo para correr:</p>
@@ -226,9 +227,9 @@ print(processor.decode(generated_ids, skip_special_tokens=True))</code></pre>
 #   input_ids:       (1, 576 + len(texto))
 #   attention_mask:  mismo shape que input_ids
 print(inputs["pixel_values"].shape, inputs["input_ids"].shape)
-# Salida esperada: torch.Size([1, 3, 336, 336]) torch.Size([1, 591])
-# 576 image tokens + 15 text tokens del prompt</code></pre>
-<p>Esa inspeccion te salva cuando un cliente reporta "el modelo ignora mi imagen" — el 80% de las veces el processor recibio RGBA en lugar de RGB, o un PDF que PIL no abrio, o el template omitio <code>{"type":"image"}</code>.</p>
+# Salida esperada: torch.Size([1, 3, 336, 336]) torch.Size([1, 576 + n])
+# 576 image tokens + n tokens de texto y de template (decenas de tokens con un prompt corto)</code></pre>
+<p>Esa inspeccion te salva cuando un cliente reporta "el modelo ignora mi imagen" — la mayoria de las veces el processor recibio RGBA en lugar de RGB, o un PDF que PIL no abrio, o el template omitio <code>{"type":"image"}</code>.</p>
 <h2>4. Implementacion Production-Ready: <code>LlavaInferenceEngine</code></h2>
 <p>Lo que sigue es lo que tengo corriendo en produccion desde hace 6 meses, depurado contra workloads reales.</p>
 <h3>4.1 Tipos y protocolos</h3>
@@ -408,8 +409,8 @@ req = InferenceRequest(
 )
 result = engine.generate(req)
 print(result["text"])
-# Verificacion: en benchmark interno sobre 500 formularios reales,
-# exact match de los 4 campos: 91% (vs 78% con pipeline OCR+BERT legacy).
+# Verificacion: mide el exact match de los 4 campos sobre un set propio
+# (cifra ilustrativa de la intro: ~91% vs ~78% con un pipeline OCR+BERT legacy).
 # Salida esperada:
 # {"numero_reclamo": "5542", "fecha": "2024-11-03",
 #  "descripcion": "Golpe en puerta trasera izquierda", "monto": 1250.00}</code></pre>
@@ -447,7 +448,8 @@ print(engine.generate(req)["text"])
 <p>Deteccion numerica:</p>
 <pre><code class="language-python">from llava_engine.diagnostics import estimate_vram_gb
 print(f"VRAM estimada: {estimate_vram_gb(engine.model):.2f} GB")
-# 7B en bf16: ~14.5 GB parametros. Sumale KV cache + imagen -&gt; ~15-16 GB.
+# LLaVA-1.5-7B tiene ~7.06B parametros: x2 bytes (bf16) = ~14.1 GB (~13.2 GiB);
+# con el factor 1.2 de la funcion imprime ~15.8 GB. Sumale KV cache + imagen -&gt; ~15-16 GB.
 
 if torch.cuda.is_available():
     for i in range(torch.cuda.device_count()):
@@ -469,11 +471,11 @@ model = LlavaForConditionalGeneration.from_pretrained(
     quantization_config=bnb,
     device_map="auto",
 )
-# VRAM cae de ~15 GB a ~5.5 GB en LLaVA-7B. Perdida de calidad: ~1-2%.</code></pre>
+# VRAM cae de ~15 GB a ~5-6 GB en LLaVA-7B (orden de magnitud). La perdida de calidad suele ser pequena: mide en tu tarea.</code></pre>
 <ol>
-  <li><strong>Cambiar a LLaVA-1.5-13B solo si tienes >=24 GB</strong> (A5000, A100-40, RTX 4090).</li>
-  <li><strong>Si estas en CPU</strong>, el modelo corre pero cada llamada toma ~25s — no sirve para latencia interactiva.</li>
-  <li><strong>Para carga en paralelo</strong>: usa <code>device_map="auto"</code> con accelerate.</li>
+  <li><strong>Cambiar a LLaVA-1.5-13B solo si tienes >=32 GB</strong> en bf16 (A100-40, A6000): los pesos solos ocupan ~24 GiB, asi que en una GPU de 24 GB (A5000, RTX 4090) solo cabe cuantizado.</li>
+  <li><strong>Si estas en CPU</strong>, el modelo corre pero cada llamada toma decenas de segundos — no sirve para latencia interactiva.</li>
+  <li><strong>Para repartir el modelo entre varias GPUs</strong>: usa <code>device_map="auto"</code> con accelerate.</li>
 </ol>
 <p><strong>Problema 2 — "El modelo ignora la imagen"</strong></p>
 <p>Sintoma: responde generico, ignora detalles, alucina como si no hubiera visto nada.</p>
@@ -486,17 +488,17 @@ print(info)
 # Si token_count_ok=False -&gt; el processor colapso el image embedding</code></pre>
 <p>Mira, este es el bug mas viejo del libro y sigue apareciendo cada semana. Causas reales en orden de frecuencia:</p>
 <ol>
-  <li><strong>RGBA en lugar de RGB</strong>: la primera linea del engine es <code>image.convert("RGB")</code>. Si te la saltas, una PNG con canal alpha revienta la normalizacion de CLIP.</li>
+  <li><strong>RGBA en lugar de RGB</strong>: la primera linea del engine es <code>image.convert("RGB")</code>. Si te la saltas, una PNG con canal alpha puede romper la normalizacion (el image processor de CLIP suele convertir a RGB por su cuenta, pero no lo des por hecho).</li>
   <li><strong>Template sin <code>{"type":"image"}</code></strong>: el processor no sabe que hubo imagen y no inserta los 576 image tokens. Verifica con:</li>
 </ol>
 <pre><code class="language-python">print(repr(prompt_text[:200]))  # debe empezar con el placeholder &lt;image&gt;</code></pre>
 <ol>
-  <li><strong>Multiples imagenes mal contadas</strong>: si pasas $B$ imagenes, <code>pixel_values</code> tendra shape $(B, 3, 336, 336)$ y los image tokens seran $576 \cdot B$. Si tu conversation dice <code>{"type":"text"}</code> antes que <code>{"type":"image"}</code>, los tokens visuales no tienen donde ir.</li>
-  <li><strong>Version de transformers</strong>: <code>LlavaForConditionalGeneration</code> cambio entre 4.41 y 4.43 (image token counting). Pinea la version en tu <code>requirements.txt</code> para reproducibilidad.</li>
+  <li><strong>Multiples imagenes mal contadas</strong>: si pasas $B$ imagenes, <code>pixel_values</code> tendra shape $(B, 3, 336, 336)$ y los image tokens seran $576 \cdot B$. Si el numero de bloques <code>{"type":"image"}</code> de tu conversation no coincide con el numero de imagenes, <code>generate</code> falla porque los image tokens y las features visuales no cuadran.</li>
+  <li><strong>Version de transformers</strong>: <code>LlavaForConditionalGeneration</code> cambio entre versiones 4.x (image token counting). Pinea la version en tu <code>requirements.txt</code> para reproducibilidad.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>Optimizacion 1 — Flash Attention 2</strong></p>
-<pre><code class="language-python"># Reduce calculo de atencion de O(N^2) a O(N) en memoria.
+<pre><code class="language-python"># Reduce la memoria de la atencion de O(N^2) a O(N) (el computo sigue siendo O(N^2)).
 # Requiere: pip install flash-attn --no-build-isolation
 # Requiere GPU &gt;= Ampere (A100, 3090, 4090).
 
@@ -505,9 +507,9 @@ model = LlavaForConditionalGeneration.from_pretrained(
     torch_dtype=torch.bfloat16,
     attn_implementation="flash_attention_2",
 )
-# Trade-off real medido en mi pipeline:
-#   - latency P50 cae ~30% (340ms -&gt; 230ms en LLaVA-7B)
-#   - VRAM cae ~15%
+# Trade-off esperado (orden de magnitud, ilustrativo: mide en tu GPU):
+#   - latency P50 cae del orden de un 30%
+#   - VRAM cae algo (la atencion deja de materializar la matriz N x N)
 #   - PERO: si hay OOM persistente, FA2 NO es la primera palanca;
 #     cuantiza primero (NF4).</code></pre>
 <p><strong>Optimizacion 2 — Pre-procesamiento por lotes</strong></p>
@@ -535,7 +537,8 @@ def batch_generate(engine, images_prompts: list[tuple]) -&gt; list[str]:
         for o in out
     ]
 # Trade-off honesto: batch &gt; 4 degrada P99 latencia porque el KV cache
-# crece cuadratico. Para escala real, NO uses esto: usa vLLM o TGI con
+# crece linealmente con el batch (576 image tokens por solicitud) y la atencion
+# cuadraticamente con la longitud. Para escala real, NO uses esto: usa vLLM o TGI con
 # su backend LLaVA nativo. Transformers es el camino de entrada,
 # no el de salida.</code></pre>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>

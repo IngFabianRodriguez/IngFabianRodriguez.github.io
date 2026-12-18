@@ -123,21 +123,21 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: cuando el dashboard te pasa la factura del mes</h2>
-<p>Parce, si estas leyendo esto a las 11pm debugueando por que el facturador de OpenAI te mando $4,200 USD de un solo cliente en tres dias, este articulo es para ti. A mi me paso. En un side project de Q1 2025 monte un pipeline que hacia OCR + extraccion estructurada de facturas usando GPT-4o vision, y un dia el CFO me escribio por Slack con un screenshot del dashboard y un "que esta pasando". Resultado: el cliente habia subido un PDF de 400 paginas, mi codigo no tenia limite de paginas, y cada pagina se procesaba como una llamada separada.</p>
+<p>Parce, si estas leyendo esto a las 11pm debugueando por que el facturador de OpenAI te mando <span class="usd">$</span>4,200 USD de un solo cliente en tres dias, este articulo es para ti. A mi me paso. En un side project de Q1 2025 monte un pipeline que hacia OCR + extraccion estructurada de facturas usando GPT-4o vision, y un dia el CFO me escribio por Slack con un screenshot del dashboard y un "que esta pasando". Resultado: el cliente habia subido PDFs de 400 paginas en lote, mi codigo no tenia limite de paginas, y cada pagina se procesaba como una llamada separada.</p>
 <p>Esa es la cicatriz que te voy a mostrar hoy: como funciona GPT-4o por dentro (no marketing, matematicas), como la API de OpenAI expone ese mecanismo, y como escribir un cliente que no te deje en banca rota a las 3am. El codigo que vas a ver corre tal cual, esta en produccion, y tiene verificaciones numericas en los comentarios para que sepas que los numeros cierran.</p>
 <h2>1. Que es GPT-4o? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana: el interprete simultaneo de la ONU</h3>
 <p>GPT-4o es como un interprete simultaneo en una cabina de las Naciones Unidas, pero con un superpoder extra: le puedes tirar un paper tecnico en aleman, una radiografia medica, y un audio en portugues al mismo tiempo, y el responde todo en espanol, sin cambiar de energia entre modalidades, cobrandote por minuto de su atencion. La "o" viene de "omni" y no es marketing vacio: significa que las tres modalidades (texto, vision, audio) se proyectan al mismo espacio latente antes de pasar por el decoder autoregresivo.</p>
 <p>Para ti como practitioner, lo que importa es esto: GPT-4o no "entiende" imagenes por separado y luego las pega con texto. Las procesa como una secuencia unica de tokens donde algunos tokens son parches de pixel y otros son sub-palabras de texto. Eso permite que la atencion cruzada entre modalidades funcione sin trucos, y por eso el modelo puede razonar sobre "que hay en la esquina superior izquierda de la imagen" con la misma fluidez con que razona sobre tu prompt.</p>
 <h3>1.2 La matematica formal, simbolo por simbolo</h3>
-<p>GPT-4o es una red transformer decoder-only autoregresiva. Su corazon es self-attention:</p>
+<p>OpenAI no publica la arquitectura interna de GPT-4o; lo que sigue es el esquema estandar de un transformer decoder-only autoregresivo, con valores ilustrativos. Su corazon es self-attention:</p>
 $$\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^\top}{\sqrt{d_k}}\right)V$$
 <p>Donde cada simbolo significa:</p>
 <ul>
   <li>$Q \in \mathbb{R}^{n \times d_k}$: matriz de queries, una fila por cada uno de los $n$ tokens del contexto</li>
   <li>$K \in \mathbb{R}^{n \times d_k}$: matriz de keys (la "etiqueta" de cada token para ser buscado)</li>
   <li>$V \in \mathbb{R}^{n \times d_v}$: matriz de values (el contenido que cada token aporta si es atendido)</li>
-  <li>$d_k$: dimensionalidad de las keys ($d_k = 128$ en las cabezas de GPT-4o)</li>
+  <li>$d_k$: dimensionalidad de las keys (GPT-4o no publica este valor; en transformers grandes es tipico $d_k = 128$)</li>
   <li>$QK^\top \in \mathbb{R}^{n \times n}$: matriz de similitud entre cada par de tokens, producto punto</li>
   <li>$\sqrt{d_k}$: factor de escala para que los productos punto no exploten cuando $d_k$ crece; sin esto, los gradientes son numericamente inutiles</li>
   <li>$\text{softmax}(\cdot)$ aplicado por filas: convierte cada fila en una distribucion de probabilidad que suma 1</li>
@@ -145,7 +145,7 @@ $$\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^\top}{\sqrt{d_k}}\rig
 </ul>
 <p>El modelo apila multiples cabezas y concatena sus salidas:</p>
 $$\text{MHA}(Q, K, V) = \text{Concat}(\text{head}_1, \ldots, \text{head}_h) W^O$$
-<p>donde $\text{head}_i = \text{Attention}(QW_i^Q, KW_i^K, VW_i^V)$ y $h$ es el numero de cabezas (96 en GPT-4o).</p>
+<p>donde $\text{head}_i = \text{Attention}(QW_i^Q, KW_i^K, VW_i^V)$ y $h$ es el numero de cabezas (no publicado para GPT-4o; GPT-3 usaba 96).</p>
 <p>En el paso final, el hidden state $h_t \in \mathbb{R}^{d_{\text{model}}}$ se proyecta al vocabulario:</p>
 $$P(y_t \mid y_{&lt;t}, x) = \text{softmax}(W_o h_t)$$
 <p>donde $W_o \in \mathbb{R}^{|V| \times d_{\text{model}}}$ es la unembedding matrix, $|V| \approx 200{,}000$ para el tokenizador BPE multilingue de GPT-4o, y $x$ es el prompt (que puede incluir vision).</p>
@@ -159,7 +159,7 @@ $$L(\theta) = -\frac{1}{N}\sum_{i=1}^{N}\sum_{t=1}^{T_i} \log P_\theta(y_t^{(i)}
 $$P_\tau(y_t = v) = \frac{\exp(z_v / \tau)}{\sum_{j=1}^{|V|} \exp(z_j / \tau)}$$
 <p>Cuando $\tau \to 0$, argmax puro (greedy, determinista). Cuando $\tau = 1$, distribucion cruda del modelo. Cuando $\tau > 1$, mas creativo pero menos factual y propenso a alucinar.</p>
 <h2>2. Como la API de OpenAI resuelve esto por vos</h2>
-<p>Cuando llamas <code>client.chat.completions.create()</code>, pasan estas cosas en orden:</p>
+<p>Cuando llamas <code>client.chat.completions.create()</code>, pasan estas cosas en orden (esquema conceptual simplificado: OpenAI no publica su infraestructura real):</p>
 <pre><code class="language-text">Tu codigo
     │
     │  HTTPS POST (JSON serializado)
@@ -168,11 +168,11 @@ api.openai.com:443
     │
     │  TLS 1.3 → Cloudflare WAF → Auth check → Rate limiter
     ▼
-Load balancer (8 PoPs globales, HTTP/2)
+Load balancer (HTTP/2)
     │
     │  SSE si stream=True
     ▼
-Inference cluster (H100s en containers, autoscaling)
+Inference cluster (GPUs, autoscaling)
     │
     │  Tokenizer (BPE multilingue) → Forward pass → Sampler
     ▼
@@ -180,9 +180,9 @@ Tokens generados (uno por chunk de SSE si stream=True)</code></pre>
 <p>Cuatro puntos que te muerden:</p>
 <ol>
   <li><strong>El sampler corre en el servidor</strong>, no en tu maquina. <code>temperature=0.7</code> viaja en el JSON hasta el cluster y se aplica ahi.</li>
-  <li><strong>El streaming usa Server-Sent Events (SSE)</strong> sobre HTTP/2. Cada token llega como chunk JSON separado. Latencia tipica time-to-first-token: 250-450ms para GPT-4o.</li>
-  <li><strong>El rate limit es por organization, no por API key</strong>. Si tienes 5 keys bajo la misma org, comparten el mismo bucket.</li>
-  <li><strong>El cobro es por tokens consumidos</strong>. <code>max_tokens</code> no usados tambien aparecen en el response como <code>completion_tokens</code> facturables.</li>
+  <li><strong>El streaming usa Server-Sent Events (SSE)</strong> sobre HTTP/2. Cada token llega como chunk JSON separado. El time-to-first-token suele ser de cientos de milisegundos y varia con la carga, la region y el tamano del prompt.</li>
+  <li><strong>El rate limit es por organization (y por proyecto), no por API key</strong>. Si tienes 5 keys bajo la misma org y proyecto, comparten el mismo bucket.</li>
+  <li><strong>El cobro es por tokens realmente procesados</strong>. Un <code>max_tokens</code> alto que el modelo no llega a usar no se factura (aparece solo lo generado en <code>completion_tokens</code>), pero si es el techo de lo que puede costarte una sola llamada.</li>
 </ol>
 <h2>3. OpenAI: Uso Directo y Casos de Control Fino</h2>
 <p>La API cruda te sirve cuando:</p>
@@ -199,7 +199,7 @@ Tokens generados (uno por chunk de SSE si stream=True)</code></pre>
 </ul>
 <h2>4. Implementacion Production-Ready: Cliente GPT-4o con Observabilidad</h2>
 <h3>4.1 Tipos y protocolos</h3>
-<pre><code class="language-python"># types.py
+<pre><code class="language-python"># gpt4o_types.py  (no lo llames types.py: taparia el modulo types de la libreria estandar)
 """Tipos y protocolos del cliente GPT-4o."""
 
 from __future__ import annotations
@@ -220,7 +220,7 @@ PRICING: dict[str, dict[str, float]] = {
 
 @dataclass
 class UsageStats:
-    """Acumulador thread-safe de uso y costo."""
+    """Acumulador de uso y costo (no thread-safe: agrega un Lock si lo compartes entre hilos)."""
 
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -269,7 +269,7 @@ import backoff
 from openai import APIConnectionError, OpenAI, RateLimitError
 from pydantic import BaseModel
 
-from types import InvoiceData, SupportsUsage, UsageStats
+from gpt4o_types import InvoiceData, SupportsUsage, UsageStats
 
 logger = logging.getLogger(__name__)
 
@@ -311,8 +311,10 @@ class GPT4oClient:
         }
         if response_format is not None:
             kwargs["response_format"] = response_format
-
-        resp = self.client.chat.completions.create(**kwargs)
+            # Con una clase Pydantic se usa .parse (en SDKs 1.40-1.9x: client.beta.chat.completions.parse)
+            resp = self.client.chat.completions.parse(**kwargs)
+        else:
+            resp = self.client.chat.completions.create(**kwargs)
         usage: SupportsUsage = resp.usage  # type: ignore[assignment]
         self.stats.add(usage, model)
 
@@ -351,7 +353,7 @@ class GPT4oClient:
             "content": [
                 {"type": "text", "text": (
                     "Extrae vendor, total, currency (ISO 4217) y due_date "
-                    "(YYYY-MM-DD). Si un campo no aparece, devuelve null."
+                    "(YYYY-MM-DD). Si un campo no aparece, devuelve cadena vacia (0 en total)."
                 )},
                 {
                     "type": "image_url",
@@ -418,7 +420,7 @@ def detect_degeneration(text: str, window: int = 50) -&gt; dict[str, Any]:
 
     chunks = [
         " ".join(tokens[i : i + window])
-        for i in range(0, len(tokens) - window, max(1, window // 2))
+        for i in range(0, len(tokens) - window + 1, max(1, window // 2))
     ]
     counter = Counter(chunks)
     most_common_count = counter.most_common(1)[0][1]
@@ -577,7 +579,7 @@ def chat_resilient(
 <p><strong>Soluciones reales</strong> mas alla del backoff:</p>
 <ol>
   <li><strong>Token bucket por organization</strong>, no por key. Con 3 keys bajo la misma org, solo escalas si distribuyes bien el trafico.</li>
-  <li><strong>Pre-filtrar con <code>gpt-4o-mini</code></strong> (caso 3). Reduce trafico al endpoint premium entre 70% y 90%.</li>
+  <li><strong>Pre-filtrar con <code>gpt-4o-mini</code></strong> (caso 3). Reduce el trafico al endpoint premium en proporcion a las preguntas faciles que tengas (mide tu porcentaje).</li>
   <li><strong>Batch API para workloads nocturnos</strong>: 50% de descuento y ventana de 24h. No sirve para tiempo real, pero para reportes batch es perfecto.</li>
 </ol>
 <h3>Problema 2: Context window overflow (128k)</h3>
@@ -608,9 +610,9 @@ def safe_chat(
     return str(client.chat(messages))
 
 
-# Verificacion: encode("Hola mundo") -&gt; 2 tokens
+# Verificacion: encode("Hola mundo") -&gt; 2-3 tokens (depende del tokenizador)
 enc = tiktoken.encoding_for_model("gpt-4o")
-assert len(enc.encode("Hola mundo")) == 2</code></pre>
+assert 2 &lt;= len(enc.encode("Hola mundo")) &lt;= 3</code></pre>
 <p><strong>Soluciones reales</strong>:</p>
 <ol>
   <li><strong>Truncar inteligente</strong>: conserva system prompt completo + ultimo turno del usuario + resumen del medio (generado por <code>gpt-4o-mini</code>).</li>
@@ -660,8 +662,8 @@ def diagnose(client: GPT4oClient, symptoms: str) -&gt; Diagnosis | None:
 <p><strong>Soluciones reales</strong>:</p>
 <ol>
   <li><strong>Pydantic > dict</strong>: siempre pide clases Pydantic, nunca dicts sueltos. Pydantic valida tipos, regex y rangos sin codigo extra.</li>
-  <li><strong>Reintentos con feedback</strong>: como en el codigo de arriba. El modelo se autocorrige el 80% de las veces si le devuelves el error exacto.</li>
-  <li><strong><code>strict=True</code> en campos</strong>: para enums y strings, evita coercion automatica (<code>"3.14"</code> → <code>3.14</code> cuando esperas <code>str</code>).</li>
+  <li><strong>Reintentos con feedback</strong>: como en el codigo de arriba. El modelo suele autocorregirse si le devuelves el error exacto (mide tu tasa de exito).</li>
+  <li><strong><code>strict=True</code> en campos</strong>: para enums y strings, evita coercion automatica (en modo lax <code>"3.14"</code> se acepta como <code>3.14</code> cuando esperas <code>float</code>).</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>Optimizacion 1: Prompt caching automatico</h3>
@@ -690,7 +692,7 @@ def query(client: GPT4oClient, user_msg: str) -&gt; str:
     ]))</code></pre>
 <p><strong>Trade-off</strong>: el caching solo aplica si el prefijo de tokens es IDENTICO entre requests. Si tu system prompt cambia por usuario (ej. incluyes el nombre), pierdes el cache. Solucion: deja el system prompt canonico estable y pasa la variabilidad por el mensaje del usuario.</p>
 <h3>Optimizacion 2: Model cascading</h3>
-<p>Ya lo vimos en el caso 3, pero vale repetir: una cascada <code>gpt-4o-mini → gpt-4o</code> bien calibrada reduce el costo por query entre 60% y 85% sin perder calidad perceptible.</p>
+<p>Ya lo vimos en el caso 3, pero vale repetir: una cascada <code>gpt-4o-mini → gpt-4o</code> bien calibrada puede reducir bastante el costo por query (depende de cuantas preguntas sean faciles: mide el ahorro y la calidad en tu set).</p>
 <pre><code class="language-python"># opt_cascade.py
 """Cascada mini -&gt; 4o basada en decision estructurada del mini."""
 from pydantic import BaseModel, Field
@@ -723,11 +725,11 @@ def answer_cascade(question: str, client: GPT4oClient) -&gt; tuple[str, str]:
 <p><strong>Trade-off</strong>: la cascada introduce una llamada extra en el camino lento. Si tu latencia objetivo es <500ms p99, no te sirve. Si tu volumen es alto y la latencia objetivo es 1-2s, te ahorras una fortuna.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
-  <li><strong>GPT-4o es un transformer autoregresivo multimodal</strong>, no magia. La temperatura y el sampling son parametros del servidor, no tuyos. Optimiza desde el prompt, no desde el sampler.</li>
+  <li><strong>GPT-4o es un transformer autoregresivo multimodal</strong>, no magia. La temperatura y el sampling los aplica el servidor: tu solo mandas los parametros, no tocas el sampler. Optimiza desde el prompt.</li>
   <li><strong>El costo se te va de las manos si no mides tokens en cada request</strong>. Wrappea el cliente con un <code>UsageStats</code> y exponlo como <code>/metrics</code> para Prometheus; pon alertas cuando el costo por hora supere tu umbral.</li>
   <li><strong>El reintento no es opcional</strong>. <code>backoff</code> con jitter es la diferencia entre un sistema que escala y uno que se cae cuando OpenAI tiene un bad day.</li>
-  <li><strong>Structured outputs con Pydantic matan el 95% de los bugs de parsing</strong>. Dejate de pedir JSON en el prompt como si fueras junior.</li>
-  <li><strong>Cascada + caching es donde se gana dinero</strong>. La diferencia entre una factura de <span class="usd">$</span>400 USD y una de <span class="usd">$</span>4,000 USD al mes es solo eso.</li>
+  <li><strong>Structured outputs con Pydantic eliminan la mayoria de los bugs de parsing</strong>. Dejate de pedir JSON en el prompt como si fueras junior.</li>
+  <li><strong>Cascada + caching es donde se gana dinero</strong>. Esa combinacion puede ser la diferencia entre una factura de <span class="usd">$</span>400 USD y una de <span class="usd">$</span>4,000 USD al mes (cifras de ejemplo: depende de tu trafico).</li>
 </ul>
 <h3>Mini-checklist antes de mandar GPT-4o a produccion</h3>
 <ul>

@@ -140,7 +140,7 @@ $$\text{IC}_{95\%} = \left[ \hat{\theta}_{(0.025)}, \hat{\theta}_{(0.975)} \righ
 <p>Un gate robusto rechaza si el extremo inferior del IC de $M_c$ cae por debajo de $M_b + \epsilon$ (para métricas MAX).</p>
 <p>Para comparar formalmente dos estimadores, usamos t-test pareado sobre scores por fold. Sea $d_i = s_i^{(c)} - s_i^{(b)}$ la diferencia del score en el fold $i$, y $n$ el número de folds:</p>
 $$t = \frac{\bar{d}}{s_d / \sqrt{n}}, \quad p = 2 \cdot P(T_{n-1} > |t|)$$
-<p>donde $\bar{d} = \frac{1}{n}\sum d_i$ y $s_d = \sqrt{\frac{1}{n-1}\sum (d_i - \bar{d})^2}$. La métrica solo "cuenta" como mejora si $p < 0.05$ y $\Delta M \geq \epsilon$.</p>
+<p>donde $\bar{d} = \frac{1}{n}\sum d_i$ y $s_d = \sqrt{\frac{1}{n-1}\sum (d_i - \bar{d})^2}$. Una mejora "cuenta" de verdad si $p < 0.05$ y $\Delta M \geq \epsilon$. En el código de abajo el gate duro bloquea por $\Delta M \geq \epsilon$ y por el piso absoluto; $p$ y $d$ se reportan en la tabla para el revisor (y puedes endurecer la condición agregando <code>and p_value &lt; 0.05</code>).</p>
 <p>Para medir la magnitud práctica de la mejora (no solo significancia), calculamos Cohen's $d$:</p>
 $$d = \frac{M_c - M_b}{s_{\text{pooled}}}, \quad s_{\text{pooled}} = \sqrt{\frac{(n_c-1)s_c^2 + (n_b-1)s_b^2}{n_c + n_b - 2}}$$
 <p>Un $|d| < 0.2$ indica mejora trivial aunque $p < 0.001$ con $n$ enorme. Es el guardrail que evita que aprueben 12 PRs seguidos que cada uno "mejoró el AUC en 0.0003".</p>
@@ -149,9 +149,9 @@ $$d = \frac{M_c - M_b}{s_{\text{pooled}}}, \quad s_{\text{pooled}} = \sqrt{\frac
 <p>El flujo: abres un PR que cambia archivos en <code>model/</code>. GitHub dispara el workflow por <code>pull_request</code>. El runner clona, instala dependencias, ejecuta tu script que produce <code>metrics.json</code>, <code>roc.png</code>, <code>per_sample_scores.npy</code>. Luego invocas <code>cml comment create report.md</code> y <code>cml publish roc.png --md</code>, y cml postea el comentario con la tabla y la imagen. El revisor ve el reporte sin clonar nada, y <code>branch protection</code> puede configurarse para requerir ese check antes del merge.</p>
 <p>Lo crítico: el runner usa el código del PR para entrenar al candidato, pero para el baseline necesita el código de <code>main</code>. Lo que hago: <code>git checkout origin/main -- model/</code> antes del segundo entrenamiento, corro el script, restauro con <code>git checkout HEAD -- model/</code>. Esto da una comparación apples-to-apples con datos idénticos y solo el código cambiando.</p>
 <h2>3. cml: Uso Directo y Casos de Control Fino</h2>
-<p>Los tres comandos que vas a usar el 95% del tiempo:</p>
+<p>Los tres comandos que vas a usar casi siempre:</p>
 <pre><code class="language-bash"># Publicar markdown como comentario en el PR
-cml comment create --body-file artifacts/report.md
+cml comment create artifacts/report.md
 
 # Publicar una imagen y obtener markdown embebido
 cml publish artifacts/roc.png --md --title "ROC curve (PR)"
@@ -165,10 +165,10 @@ cml publish artifacts/roc.png artifacts/pr_curve.png \
 <pre><code class="language-bash"># Crear un PR desde un notebook ejecutado
 cml pr create --md report.md
 
-# Comentar en un PR especifico por numero
-cml comment create --body-file report.md --pr 42
+# Actualizar el comentario anterior de CML en vez de crear uno nuevo en cada push
+cml comment create --update report.md
 
-# Sin publicar, solo imprimir el markdown (debug)
+# Publicar la imagen e imprimir el markdown embebido (no postea ningun comentario)
 cml publish roc.png --md --title "ROC"</code></pre>
 <h2>4. Implementacion Production-Ready: pipeline completo</h2>
 <h3>4.1 Tipos y protocolos (<code>schema.py</code>)</h3>
@@ -251,8 +251,8 @@ def evaluate(spec: MetricSpec, baseline: np.ndarray, candidate: np.ndarray) -&gt
     if spec.floor is not None and np.mean(candidate) &lt; spec.floor:
         passed = False  # veto absoluto: la metrica cayo por debajo del piso
 
-    base_val = float(np.mean(baseline)) if spec.direction == Direction.MAXIMIZE else -float(np.mean(baseline))
-    cand_val = float(np.mean(candidate)) if spec.direction == Direction.MAXIMIZE else -float(np.mean(candidate))
+    base_val = float(np.mean(baseline))   # metricas crudas; delta ya viene orientado (positivo = mejora)
+    cand_val = float(np.mean(candidate))
 
     return GateResult(
         metric_name=spec.name,
@@ -266,6 +266,7 @@ def evaluate(spec: MetricSpec, baseline: np.ndarray, candidate: np.ndarray) -&gt
     )</code></pre>
 <pre><code class="language-python"># train.py — script invocado por el workflow
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -275,9 +276,9 @@ from sklearn.metrics import RocCurveDisplay, average_precision_score, roc_auc_sc
 from sklearn.model_selection import StratifiedKFold, train_test_split
 import matplotlib.pyplot as plt
 
-ART = Path("artifacts")
-ART.mkdir(exist_ok=True)
-SEED = 42
+ART = Path(os.environ.get("ART_DIR", "artifacts"))
+ART.mkdir(parents=True, exist_ok=True)
+SEED = int(os.environ.get("MODEL_SEED", 42))
 
 X, y = load_breast_cancer(return_X_y=True)
 X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.25, random_state=SEED, stratify=y)
@@ -301,8 +302,8 @@ for tr, va in skf.split(X, y):
     m = RandomForestClassifier(n_estimators=300, max_depth=10, random_state=SEED, n_jobs=-1)
     m.fit(X[tr], y[tr])
     p = m.predict_proba(X[va])[:, 1]
-    fold_scores.append(roc_auc_score(y[va], p))
-np.save(ART / "per_sample_scores.npy", np.array(fold_scores))
+    fold_scores.append([roc_auc_score(y[va], p), average_precision_score(y[va], p)])
+np.save(ART / "per_sample_scores.npy", np.array(fold_scores))  # shape (folds, 2): [roc_auc, pr_auc]
 
 fig, ax = plt.subplots(figsize=(6, 6))
 RocCurveDisplay.from_predictions(y_te, proba, ax=ax, name=f"RF seed={SEED}")
@@ -335,37 +336,33 @@ jobs:
       - run: pip install -r model/requirements.txt
 
       - name: Train PR candidate
-        run: python model/train.py
+        run: ART_DIR=artifacts/candidate python model/train.py
 
       - name: Train baseline from main
         run: |
           git fetch origin main --depth=1
           git checkout origin/main -- model/
-          python model/train.py
-          mv artifacts/metrics.json artifacts/metrics_baseline.json
-          mv artifacts/per_sample_scores.npy artifacts/baseline_per_sample.npy
+          ART_DIR=artifacts/baseline python model/train.py
           git checkout HEAD -- model/
 
       - name: Run gate
         id: gate
         run: |
+          status=0
           python model/run_gate.py \
-            --candidate-per-sample artifacts/per_sample_scores.npy \
-            --baseline-per-sample artifacts/baseline_per_sample.npy \
-            --output artifacts/report.md
+            --candidate-per-sample artifacts/candidate/per_sample_scores.npy \
+            --baseline-per-sample artifacts/baseline/per_sample_scores.npy \
+            --output artifacts/report.md || status=$?
           cat artifacts/report.md &gt;&gt; "$GITHUB_STEP_SUMMARY"
+          exit $status   # el step (y el job) fallan si el gate falla; el siguiente step corre igual
 
       - name: Publish CML report
         if: always()
         env:
           REPO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cml comment create --body-file artifacts/report.md
-          cml publish artifacts/roc.png --md --title "ROC (PR)" &gt;&gt; artifacts/report.md || true
-
-      - name: Fail the job if gate failed
-        if: steps.gate.outputs.failed == 'true'
-        run: exit 1</code></pre>
+          cml publish artifacts/candidate/roc.png --md --title "ROC (PR)" &gt;&gt; artifacts/report.md || true
+          cml comment create artifacts/report.md</code></pre>
 <h3>4.3 Utilidades de analisis y verificacion (<code>run_gate.py</code>)</h3>
 <pre><code class="language-python"># run_gate.py — orquesta el gate y genera el reporte markdown
 import argparse
@@ -394,8 +391,8 @@ def main() -&gt; int:
     assert len(cand) == len(base), "deben ser pareados"
 
     ev = GateEvaluation()
-    for spec in SPECS:
-        ev.results.append(evaluate(spec, baseline=base, candidate=cand))
+    for i, spec in enumerate(SPECS):   # columna i del array = metrica i de SPECS
+        ev.results.append(evaluate(spec, baseline=base[:, i], candidate=cand[:, i]))
 
     header = "# CML Gate Report\n\n"
     summary = (
@@ -418,7 +415,7 @@ if __name__ == "__main__":
 |----------|----------|-----------|---------|-----------|---------|---------|---------|
 | roc_auc  | 0.9547   | 0.9623    | +0.0076 | +0.0020   | 0.0180  | 0.421   | PASS    |
 | pr_auc   | 0.9311   | 0.9402    | +0.0091 | +0.0020   | 0.0110  | 0.388   | PASS    |</code></pre>
-<p>Verificación numérica: $0.9623 - 0.9547 = 0.0076 \geq 0.002$ ✓ (gate), $0.9623 \geq 0.90$ ✓ (piso), $p=0.018 < 0.05$ ✓ (significancia), $d=0.421$ (efecto mediano). Gate PASS.</p>
+<p>Verificación numérica: $0.9623 - 0.9547 = 0.0076 \geq 0.002$ ✓ (gate), $0.9623 \geq 0.90$ ✓ (piso), $p=0.018 < 0.05$ ✓ (significancia), $d=0.421$ (efecto entre pequeño y mediano). Gate PASS.</p>
 <h3>Caso 2 — Modelo de regresion (RMSE a minimizar)</h3>
 <pre><code class="language-python">SPECS = [
     MetricSpec("rmse", Direction.MINIMIZE, tolerance=0.05),
@@ -426,8 +423,8 @@ if __name__ == "__main__":
 ]</code></pre>
 <pre><code class="language-text">| Metric | Baseline | Candidate | Delta  | Tolerance | p-value | Cohen d | Verdict |
 |--------|----------|-----------|--------|-----------|---------|---------|---------|
-| rmse   | 12.412   | 12.298    | -0.114 | -0.050    | 0.0230  | 0.302   | PASS    |
-| mae    |  9.870   |  9.802    | -0.068 | -0.030    | 0.0410  | 0.215   | PASS    |</code></pre>
+| rmse   | 12.412   | 12.298    | +0.114 | +0.050    | 0.0230  | 0.302   | PASS    |
+| mae    |  9.870   |  9.802    | +0.068 | +0.030    | 0.0410  | 0.215   | PASS    |</code></pre>
 <p>Aquí <code>delta</code> se reporta como $M_b - M_c$ (positivo = mejora). Verificación: $12.412 - 12.298 = 0.114 \geq 0.05$ ✓.</p>
 <h3>Caso 3 — Veto por piso (catch de regresion grave)</h3>
 <p>Si el PR sube AUC de 0.955 a 0.957 pero rompe PR-AUC (de 0.93 a 0.84), el gate falla por piso aunque el AUC nominal "mejoró":</p>
@@ -435,7 +432,7 @@ if __name__ == "__main__":
 |---------|----------|-----------|---------|-----------|---------|---------|---------|
 | roc_auc | 0.9547   | 0.9571    | +0.0024 | +0.0020   | 0.210   | 0.090   | PASS    |
 | pr_auc  | 0.9311   | 0.8420    | -0.0891 | +0.0020   | 0.0001  | -2.140  | FAIL    |</code></pre>
-<p>Veto absoluto vía <code>floor=0.85</code> sobre PR-AUC: <code>$0.8420 < 0.85$</code> → <code>passed = False</code> aunque el delta bruto "cumpla". Esto evita que un modelo sesgado hacia la clase mayoritaria apruebe con AUC alto pero PR-AUC colapsado.</p>
+<p>Veto absoluto vía <code>floor=0.85</code> sobre PR-AUC: <code>0.8420 &lt; 0.85</code> → <code>passed = False</code>. Aunque el delta de PR-AUC hubiera quedado dentro de la tolerancia, el piso lo veta. Esto evita que un modelo sesgado hacia la clase mayoritaria apruebe con AUC alto pero PR-AUC colapsado.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1 — <code>cml: command not found</code></h3>
 <p>Reproducción: workflow sin el step <code>iterative/setup-cml@v2</code>.</p>
@@ -448,7 +445,7 @@ steps:
 <p>Soluciones:</p>
 <ol>
   <li>Agregar <code>iterative/setup-cml@v2</code> como step previo (recomendado).</li>
-  <li>Si insistes en <code>pip</code>, instala desde el repo: <code>pip install git+https://github.com/iterative/cml.git@v0.20.5</code> y fija la versión. NO uses <code>pip install cml</code> desde PyPI sin verificar — el paquete cambió de maintainers.</li>
+  <li>Si no quieres la Action, instálalo con npm y fija la versión: <code>npm install -g @dvcorg/cml@0</code> (la CLI de Iterative es un paquete de Node). NO uses <code>pip install cml</code>: el paquete de PyPI con ese nombre no es la CLI de Iterative.</li>
   <li>Verifica con <code>cml --version</code> en un step de prueba antes de postear.</li>
 </ol>
 <h3>Problema 2 — El comentario nunca aparece en el PR</h3>
@@ -467,7 +464,7 @@ on: { pull_request: { branches: [main] } }</code></pre>
 <pre><code class="language-yaml">- name: Publish
   env:
     REPO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-  run: cml comment create --body-file report.md</code></pre>
+  run: cml comment create report.md</code></pre>
 <p>Detección: en el log del step verás <code>403 Forbidden</code> o <code>Could not resolve PR</code>. Cualquiera de los dos te dice cuál de las tres causas es.</p>
 <h3>Problema 3 — Metricas fluctuan entre runs "iguales"</h3>
 <p>Si tu script no fija todas las semillas, un mismo commit genera AUC distintos en runs sucesivos y el gate pasa/falla de forma no determinística. Eso destruye la confianza del equipo en el pipeline.</p>
@@ -482,7 +479,7 @@ os.environ["PYTHONHASHSEED"] = str(SEED)
 random.seed(SEED)
 np.random.seed(SEED)
 model = RandomForestClassifier(random_state=SEED, n_jobs=1)</code></pre>
-<p>Para sklearn 1.3+ también puedes pasar <code>deterministic=True</code> en estimadores que lo soporten. Para PyTorch: <code>torch.manual_seed(SEED)</code>, <code>torch.use_deterministic_algorithms(True)</code>, <code>torch.backends.cudnn.deterministic = True</code>. Detección: corre el mismo workflow dos veces con el mismo SHA y compara <code>metrics.json</code> byte a byte. Si difieren, tienes no-determinismo escondido.</p>
+<p>En sklearn basta con fijar <code>random_state</code> en cada estimador y en cada splitter. Para PyTorch: <code>torch.manual_seed(SEED)</code>, <code>torch.use_deterministic_algorithms(True)</code> (en CUDA exige además <code>CUBLAS_WORKSPACE_CONFIG=:4096:8</code>), <code>torch.backends.cudnn.deterministic = True</code>. Detección: corre el mismo workflow dos veces con el mismo SHA y compara <code>metrics.json</code> byte a byte. Si difieren, tienes no-determinismo escondido.</p>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>Optimizacion 1 — Matrix builds sobre semillas</h3>
 <p>Un solo run es una muestra de tamaño 1. Si tu <code>random_state=42</code> tuvo suerte, el AUC es alto por accidente y el siguiente PR con <code>random_state=7</code> falla "sin razón". Solución: matrix build con N semillas, agrega scores por fold y corre el gate sobre el agregado pareado.</p>
@@ -494,10 +491,10 @@ steps:
   - run: MODEL_SEED=${{ matrix.seed }} python model/train.py
   - if: always()
     run: python model/aggregate_seeds.py --input-dir artifacts/ --output artifacts/aggregated.json</code></pre>
-<p>Con N=5 semillas x 5 folds = 25 observaciones pareadas, el t-test tiene 24 grados de libertad y deja de ser sensible a una corrida con suerte. Trade-off: 5x el costo de cómputo. Vale la pena si tu training tarda <30 min; no vale la pena si tarda 8h.</p>
+<p>Con N=5 semillas x 5 folds = 25 observaciones pareadas, el t-test tiene 24 grados de libertad y deja de ser sensible a una corrida con suerte (ojo: las observaciones no son independientes, porque comparten datos, así que lee el p-value con cautela; y el agregado corre en un job aparte con <code>needs:</code> que descarga los artefactos de cada celda de la matriz). Trade-off: 5x el costo de cómputo. Vale la pena si tu training tarda <30 min; no vale la pena si tarda 8h.</p>
 <h3>Optimizacion 2 — Cache de dataset via DVC</h3>
-<p>Si tu dataset pesa 50 GB y solo cambiaste el código, no tiene sentido re-descargarlo. DVC versiona el dataset y el runner solo lo descarga si cambió el hash.</p>
-<pre><code class="language-yaml">- uses: iterative/setup-dvc@v3
+<p>Si tu dataset pesa 50 GB y solo cambiaste el código, no tiene sentido re-descargarlo. DVC versiona el dataset por hash; en un runner efímero necesitas además cachear <code>.dvc/cache</code> con <code>actions/cache</code>, si no descarga todo en cada run.</p>
+<pre><code class="language-yaml">- uses: iterative/setup-dvc@v1
 - run: |
     dvc pull data/features.dvc --force
     dvc pull data/labels.dvc --force</code></pre>
@@ -505,7 +502,7 @@ steps:
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong>La compuerta no es opcional</strong> — sin gate automatizado, el merge a <code>main</code> es fe humana contra varianza estadística.</li>
-  <li><strong>Bootstrap CI + t-test pareado + Cohen d</strong> — los tres juntos. Sin bootstrap confías en un punto; sin p-value confías en delta aunque sea ruido; sin Cohen d apruebas "mejoras" que son ruido disfrazado.</li>
+  <li><strong>Bootstrap CI + t-test pareado + Cohen d</strong> — los tres juntos (el código de arriba implementa el t-test y Cohen d; agrega el bootstrap sobre el delta pareado cuando tengas scores por muestra). Sin bootstrap confías en un punto; sin p-value confías en delta aunque sea ruido; sin Cohen d apruebas "mejoras" que son ruido disfrazado.</li>
   <li><strong>cml es transporte, no opinion</strong> — la opinión (qué métrica, tolerancia, piso) la pones tú en <code>gate.py</code>. No hay caja negra.</li>
   <li><strong>Pisos absolutos (<code>floor</code>)</strong> son el hero feature — cazan regresiones graves disfrazadas de mejoras marginales.</li>
 </ul>

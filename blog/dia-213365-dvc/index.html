@@ -130,7 +130,7 @@ nav {
   <li>¿Qué versión del código y qué hiperparámetros?</li>
   <li>Si lo pierdo todo hoy, ¿cuánto tardo en reproducirlo?</li>
 </ol>
-<p>Esa vaina se llama <strong>falta de reproducibilidad</strong>. DVC existe para responder esas tres preguntas con matemática, no con fe. Es control de versiones para data y modelos, y cuando lo entendés bien, te ahorra semanas de排查 cuando algo se rompe en producción.</p>
+<p>Esa vaina se llama <strong>falta de reproducibilidad</strong>. DVC existe para responder esas tres preguntas con matemática, no con fe. Es control de versiones para data y modelos, y cuando lo entendés bien, te ahorra semanas de depuración cuando algo se rompe en producción.</p>
 <p>El resto de este artículo es cómo lo uso yo en proyectos serios, qué matemática hay detrás, y dónde la gente se equivoca (siempre en los mismos lugares).</p>
 <h2>1. Que es DVC? (Y por que deberia importarte)</h2>
 <h3>1.1 La planilla del equipo del barrio</h3>
@@ -157,7 +157,7 @@ $$G = (V, E, \mathcal{H})$$
 <ul>
   <li>$V = \{v_1, v_2, \ldots, v_n\}$ es el conjunto de stages del pipeline</li>
   <li>$E \subseteq V \times V$ es el conjunto de aristas, donde $(v_i, v_j) \in E$ si $v_j$ consume el output de $v_i$</li>
-  <li>$\mathcal{H}: \text{Artifacts} \rightarrow \{0,1\}^{256}$ es la funcion de hash (SHA-256 por defecto)</li>
+  <li>$\mathcal{H}: \text{Artifacts} \rightarrow \{0,1\}^{128}$ es la funcion de hash (MD5 por defecto en DVC)</li>
 </ul>
 <p>Cada stage $v_i$ se modela como una funcion:</p>
 $$v_i: \mathcal{D}^{\text{in}}_i \times \Theta_i \rightarrow \mathcal{D}^{\text{out}}_i$$
@@ -169,12 +169,12 @@ $$v_i: \mathcal{D}^{\text{in}}_i \times \Theta_i \rightarrow \mathcal{D}^{\text{
 <p>El <strong>lock file</strong> $L_t$ al tiempo $t$ contiene el estado determinístico del pipeline:</p>
 $$L_t = \{(a, \mathcal{H}(a)) : a \in \text{Artifacts}_{t}\}$$
 <p>donde $\text{Artifacts}_t = \bigcup_{i=1}^{n} \mathcal{D}^{\text{out}}_i$ es la unión de todos los outputs.</p>
-<p>La invariante fundamental: si dos runs producen el mismo $L_t$, entonces los artifacts son bit-idénticos. Esta propiedad se llama <strong>reproducibilidad byte-a-byte</strong> y es lo que separa DVC de un spreadsheet compartido en Drive.</p>
+<p>La invariante fundamental: si dos runs producen el mismo $L_t$, entonces los artifacts son bit-idénticos (salvo una colisión del hash). Que un re-run vuelva a producir el mismo $L_t$ depende de que tu código sea determinista (semillas fijas). Esta propiedad de <strong>trazabilidad por contenido</strong> es lo que separa DVC de un spreadsheet compartido en Drive.</p>
 <p>Para los archivos versionados, DVC calcula el fingerprint por contenido:</p>
-$$\text{fingerprint}(a) = \text{SHA-256}(a)$$
+$$\text{fingerprint}(a) = \text{MD5}(a)$$
 <p>Y los almacena en cache local con esta estructura de carpetas:</p>
-$$\text{cache}(a) = \text{fingerprint}(a)[:2] \, / \, \text{fingerprint}(a)[2:] \, / \, (\text{fingerprint}(a) + \text{.suffix})$$
-<p>Esa estructura tipo <code>.dvc/cache/ab/cd/abcdef...</code> es el famoso <strong>content-addressable storage (CAS)</strong>. Dos archivos con el mismo contenido ocupan un solo slot en cache, sin duplicación, sin symlinks mágicos que se rompen.</p>
+$$\text{cache}(a) = \text{fingerprint}(a)[:2] \, / \, \text{fingerprint}(a)[2:]$$
+<p>Esa estructura tipo <code>.dvc/cache/files/md5/ab/cdef...</code> (en DVC 2.x, <code>.dvc/cache/ab/cdef...</code>) es el famoso <strong>content-addressable storage (CAS)</strong>. Dos archivos con el mismo contenido ocupan un solo slot en cache, sin duplicación, sin symlinks mágicos que se rompen.</p>
 <h2>2. Como DVC resuelve esto por vos (mecanismo interno)</h2>
 <p>Flujo simplificado del sistema:</p>
 <pre><code class="language-text">+--------+      git commit       +-------+
@@ -197,12 +197,12 @@ $$\text{cache}(a) = \text{fingerprint}(a)[:2] \, / \, \text{fingerprint}(a)[2:] 
 <ol>
   <li>Defines el pipeline en <code>dvc.yaml</code> con stages y dependencias.</li>
   <li>La primera vez que ejecutas <code>dvc repro</code>, DVC calcula hashes de inputs/outputs y los escribe en <code>dvc.lock</code>.</li>
-  <li>Haces <code>git add dvc.yaml dvc.lock params.yaml .dvc/</code> y commit. Git ve archivos pequeños (los <code>.dvc</code> son JSON de unos pocos KB).</li>
+  <li>Haces <code>git add dvc.yaml dvc.lock params.yaml .dvc/</code> y commit. Git ve archivos pequeños (los <code>.dvc</code> son YAML de unos pocos KB).</li>
   <li>Haces <code>dvc push</code> para subir los archivos pesados al remote.</li>
   <li>Un colega clona el repo, ejecuta <code>dvc pull</code> y obtiene exactamente tus mismos archivos, verificados por hash.</li>
 </ol>
-<p>Lo que pasa por debajo: DVC intercepta I/O en cada stage. Antes de ejecutar, verifica los hashes de inputs contra el lock file; si cambiaron, re-ejecuta el stage. Si no cambiaron, usa el cache local sin recalcular.</p>
-<p>Esto es lo que se llama <strong>content-addressable reproducibility</strong>: la ejecución es una función pura del contenido de los inputs.</p>
+<p>Lo que pasa por debajo: DVC no intercepta I/O. Antes de ejecutar un stage, calcula los hashes de sus deps, params y comando y los compara con el lock file; si cambiaron, re-ejecuta el stage y al terminar hashea los outputs. Si no cambiaron, se salta el stage y restaura los outputs desde el cache.</p>
+<p>Esto es lo que se llama <strong>content-addressable reproducibility</strong>: DVC trata cada stage como una función de sus entradas (por eso tu código tiene que ser determinista: fija las semillas).</p>
 <h2>3. DVC: Uso Directo y Casos de Control Fino</h2>
 <p>El flujo mínimo viable es este:</p>
 <pre><code class="language-bash"># Inicializar
@@ -211,7 +211,7 @@ dvc init
 
 # Trackear un dataset
 dvc add data/raw.csv
-git add data/raw.csv.dvc .gitignore
+git add data/raw.csv.dvc data/.gitignore
 git commit -m "feat: track raw dataset v1"
 
 # Configurar remote (ejemplo con S3)
@@ -280,8 +280,8 @@ dvc dag
 # Experimentar sin ensuciar la historia
 dvc exp run -S train.learning_rate=0.01 -S train.batch_size=64
 
-# Promover un experimento a una rama
-dvc exp branch experiment/lr-0.01-ok</code></pre>
+# Promover un experimento a una rama (el nombre sale de dvc exp list)
+dvc exp branch &lt;nombre-del-experimento&gt; experiment/lr-0.01-ok</code></pre>
 <h2>4. Implementacion Production-Ready: pipeline de churn con DVC</h2>
 <p>Vamos a construir algo serio: un pipeline de predicción de churn con control fino de datasets, hiperparámetros y modelos.</p>
 <h3>4.1 Tipos y estructura de archivos</h3>
@@ -293,21 +293,19 @@ dvc exp branch experiment/lr-0.01-ok</code></pre>
 │   │   ├── train.parquet
 │   │   ├── test.parquet
 │   │   └── split_summary.json
-│   └── processed.dvc        (puntero de la carpeta)
 ├── src/
 │   ├── prepare.py
 │   ├── train.py
 │   └── evaluate.py
 ├── models/
-│   ├── best.joblib
-│   └── best.joblib.dvc
+│   └── best.joblib
 ├── metrics/
 │   ├── train.json
 │   └── eval.json
 ├── params.yaml
 ├── dvc.yaml
 ├── dvc.lock                  (auto-generado)
-└── .dvcignore</code></pre>
+└── .dvcignore             (los outputs de los stages se versionan en dvc.lock, no en .dvc)</code></pre>
 <h3>4.2 El motor principal: scripts production-grade</h3>
 <p><code>src/prepare.py</code>:</p>
 <pre><code class="language-python">import argparse
@@ -543,12 +541,12 @@ dvc status
 # Comparar dos commits
 dvc metrics diff HEAD~3 HEAD
 
-# Verificar integridad del cache contra el lock
+# Estado de los datos versionados (workspace vs cache vs HEAD)
 dvc data status
 
 # Limpiar archivos no usados en cache
 dvc gc --workspace
-dvc gc --cloud
+dvc gc --workspace --cloud   # el remote tambien: exige indicar el alcance
 
 # Listar y mostrar experimentos
 dvc exp list
@@ -567,10 +565,10 @@ def run(cmd: list) -&gt; str:
 def main() -&gt; None:
     print("=== Verificacion del pipeline DVC ===")
 
-    # Validar que el pipeline es reproducible desde cero
+    # Validar que dvc.yaml es consistente (dry-run: no ejecuta ningun stage)
     try:
         run(["dvc", "repro", "--dry"])
-        print("[OK] dvc.yaml valido y reproducible")
+        print("[OK] dvc.yaml valido (dry-run)")
     except subprocess.CalledProcessError as e:
         print(f"[FAIL] Pipeline no reproducible: {e.stderr}")
         sys.exit(1)
@@ -611,13 +609,14 @@ def main() -&gt; None:
 if __name__ == "__main__":
     main()</code></pre>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
-<p><strong>Caso 1: añadir un nuevo parametro y ver el efecto</strong></p>
-<pre><code class="language-bash"># Editas params.yaml: añadir regularization
-echo "  min_samples_leaf: 50" &gt;&gt; params.yaml
+<p><strong>Caso 1: cambiar un parametro y ver el efecto</strong></p>
+<pre><code class="language-bash"># Cambias un parametro que el stage train ya declara (train.max_depth: 3 -&gt; 4)
+sed -i 's/max_depth: 3/max_depth: 4/' params.yaml
+dvc params diff          # muestra: train.max_depth 3 -&gt; 4
 git add params.yaml
-git commit -m "feat: tune min_samples_leaf"
+git commit -m "feat: tune max_depth"
 
-# DVC detecta el cambio y solo re-ejecuta train
+# DVC detecta el cambio y solo re-ejecuta train (y evaluate, que depende del modelo)
 dvc repro</code></pre>
 <p>Verificacion numérica: si tu <code>cv_roc_auc_mean</code> salta de 0.85 a 0.83, sabes que ese parámetro te costó 2 puntos. Lo registras en <code>dvc.lock</code>, parte del historial para siempre.</p>
 <p><strong>Caso 2: comparar dos ramas de modelos</strong></p>
@@ -635,7 +634,7 @@ dvc metrics show</code></pre>
 metrics.json:
         test_roc_auc    0.85          0.91        +0.06
         test_f1         0.72          0.78        +0.06</code></pre>
-<p>Ya tienes evidencia cuantitativa. Guardas el JSON, lo pegas en el PR, y la讨论 del modelo deja de ser subjetiva.</p>
+<p>Ya tienes evidencia cuantitativa. Guardas el JSON, lo pegas en el PR, y la discusión del modelo deja de ser subjetiva.</p>
 <p><strong>Caso 3: reproducir un experimento de hace 6 meses</strong></p>
 <pre><code class="language-bash"># Encuentras el commit del experimento ganador
 git log --oneline --grep="churn v3"
@@ -644,24 +643,20 @@ git log --oneline --grep="churn v3"
 # Checkout exacto
 git checkout abc1234
 dvc pull       # descarga los datos por hash
-dvc repro      # reproduce bit-a-bit</code></pre>
-<p>Verificación: el hash SHA-256 de <code>models/best.joblib</code> debe coincidir con el del <code>.dvc</code> file en ese commit. Si coincide, tienes reproducibilidad demostrable, no prometida. Esa es la diferencia entre ciencia de datos y artesanía.</p>
+dvc repro      # re-ejecuta lo necesario (bit-a-bit solo si tu codigo es determinista)</code></pre>
+<p>Verificación: tras el <code>dvc pull</code>, el hash MD5 de <code>models/best.joblib</code> debe coincidir con el registrado en <code>dvc.lock</code> en ese commit. Si coincide, tienes trazabilidad demostrable, no prometida (y si además reentrenas con semillas fijas, el <code>dvc repro</code> debería devolver el mismo hash). Esa es la diferencia entre ciencia de datos y artesanía.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <p><strong>Problema 1: <code>dvc repro</code> re-ejecuta stages innecesariamente</strong></p>
-<p>Síntoma: cambiaste un comentario en <code>src/prepare.py</code> y DVC re-entrena todo el modelo. No hay fiesta con ese escenario.</p>
-<p>Causa: DVC monitorea <code>mtime</code> por defecto. Si tu editor o un sync en la nube toca el <code>mtime</code> del archivo sin cambiar el contenido, te toca las dependencias.</p>
+<p>Síntoma: cambiaste un comentario en <code>src/prepare.py</code> y DVC re-ejecuta todo el pipeline, incluido el entrenamiento. No hay fiesta con ese escenario.</p>
+<p>Causa: DVC compara el hash del <strong>contenido</strong> de las dependencias, y no sabe que un cambio fue "solo un comentario": cualquier byte distinto (comentario, formato, espacios) invalida el stage y los que dependen de su output. Un <code>touch</code> que solo cambia el <code>mtime</code> no lo invalida: DVC recalcula el hash y lo ve igual.</p>
 <p>Detección:</p>
 <pre><code class="language-bash">dvc status
-# Si dice "stage 'train' changed: deps changed", pero tu edicion fue trivial, es mtime.</code></pre>
+# Si muestra "modified: src/prepare.py" bajo "changed deps", DVC vio un hash distinto: no es mtime.</code></pre>
 <p>Soluciones:</p>
 <ol>
-  <li>Usar hash de contenido (más costoso pero robusto):</li>
+  <li>Si el cambio fue de verdad trivial, aceptalo sin re-ejecutar: <code>dvc commit</code> actualiza <code>dvc.lock</code> con el nuevo hash del código sin correr el stage:</li>
 </ol>
-<pre><code class="language-yaml">stages:
-  train:
-    deps:
-      - src/train.py:
-          md5: true</code></pre>
+<pre><code class="language-bash">dvc commit prepare</code></pre>
 <ol>
   <li>Excluir archivos irrelevantes de las dependencias vía <code>.dvcignore</code>:</li>
 </ol>
@@ -670,7 +665,7 @@ __pycache__/
 *.pyc
 .ipynb_checkpoints/</code></pre>
 <ol>
-  <li>Configurar tu editor para no tocar <code>mtime</code> sin cambios reales (VSCode tiene setting <code>files.useExperimentalFileWatcher</code> que afecta esto).</li>
+  <li>Declarar como dependencia solo lo que cada stage realmente usa (el script del stage, no todo <code>src/</code>): así editar <code>src/eval.py</code> no re-entrena el modelo.</li>
 </ol>
 <p><strong>Problema 2: "ERROR: failed to pull data from the cloud"</strong></p>
 <p>Síntoma: clonas el repo, corres <code>dvc pull</code>, falla con timeout, 403, o "NoSuchBucket".</p>
@@ -696,10 +691,10 @@ dvc checkout data/raw.csv.dvc</code></pre>
 <p>Síntoma: <code>dvc pull</code> da error tipo <code>hash mismatch</code> o <code>corrupted file</code>.</p>
 <p>Detección:</p>
 <pre><code class="language-bash">dvc data status
-dvc fsck        # verifica integridad del cache local</code></pre>
+dvc status -c   # compara cache local y remote contra el lock</code></pre>
 <p>Soluciones:</p>
-<pre><code class="language-bash"># 1. Reparar lo que se pueda
-dvc fsck -r
+<pre><code class="language-bash"># 1. Restaurar desde el cache lo que no coincide con el lock
+dvc checkout --force
 
 # 2. Forzar re-descarga del remoto
 dvc pull -f
@@ -710,7 +705,7 @@ dvc fetch
 dvc checkout</code></pre>
 <p><strong>Problema 4: cambios en <code>params.yaml</code> que no se reflejan</strong></p>
 <p>Síntoma: cambias <code>learning_rate</code> pero <code>dvc repro</code> dice "use cache", no re-entrena.</p>
-<p>Causa: el stage no tiene <code>params:</code> declarado en el <code>dvc.yaml</code>, o el watcher no está subscrito a esa clave.</p>
+<p>Causa: el stage no tiene <code>params:</code> declarado en el <code>dvc.yaml</code>, o declaraste una clave distinta a la que cambiaste.</p>
 <p>Solución:</p>
 <pre><code class="language-yaml">stages:
   train:
@@ -725,14 +720,14 @@ dvc checkout</code></pre>
 <pre><code class="language-bash">dvc config cache.type symlink</code></pre>
 <p>Trade-offs:</p>
 <ul>
-  <li><strong>Pro</strong>: ahorrás 50-80% de espacio en disco en pipelines con muchos outputs.</li>
-  <li><strong>Contra</strong>: si borrás el cache accidentalmente (<code>dvc gc --workspace</code>), se rompen los symlinks y tu working tree queda apuntando a la nada. Hay que correr <code>dvc checkout</code> para re-crearlos.</li>
+  <li><strong>Pro</strong>: ahorrás espacio en disco (los outputs no se duplican respecto al cache).</li>
+  <li><strong>Contra</strong>: si el cache se borra o se mueve (por ejemplo un <code>rm -rf .dvc/cache</code>), se rompen los symlinks y tu working tree queda apuntando a la nada. Hay que correr <code>dvc pull</code> o <code>dvc checkout</code> para re-crearlos.</li>
 </ul>
-<p>Una variante más agresiva en Linux: hardlinks con <code>reflink</code> (copia en escritura):</p>
+<p>Una variante en filesystems que la soportan (Btrfs, XFS, APFS en macOS): <code>reflink</code> (copia en escritura, no es un hardlink):</p>
 <pre><code class="language-bash">dvc config cache.type reflink</code></pre>
-<p>Eso te da el beneficio de las copias (independencia) pero sin pagar disco extra hasta que modifiques el archivo. Pila con esto si trabajás en Linux.</p>
+<p>Eso te da el beneficio de las copias (independencia) pero sin pagar disco extra hasta que modifiques el archivo. Pila con esto: en ext4 no está disponible.</p>
 <p><strong>Optimización 2: ciclo de vida en S3 para datos fríos</strong></p>
-<p>Si tu dataset es <strong>reproducible</strong> desde el <code>dvc.yaml</code> (lo podés regenerar corriendo <code>dvc repro</code>), podés moverlo a Glacier después de 90 días sin riesgo. Te baja costos ~80%:</p>
+<p>Si tu dataset es <strong>reproducible</strong> desde el <code>dvc.yaml</code> (lo podés regenerar corriendo <code>dvc repro</code>), podés moverlo a Glacier después de 90 días sin riesgo. Te baja mucho el costo de almacenamiento (orden de magnitud: ~80% por GB):</p>
 <pre><code class="language-bash"># Política de ciclo de vida en S3 (configurar en consola o IaC):
 {
   "Rules": [{
@@ -745,10 +740,10 @@ dvc checkout</code></pre>
     }]
   }]
 }</code></pre>
-<p>Y combinarlo con <code>dvc gc --cloud --keep-refs</code> para limitar qué se borra del remote:</p>
-<pre><code class="language-bash">dvc gc --cloud --keep-refs --keep-tags released
-# solo borra artifacts que NO tienen el tag 'released'</code></pre>
-<p>Trade-off crítico: <strong>si tus datos NO son reproducibles</strong> (los compraste, los scrapeaste una vez, o son de un evento que ya pasó), NO los muevas a Glacier barato. El restore de Glacier toma horas y cuesta plata. En ese caso, configurá <code>dvc remote modify myremote storage_class STANDARD</code> y dejá la factura tranquila.</p>
+<p>Y combinarlo con <code>dvc gc --cloud</code> indicando el alcance, para limitar qué se borra del remote:</p>
+<pre><code class="language-bash">dvc gc --cloud --workspace --all-tags --all-branches
+# conserva lo que referencia el workspace, cualquier rama o tag; borra del remote lo demas</code></pre>
+<p>Trade-off crítico: <strong>si tus datos NO son reproducibles</strong> (los compraste, los scrapeaste una vez, o son de un evento que ya pasó), NO los muevas a Glacier barato. El restore de Glacier toma horas y cuesta plata. En ese caso, no le pongas la regla de ciclo de vida y dejalos en S3 Standard: la factura es predecible.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong>Tu "fuente de verdad" ya no es un chat de Slack</strong>: el <code>dvc.lock</code> + el remote storage te dan reproducibilidad byte-a-byte con costo O(1) para responder "¿qué datos usó este modelo?".</li>
@@ -757,14 +752,14 @@ dvc checkout</code></pre>
   <li><strong>Los costos de storage dejan de ser un black box</strong>: el remote lo configurás, versionado con ciclo de vida, auditable. Esa es una conversación que tu CFO entiende sin que le expliques qué es "un checkpoint de transformer".</li>
 </ul>
 <p>Mini-checklist antes de subir a producción:</p>
-<pre><code class="language-text">[ ] dvc repro corre limpio desde cero (incluyendo --no-cache)?
+<pre><code class="language-text">[ ] dvc repro corre limpio desde cero (incluyendo --force --no-run-cache)?
 [ ] dvc pull en una maquina nueva funciona sin credenciales hardcoded?
-[ ] dvc fsck reporta 0 errores?
+[ ] dvc status -c no reporta diferencias con el remote?
 [ ] dvc metrics show muestra el AUC/accuracy esperado?
 [ ] dvc.lock y .dvc/ estan en el ultimo commit?
 [ ] params.yaml tiene TODOS los hiperparametros (nada hardcoded)?
 [ ] El remote storage esta configurado con versionado y ciclo de vida?</code></pre>
-<p>Y recordá esto: DVC <strong>no</strong> es una alternativa a MLflow ni a Weights & Biases ni a Airflow. Es la capa de reproducibilidad sobre la que esos tres se apoyan sin saberlo. Sin DVC (o algo equivalente), MLflow te registra métricas huérfanas: ¿con qué datos se corrió ese run? Nadie sabe. La审计 que te llegue va a doler.</p>
+<p>Y recordá esto: DVC <strong>no</strong> es una alternativa a MLflow ni a Weights &amp; Biases ni a Airflow: es complementario. DVC versiona datos y pipeline; MLflow y W&amp;B registran runs y Airflow orquesta. Sin DVC (o algo equivalente), MLflow te registra métricas huérfanas: ¿con qué datos se corrió ese run? Nadie sabe. La auditoría que te llegue va a doler.</p>
 <p>Hagale pues, montá un <code>dvc init</code> hoy, así sea en un side project. Cuando te toque defender un modelo en una auditoría, o cuando un colega nuevo pregunte "¿de dónde salió esto?", la respuesta va a ser una línea en Git, no un email de tres párrafos.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
