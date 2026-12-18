@@ -142,7 +142,7 @@ $$V: s_i \mapsto [0, 1]$$
 <p>Algoritmos de busqueda. BFS con beam width $b$: generas $k$ candidatos por nodo, evaluas los $k \cdot |\text{frontier}|$ nodos, conservas los top-$b$. DFS con umbral $\tau$: exploras una ruta; si $V(s) < \tau$, retrocedes y pruebas otra. BFS es mas robusto, DFS es mas barato en evaluations.</p>
 <p>La respuesta final es la hoja de mayor puntaje:</p>
 $$a^* = \arg\max_{a \in \text{hojas}(T)} V(a)$$
-<p>La complejidad total es $O(b^d)$ llamadas al LLM, donde $b$ es el factor de ramificacion efectivo (despues de podar) y $d$ la profundidad maxima. Sin poda es $O(k^d)$, explosivo. Por eso la poda no es opcional en produccion.</p>
+<p>Con BFS y beam width fijo $b$, el costo es del orden de $O(d \cdot b \cdot k)$ llamadas al LLM (lineal en la profundidad $d$): en cada nivel expandes a lo sumo $b$ nodos y evaluas $k$ hijos por cada uno. Sin poda ni beam (enumerando todo el arbol) es $O(k^d)$, explosivo. Por eso la poda no es opcional en produccion.</p>
 <h2>2. Como Tree of Thoughts resuelve esto por vos</h2>
 <p>El pipeline de ToT tiene cinco fases:</p>
 <ol>
@@ -167,33 +167,39 @@ $$a^* = \arg\max_{a \in \text{hojas}(T)} V(a)$$
          V=0.7     V=0.9     V=0.5
                               |
                           [t3,1] V=0.92                      &lt;- hoja = respuesta</code></pre>
-<p>La poda es lo que hace ToT tractable. Sin ella, en profundidad 4 con branching 3 son 81 nodos; en profundidad 5 son 243. Con poda agresiva ($\tau = 0.5$), te quedas con 15-30 nodos efectivos. La diferencia entre pagar 5 centavos por query y pagar 50.</p>
+<p>La poda es lo que hace ToT tractable. Sin ella, en profundidad 4 con branching 3 son 81 nodos; en profundidad 5 son 243. Con poda agresiva ($\tau = 0.5$) y un beam chico, la cantidad de nodos evaluados baja a una fraccion (el orden de magnitud depende de tu problema). Esa es la diferencia entre pagar centavos por query y pagar mucho mas.</p>
 <p>Un detalle que nadie menciona en los tutoriales: el <strong>evaluador es el cuello de botella de calidad</strong>. Si el LLM puntua mal sus propias rutas, todo el sistema se sesga aunque el generador sea brillante. En la seccion 6 muestro como detectarlo.</p>
 <h2>3. langchain_experimental: Uso Directo y Casos de Control Fino</h2>
 <p><code>langchain_experimental</code> expone un modulo <code>tot</code> con <code>ToTChain</code>. Lo probe en su dia y mi conclusion: sirve para prototipos rapidos, se rompe en produccion. Las razones concretas:</p>
 <ul>
   <li>El output parser es fragil; un JSON malformado del LLM revienta la cadena.</li>
   <li>No hay control fino sobre concurrencia, una llamada a la vez por defecto.</li>
-  <li>El evaluador esta acoplado a un prompt template fijo; no podes inyectar rubricas custom.</li>
+  <li>La estrategia de busqueda viene fija (el controlador de ToT recorre el arbol en profundidad con memoria); no podes cambiar a BFS/beam y, para evaluar, tenes que escribir tu propio <code>ToTChecker</code>.</li>
   <li>La observabilidad es casi nula: no hay hooks para contar nodos podados, latencia por capa, ni cache hits.</li>
 </ul>
 <p>Para un demo de 10 minutos, vale. Para algo que tu empresa va a usar 6 meses, no. Cuando necesitas control real (concurrencia, evaluadores custom, observabilidad, cache de estados) te toca implementacion custom. La seccion 4 es esa implementacion.</p>
 <p>Si aun asi queres ver el API directo:</p>
-<pre><code class="language-python">from langchain_experimental.tot import ToTChain
+<pre><code class="language-python">from langchain_experimental.tot.base import ToTChain
+from langchain_experimental.tot.checker import ToTChecker
+from langchain_experimental.tot.thought import ThoughtValidity
 from langchain_openai import ChatOpenAI
+
+class RutaChecker(ToTChecker):
+    """El evaluador lo escribis vos: dice si un pensamiento es valido."""
+    def evaluate(self, problem_description, thoughts=()):
+        # Tu logica: VALID_FINAL, VALID_INTERMEDIATE o INVALID
+        return ThoughtValidity.VALID_INTERMEDIATE
 
 llm = ChatOpenAI(model="gpt-4o", temperature=0.7)
 
 chain = ToTChain(
     llm=llm,
-    strategy="BFS",
-    k=3,           # branching factor
-    c=2,           # beam width (children per layer to keep)
-    max_steps=5,
+    checker=RutaChecker(),
+    k=10,          # maximo de pensamientos a generar en total
+    c=3,           # hijos (candidatos) por pensamiento
 )
 
-result = chain.invoke({"problem": "Encuentra una ruta de 5 entregas en ventana 2h"})
-print(result["solution"])</code></pre>
+print(chain.run(problem_description="Encuentra una ruta de 5 entregas en ventana 2h"))</code></pre>
 <p>Eso corre. Pero no lo pongas en produccion sin leer la seccion 4, cuando escale te vas a enterar de cada limitacion que mencione.</p>
 <h2>4. Implementacion Production-Ready: tot_engine</h2>
 <p>Te voy a dar un motor que uso en prod. Async, type-safe, con memoizacion de estados y observabilidad incluida. Dividido en tres archivos logicos: tipos, motor, utilidades.</p>
@@ -251,7 +257,7 @@ class StateEvaluator(Protocol):
     """Interfaz para puntuar un estado."""
 
     async def __call__(self, problem: str, state: list[Thought]) -&gt; Score: ...</code></pre>
-<p>El <code>state_hash</code> es lo que te salva del problema de ciclos: si dos rutas distintas llegan al mismo estado (mismos pensamientos en distinto orden), la segunda evaluacion es gratis. Con branching 3 y beam 2, en 4 niveles puedes colapsar 30-50% de evaluations gracias a memoizacion.</p>
+<p>El <code>state_hash</code> es lo que te salva del problema de ciclos: si dos nodos terminan con exactamente la misma secuencia de pensamientos (por ejemplo, el generador repite un candidato), la segunda evaluacion es gratis. El hash depende del orden de la ruta; para colapsar estados equivalentes alcanzados por rutas distintas tendrias que normalizar el estado (por ejemplo, hashear solo el ultimo estado). Cuanto ahorras depende de cuantos estados se repiten en tu problema.</p>
 <h3>4.2 El motor principal</h3>
 <pre><code class="language-python"># tot_engine/engine.py
 from __future__ import annotations
@@ -282,6 +288,8 @@ class TreeOfThoughts:
         self._cache: dict[str, float] = {}
         self._cache_hits = 0
         self._cache_misses = 0
+        self._nodes = 0
+        self._pruned = 0
         self._sem = asyncio.Semaphore(config.concurrency)
 
     async def solve(self, problem: str) -&gt; ThoughtNode:
@@ -295,6 +303,7 @@ class TreeOfThoughts:
         for _ in range(self._cfg.max_depth):
             expanded = await asyncio.gather(*(self._expand(n) for n in frontier))
             candidates = [c for cs in expanded for c in cs]
+            self._nodes += len(candidates)
             if not candidates:
                 break
             scored = sorted(candidates, key=lambda n: n.score or 0.0, reverse=True)
@@ -302,6 +311,8 @@ class TreeOfThoughts:
             for n in frontier:
                 if n.score and (not best_leaf.score or n.score &gt; best_leaf.score):
                     best_leaf = n
+            if self._nodes &gt;= self._cfg.max_total_nodes:
+                break  # presupuesto de nodos agotado
         return best_leaf
 
     async def _expand(self, node):
@@ -322,13 +333,15 @@ class TreeOfThoughts:
                 self._cache_misses += 1
             if child.score &gt;= self._cfg.prune_threshold:
                 children.append(child)
+            else:
+                self._pruned += 1  # los podados no se guardan en el arbol
         node.children = children
         return children
 
     def cache_hit_rate(self) -&gt; float:
         total = self._cache_hits + self._cache_misses
         return self._cache_hits / total if total &gt; 0 else 0.0</code></pre>
-<p>El <code>asyncio.Semaphore</code> evita que revientes el rate limit del proveedor. El <code>_cache</code> evita pagar dos veces por el mismo estado. Con branching 3 y beam 2, en 4 niveles generas hasta $3^4 = 81$ estados; con cache son 30-40 evaluations reales.</p>
+<p>El <code>asyncio.Semaphore</code> evita que revientes el rate limit del proveedor. El <code>_cache</code> evita pagar dos veces por el mismo estado. Con branching 3 y beam 2, cada nivel evalua como maximo $2 \cdot 3 = 6$ candidatos: unos 24 en 4 niveles, contra $3^4 = 81$ hojas sin beam. El cache baja eso solo si se repiten estados.</p>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
 <pre><code class="language-python"># tot_engine/utils.py
 from __future__ import annotations
@@ -377,7 +390,7 @@ def stats_from_tree(root: ThoughtNode) -&gt; ToTStats:
             stats.best_score = node.score
             stats.best_path = node.path
         if node.score is not None and node.score &lt; 0.3:
-            stats.pruned_nodes += 1
+            stats.pruned_nodes += 1  # solo cuenta nodos de bajo score que quedaron en el arbol; el motor expone los podados en engine._pruned
         for child in node.children:
             walk(child)
 
@@ -396,7 +409,7 @@ def validate_path(path, expected_keywords, forbidden_keywords=None):
 <p><code>render_tree</code> lo metes en logs cuando un query falla; <code>stats_from_tree</code> lo mandas a Prometheus o Datadog; <code>validate_path</code> es un sanity check antes de devolver la respuesta al usuario. Sin esta capa de observabilidad, ToT es una caja negra cara.</p>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <h3>5.1 Game of 24 (caso clasico del paper original)</h3>
-<p>Cuatro numeros, operaciones $+ - \times \div$, parentesis, llegar a 24. CoT resuelve el 4% en GPT-4; ToT (BFS, depth 4, beam 5) llega al 74%. Hagale pues, probemos con $(7, 5, 6, 4)$:</p>
+<p>Cuatro numeros, operaciones $+ - \times \div$, parentesis, llegar a 24. CoT resuelve el 4% en GPT-4; ToT (BFS, 3 pasos, beam 5) llega al 74%. Hagale pues, probemos con $(7, 5, 6, 4)$:</p>
 <pre><code class="language-python"># examples/game24.py
 from fractions import Fraction
 from itertools import combinations
@@ -442,12 +455,29 @@ def game24_generator(state: list[str], k: int) -&gt; list[str]:
     return moves
 
 
+def can_reach_24(nums: list[Fraction]) -&gt; bool:
+    """Busqueda exhaustiva (pocos numeros): hay alguna forma de llegar a 24?"""
+    if len(nums) == 1:
+        return nums[0] == TARGET
+    for i, j in combinations(range(len(nums)), 2):
+        a, b = nums[i], nums[j]
+        rest = [nums[m] for m in range(len(nums)) if m not in (i, j)]
+        cands = [a + b, a - b, b - a, a * b]
+        if b != 0:
+            cands.append(a / b)
+        if a != 0:
+            cands.append(b / a)
+        if any(can_reach_24(rest + [r]) for r in cands):
+            return True
+    return False
+
+
 def game24_evaluator(state: list[str]) -&gt; Score:
     nums = parse_nums(state)
     if len(nums) == 1:
         return 1.0 if nums[0] == TARGET else 0.0
-    closest = min(nums, key=lambda x: abs(x - TARGET))
-    return 1.0 / (1.0 + float(abs(closest - TARGET)))
+    # "sure" / "impossible" como en el paper: 0.9 si todavia se puede llegar a 24
+    return 0.9 if can_reach_24(nums) else 0.0
 
 
 class SyncGen(ThoughtGenerator):
@@ -460,7 +490,7 @@ class SyncEval(StateEvaluator):
         return game24_evaluator(state)
 
 
-config = ToTConfig(max_depth=4, branching=4, beam_width=3, prune_threshold=0.0)
+config = ToTConfig(max_depth=4, branching=4, beam_width=3, prune_threshold=0.1)
 engine = TreeOfThoughts(SyncGen(), SyncEval(), config)
 # result = await engine.solve(f"Llegar a 24 con {NUMBERS}")</code></pre>
 <p>Una solucion esperada que ToT descubre: combinar 7 con 5 suma (12), combinar 6 con 4 resta (2), multiplicar (24). Verificacion manual: $(7 + 5) \times (6 - 4) = 12 \times 2 = 24$ ✓. CoT tiene que "adivinarla" en un solo paso, por eso falla el 96% de las veces.</p>
@@ -474,18 +504,19 @@ DEADLINE_MIN = 120
 
 
 def logistics_generator(problem, state, k):
-    visited = set(state)
-    pending = [s for s in STOPS if s not in visited]
-    return [",".join(state + [p]) for p in pending][:k]
+    route = state[-1].split(",") if state else []  # cada pensamiento ya es la ruta completa
+    pending = [s for s in STOPS if s not in route]
+    return [",".join(route + [p]) for p in pending][:k]
 
 
 def logistics_evaluator(problem, state):
     if not state:
         return 0.5
-    est_time = 12 * len(state)
+    route = state[-1].split(",")
+    est_time = 12 * len(route)
     if est_time &gt; DEADLINE_MIN:
         return 0.0
-    coverage = len(set(state)) / len(STOPS)
+    coverage = len(set(route)) / len(STOPS)
     return coverage * (1 - est_time / DEADLINE_MIN)
 
 
@@ -503,11 +534,11 @@ config = ToTConfig(
     max_depth=len(STOPS),
     branching=2,
     beam_width=2,
-    prune_threshold=0.3,
+    prune_threshold=0.1,
 )
 engine = TreeOfThoughts(LGen(), LEval(), config)
 # best = await engine.solve("Cubrir paradas A-E en ventana 2h")</code></pre>
-<p>Verificacion numerica: con branching 2 y beam 2 en profundidad 5 son $2^5 = 32$ rutas candidatas maximo. El evaluator descarta las que pasan de 120 min. Sin poda habrias pagado 32 evaluations; con poda real son entre 10-15.</p>
+<p>Verificacion numerica: con branching 2 y beam 2, el primer nivel evalua 2 candidatos y cada nivel siguiente como maximo $2 \cdot 2 = 4$: unas 18 evaluaciones en 5 niveles, contra $2^5 = 32$ rutas completas sin beam (en una corrida de prueba salieron 16). Con 12 minutos por parada, el limite de 120 min no se activa (5 paradas = 60 min); baja <code>DEADLINE_MIN</code> para ver la poda por plazo en accion.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>6.1 Tree explosion: el bill de OpenAI sube sin progreso</h3>
 <p><strong>Sintoma</strong>: <code>total_nodes</code> se acerca a <code>max_total_nodes</code> (80) y <code>best_score</code> se estanca en 0.6 sin mejorar.</p>
@@ -549,7 +580,7 @@ async def variance_check(evaluator, problem, state, n_evals: int = 5) -&gt; floa
 <ol>
   <li><strong>Rubrica concreta</strong>: en vez de "esta ruta es buena?", usa "la ruta cumple (a) orden logico? (b) cubre todas las paradas? (c) cabe en ventana? Puntua 0.3 por cada si".</li>
   <li><strong>Ensemble</strong>: promedia 3-5 evaluaciones del mismo estado, baja la varianza.</li>
-  <li><strong>Cambiar a heuristica deterministica</strong> cuando sea posible, Game of 24 con $1 / (1 + |x - 24|)$ no miente nunca.</li>
+  <li><strong>Cambiar a heuristica deterministica</strong> cuando sea posible, Game of 24 con una busqueda exhaustiva de si todavia se puede llegar a 24 no se equivoca.</li>
 </ol>
 <h3>6.3 Latency mata UX: 30 segundos por query</h3>
 <p><strong>Sintoma</strong>: p95 latency > 15s. Usuarios abandonan antes de ver la respuesta.</p>
@@ -581,7 +612,7 @@ class HierarchicalEvaluator:
         if cheap_score &lt; self._threshold:
             return cheap_score
         return await self._expensive(problem, state)</code></pre>
-<p><strong>Trade-off</strong>: ahorras ~60% en costo de evaluations. Riesgo: si tu <code>threshold</code> esta mal calibrado, podas candidatos que el caro hubiera rescatado. Mide con A/B en un golden set de 50-100 problemas antes de shippearlo.</p>
+<p><strong>Trade-off</strong>: ahorras una parte grande del costo de evaluations (cuanto, depende de cuantos candidatos descarte el modelo barato; medilo). Riesgo: si tu <code>threshold</code> esta mal calibrado, podas candidatos que el caro hubiera rescatado. Mide con A/B en un golden set de 50-100 problemas antes de shippearlo.</p>
 <h3>7.2 Generacion paralela con bounded concurrency</h3>
 <p>Ya esta en el motor (<code>asyncio.Semaphore</code>), pero el patron aislado te sirve para otros casos:</p>
 <pre><code class="language-python">import asyncio
@@ -597,7 +628,7 @@ async def bounded_generate(generator, problem, state, k):
 all_requests = [(p, s, k) for p, s, k in requests]
 tasks = [bounded_generate(g, p, s, k) for p, s, k in all_requests]
 results = await asyncio.gather(*tasks)</code></pre>
-<p><strong>Trade-off</strong>: 16 concurrent es seguro para OpenAI Tier 2 y Anthropic default. Tier 4 puedes subir a 50. Bajo (4-6) dejas throughput en la mesa. Empieza con 8 y ajusta segun metricas.</p>
+<p><strong>Trade-off</strong>: cuanta concurrencia aguantas depende de tu tier y de los limites de rate (RPM/TPM) de tu proveedor. Muy bajo (4-6) dejas throughput en la mesa; muy alto te llegan 429. Empieza con 8 y ajusta segun metricas.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Tree of Thoughts no es magia. Es busqueda clasica mas auto-evaluacion de LLM con presupuesto controlado. Cuando tu razonamiento es multi-paso y ramifica, CoT greedy te deja tirado. ToT te da tres cosas que CoT no:</p>
 <ul>
@@ -610,7 +641,7 @@ results = await asyncio.gather(*tasks)</code></pre>
 <ul>
   <li>Tu problema tiene estructura ramificable (math, logica, planning, codigo)?</li>
   <li>Tenes un evaluador confiable (LLM con rubrica explicita o heuristica deterministica)?</li>
-  <li>Tu budget aguanta $O(b^d)$ llamadas al LLM por query?</li>
+  <li>Tu budget aguanta $O(d \cdot b \cdot k)$ llamadas al LLM por query?</li>
   <li>Tu SLO de latency aguanta 5-15 segundos por request?</li>
   <li>Tenes observabilidad: cache hit rate, nodos podados, score distribution por capa?</li>
 </ul>

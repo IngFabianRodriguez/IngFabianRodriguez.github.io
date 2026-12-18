@@ -127,15 +127,15 @@ nav {
 <p>A las 11:47 PM del viernes tu pipeline de sentiment-analysis marca un ticket de soporte como <code>POSITIVE</code> con <code>score=0.998</code>. El sistema de triage lo manda al agente junior, que cierra el ticket como "resuelto". A las 12:30 AM el cliente publica un hilo en X con screenshots diciendo que tu empresa le arruinó el fin de semana. Tu "0.998" no se enteró. ¿Qué pasó?</p>
 <p>Tres posibilidades, todas reales:</p>
 <ol>
-  <li>El texto estaba truncado por la derecha y se perdió el sarcasmo de la última línea (los transformers son direccionales; lo del final es lo que más pesa en la decisión).</li>
+  <li>El texto estaba truncado por la derecha y se perdió el sarcasmo de la última línea (si truncas por la derecha, lo que queda fuera el modelo simplemente no lo ve, y en una queja lo decisivo suele estar al final).</li>
   <li>Estabas usando un modelo afinado en SST-2 (reseñas en inglés) para clasificar quejas en español rioplatense. El tokenizer está partiendo palabras en fragmentos sin sentido y el [CLS] no captura nada útil.</li>
   <li>La etiqueta que devolvió el modelo era <code>NEGATIVE</code>, score=0.99, pero tu pipeline estaba invirtiendo el mapeo de etiquetas porque el <code>config.json</code> de ese modelo en particular tiene <code>label2id</code> en orden invertido al de tu monitor.</li>
 </ol>
 <p>Las tres las he visto en producción. Las tres queman. Este artículo es para que a ti no te quemen.</p>
-<p>La buena noticia: hoy día, día 150 del reto, ya tenés un arsenal razonable para sentiment-analysis serio sin tener que entrenar desde cero. La mala: la pipeline de Hugging Face hace su magia muy bien hasta el momento en que no la hace, y ese momento llega <strong>siempre</strong> en producción. Lo que vamos a construir acá no es un cuaderno Jupyter bonito: es un módulo con tipos, protocolos, telemetría, batching, una calibración de umbral explícita y un set de smoke-test que se ejecuta en CI. Sin，失礼.</p>
+<p>La buena noticia: hoy día, día 150 del reto, ya tenés un arsenal razonable para sentiment-analysis serio sin tener que entrenar desde cero. La mala: la pipeline de Hugging Face hace su magia muy bien hasta el momento en que no la hace, y ese momento llega <strong>siempre</strong> en producción. Lo que vamos a construir acá no es un cuaderno Jupyter bonito: es un módulo con tipos, protocolos, telemetría, batching, una calibración de umbral explícita y un set de smoke-test que se ejecuta en CI. Sin humo.</p>
 <p>Antes de meternos, dos aclaraciones que ahorran tres meses de frustración:</p>
 <ul>
-  <li><strong>Sentiment-analysis NO es un problema de NLP "fácil"</strong>. Hay benchmarks enteros dedicados a sarcasmo, code-switching, mixto y negación. Un modelo afinado en SST-2 te clava el 92% de las reseñas de Amazon y se va al 60% en tweets de soporte en español rioplatense.</li>
+  <li><strong>Sentiment-analysis NO es un problema de NLP "fácil"</strong>. Hay benchmarks enteros dedicados a sarcasmo, code-switching, mixto y negación. Un modelo afinado en SST-2 rinde bien en reseñas en inglés y se cae fuerte en tweets de soporte en español rioplatense (no tiene por qué generalizar fuera de su dominio ni de su idioma).</li>
   <li><strong>El <code>score</code> que devuelve la pipeline NO es una probabilidad calibrada</strong>. Es el softmax sobre los logits. Para calibrar de verdad necesitas temperature scaling. Cubrimos esto al final.</li>
 </ul>
 <h2>1. Que es Analisis de Sentimiento? (Y por que deberia importarte)</h2>
@@ -147,7 +147,7 @@ nav {
   <li><strong>Contenido explícito</strong>: "amo esto" vs "esto es basura".</li>
   <li><strong>Contexto implícito</strong>: lo que NO se dice, las elipsis, las pausas largas, las frases demasiado amables antes del golpe.</li>
 </ul>
-<p>El transformer hace exactamente lo mismo, pero a 60 tokens por milisegundo en una A10G. Y al igual que el portero, se puede equivocar feo cuando el contexto es ambiguo, cuando el sarcasmo se cruza en el camino, o cuando el dialecto no lo conoce. Para bien o para mal, esta es la función que más desplegamos en producción en Latam y la que más asumimos "que ya funciona". Asumirlo es la primera causa de incidentes reportados como "el modelo se puso raro". El modelo no se puso raro: vos no mediste su margen de error real contra tu distribución.</p>
+<p>El transformer hace exactamente lo mismo, pero a decenas de miles de tokens por segundo en una GPU. Y al igual que el portero, se puede equivocar feo cuando el contexto es ambiguo, cuando el sarcasmo se cruza en el camino, o cuando el dialecto no lo conoce. Para bien o para mal, esta es la función que más desplegamos en producción en Latam y la que más asumimos "que ya funciona". Asumirlo es la primera causa de incidentes reportados como "el modelo se puso raro". El modelo no se puso raro: vos no mediste su margen de error real contra tu distribución.</p>
 <h3>1.2 La matematica formal, simbolo por simbolo</h3>
 <p>El problema formal es <strong>clasificacion multi-clase sobre una secuencia de tokens</strong>. Dada una entrada</p>
 $$x = (x_1, x_2, \ldots, x_n), \quad x_i \in \mathcal{V}$$
@@ -166,7 +166,7 @@ $$p_\theta(y = \text{POS} \mid x) = \frac{\exp(z_{\text{POS}})}{\exp(z_{\text{PO
 $$\mathcal{L}(\theta) = -\frac{1}{N} \sum_{i=1}^{N} \log p_\theta(y_i \mid x_i)$$
 <p>Truco numérico indispensable (log-sum-exp): PyTorch nunca calcula $\log \text{softmax}(z)$ aplicando primero softmax y después log. Lo hace así:</p>
 $$\log \text{softmax}(z)_k = (z_k - m) - \log \sum_{j=1}^{K} \exp(z_j - m), \quad m = \max_j z_j$$
-<p>Ese $m$ evita que $\exp$ se desborde a <code>inf</code>. Si ves <code>NaN</code> en producción, casi siempre es porque se te coló un logit de 200 sin clamping aguas arriba, o estás corriendo el modelo en fp16 sin <code>LossScaler</code>.</p>
+<p>Ese $m$ evita que $\exp$ se desborde a <code>inf</code>. Si ves <code>NaN</code> en producción, casi siempre es un overflow en las activaciones por correr el modelo en fp16 (o entradas corruptas), no el softmax: el truco de arriba ya lo protege de logits grandes.</p>
 <h2>2. Como transformers.pipeline("sentiment-analysis") resuelve esto por vos</h2>
 <p>Detrás de esa sola línea hay cinco pasos ejecutados secuencialmente. Saber cuáles son te salva cuando algo se rompe:</p>
 <ol>
@@ -207,7 +207,7 @@ print(clf("I love this product"))
 # Caso 1: top_k explicito. Necesario para calibrar umbrales y ROC.
 clf = pipeline(task="sentiment-analysis", model="distilbert-base-uncased-finetuned-sst-2-english")
 all_scores = clf("The food was great but the service was awful", top_k=2)
-# -&gt; [[{'label': 'NEGATIVE', 'score': 0.71}, {'label': 'POSITIVE', 'score': 0.29}]]
+# -&gt; [{'label': 'NEGATIVE', 'score': 0.71}, {'label': 'POSITIVE', 'score': 0.29}]  (valores ilustrativos)
 
 # Caso 2: batch_size explicito para inferencia GPU
 clf_batch = pipeline(
@@ -217,7 +217,7 @@ clf_batch = pipeline(
     batch_size=32,
 )
 texts = ["good", "bad", "ok"] * 100
-results = clf_batch(texts)  # ~10x mas rapido que clf(texts) en GPU
+results = clf_batch(texts)  # mucho mas rapido que batch_size=1 en GPU (cuanto, depende del hardware)
 
 # Caso 3: modelos multi-clase (3 etiquetas)
 clf_3label = pipeline(
@@ -260,12 +260,12 @@ class SentimentVerdict:
 
     @property
     def margin(self) -&gt; float:
-        """Distancia de la clase ganadora al 0.5 (decision neutral)."""
+        """Diferencia entre la probabilidad ganadora y la perdedora (binario): 2*score - 1."""
         return abs(2.0 * self.score - 1.0)
 
     @property
     def is_confident(self) -&gt; bool:
-        """True si el margen supera 0.70 (umbral calibrado, ver Seccion 7)."""
+        """True si el margen supera 0.70 (umbral de partida: calibralo con tu set; ver Seccion 7)."""
         return self.margin &gt;= 0.70
 
 
@@ -366,7 +366,7 @@ def _to_verdict(raw: list[dict], elapsed_ms: float) -&gt; SentimentVerdict:
 <p><code>sentiment_guard/engine.py</code>. Tres detalles que parecen menores pero te salvan en producción:</p>
 <ul>
   <li><code>top_k=None</code> en <code>predict_batch</code>: te devuelve TODAS las clases, no solo la ganadora. Sin eso perdés el softmax completo y no podés hacer thresholding serio.</li>
-  <li><code>_warmup()</code>: el primer request en GPU paga compilación de kernels CUDA + allocator priming. Sin warmup, ese primer request tarda 3-8 segundos y aparece como incidente.</li>
+  <li><code>_warmup()</code>: el primer request en GPU paga compilación de kernels CUDA + allocator priming. Sin warmup, ese primer request puede tardar varios segundos y aparece como incidente.</li>
   <li><code>device</code> auto-detectado con <code>torch.cuda.is_available()</code>. Pasalo explícito cuando corras en container (<code>device="cuda:0"</code> o <code>device=0</code>).</li>
 </ul>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
@@ -432,8 +432,9 @@ if __name__ == "__main__":
     engine = TransformerSentimentEngine()
     metrics = smoke_test(engine)
     print(f"smoke_test: {metrics}")
-    # Esperado: {'accuracy': 1.0, 'n': 6.0} en CPU con distilbert-base-uncased-finetuned-sst-2-english</code></pre>
-<p><code>sentiment_guard/eval.py</code>. El <code>SMOKE_TEST</code> es deliberado: la línea 5 ("the packaging was nice but the product itself is mid") es un caso de <strong>negación intra-oracional</strong>. Un modelo que solo ve keywords fallaría acá. DistilBERT-SST2 lo clava porque fue afinado sobre SST-2 (sentences con estructura completa). Confirma empíricamente que tu modelo no es keyword-based.</p>
+    # Esperado: accuracy cercana a 1.0 con distilbert-base-uncased-finetuned-sst-2-english
+    # (el caso 5 es el mas fragil; si falla, revisa tambien tu version del modelo)</code></pre>
+<p><code>sentiment_guard/eval.py</code>. El <code>SMOKE_TEST</code> es deliberado: la línea 5 ("the packaging was nice but the product itself is mid") es un caso de <strong>contraste intra-oracional</strong> ("nice but ... mid"). Un modelo que solo ve keywords positivas fallaría acá. DistilBERT-SST2 suele acertarlo porque fue afinado sobre SST-2 (frases con estructura completa). Úsalo para comprobar empíricamente que tu modelo no es keyword-based.</p>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <p><strong>Caso 1 — Triage automático de tickets de soporte.</strong> Antes de habilitar auto-respuesta, querés saber qué tan rápido y con qué confianza clasifica un batch real.</p>
 <pre><code class="language-python">from sentiment_guard.engine import TransformerSentimentEngine
@@ -453,11 +454,12 @@ tickets = [
 verdicts = engine.predict_batch(tickets)
 report = coverage_report(verdicts)
 print(report)
-# Esperado en CPU i5-11400, batch_size=64, max_length=256:
+# Salida ilustrativa (orden de magnitud, no medida). Ojo: este modelo SST-2 es de
+# ingles y los tickets estan en espanol, asi que sus etiquetas aqui son poco fiables.
 # {'n': 250.0, 'pos_ratio': ~0.32, 'neg_ratio': ~0.68,
 #  'avg_margin': ~0.78, 'avg_latency_ms': ~7.5, 'low_confidence_ratio': ~0.10}</code></pre>
 <p>Si <code>low_confidence_ratio > 0.25</code>, esos tickets NO deberían ir al flujo automático. El umbral 0.25 es un punto de partida; calibrá con tu set etiquetado.</p>
-<p><strong>Caso 2 — Detección de negación + sarcasm filter (heurístico combinado).</strong> El transformer no es infalible con sarcasmo del tipo "yeah, <em>great</em> service" escrito en serio. Sumá un filtro de笑いトークン de negación previo:</p>
+<p><strong>Caso 2 — Detección de negación + sarcasm filter (heurístico combinado).</strong> El transformer no es infalible con sarcasmo del tipo "yeah, <em>great</em> service" escrito en serio. Sumá un filtro heurístico de negación previo:</p>
 <pre><code class="language-python">import re
 
 NEGATION_HINTS = re.compile(
@@ -487,11 +489,11 @@ for t in tickets:
     model_name="cardiffnlp/twitter-roberta-base-sentiment-latest",
     batch_size=32,
 )
-# Esperado para "It works, nothing special":
+# Esperado (ilustrativo) para "It works, nothing special":
 # label='neutral', score=0.61, margin=0.22 -&gt; is_confident=False
 # Esto es JUSTO lo que queres: marca "neutral" pero con margen bajo,
 # para que en produccion decidas si etiquetar como 'no accionable'.</code></pre>
-<p>Para <code>cardiffnlp/twitter-roberta-base-sentiment-latest</code>, las etiquetas son <code>negative / neutral / positive</code> (lowercase). Tu enum <code>SentimentLabel</code> solo tiene POSITIVE/NEGATIVE. Decidí qué hacer con <code>neutral</code>: o lo mapeás a <code>NEGATIVE</code> (conservador para soporte) o lo descartás como no-op. No hay respuesta universal.</p>
+<p>Para <code>cardiffnlp/twitter-roberta-base-sentiment-latest</code>, las etiquetas son <code>negative / neutral / positive</code> (lowercase). Tu enum <code>SentimentLabel</code> solo tiene POSITIVE/NEGATIVE: con este modelo, <code>SentimentLabel(winner["label"])</code> lanza <code>ValueError</code>. Antes de usarlo, agrega <code>NEUTRAL</code> al enum y normaliza con <code>.upper()</code> en <code>_to_verdict</code>. Después decidí qué hacer con <code>neutral</code>: o lo mapeás a <code>NEGATIVE</code> (conservador para soporte) o lo descartás como no-op. No hay respuesta universal.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <p><strong>Problema 1 — "Devuelve POSITIVE con score 0.99 en un ticket claramente negativo".</strong></p>
 <p>Reproducción mínima:</p>
@@ -506,7 +508,7 @@ text = (
 )
 v = engine.predict(text)
 print(v)
-# Esperado con max_length=64: label=POSITIVE, score=0.71
+# Esperado con max_length=64 (ilustrativo, no medido): label=POSITIVE, score=0.71
 # Razon: la negacion y la amenaza estan al FINAL (posicion 50+),
 # y la truncacion por defecto recorta la DERECHA.
 # El modelo solo vio "Su servicio fue magnifico durante meses, ..."</code></pre>
@@ -515,14 +517,14 @@ print(v)
 <ol>
   <li>Subir <code>max_length</code> (256 o 512 según el modelo).</li>
   <li>Cambiar <code>truncation_side="left"</code> con <code>tokenizer.truncation_side = "left"</code>. Esto preserva el cierre, donde suele estar la negación y el sarcasmo.</li>
-  <li>Longformer/BigBird si realmente necesitás >512 tokens, aunque la latencia se duplica.</li>
+  <li>Longformer/BigBird si realmente necesitás >512 tokens, aunque la latencia sube bastante.</li>
 </ol>
 <p><strong>Problema 2 — "Funciona perfecto en el notebook, en el pod de Kubernetes todo es NEGATIVE".</strong></p>
 <p>La causa suele ser una de tres:</p>
 <ul>
-  <li><strong>fp16 sin scaling</strong>: corriendo el modelo en <code>torch.float16</code> en GPU sin <code>GradScaler</code>. Solución: cargar el modelo explícitamente en fp32, o usar <code>torch.amp.autocast</code>.</li>
+  <li><strong>fp16</strong>: corriendo el modelo en <code>torch.float16</code> en GPU, algunas activaciones desbordan y los logits salen degenerados (el <code>GradScaler</code> es solo de entrenamiento). Solución: cargar el modelo explícitamente en fp32, o usar <code>torch.amp.autocast</code>.</li>
   <li><strong>Device mismatch</strong>: pasaste <code>device="cuda"</code> pero el pod no tiene GPU. La pipeline cae a CPU, que sigue funcionando, pero agregás inconsistencias de timing que rompen tests que dependen de latencia.</li>
-  <li><strong>Modelo descargado parcialmente</strong>: Hugging Face a veces trunca downloads si el cache está corrupto. Solución: <code>huggingface-cli delete-cache && rm -rf ~/.cache/huggingface</code>.</li>
+  <li><strong>Modelo descargado parcialmente</strong>: Hugging Face a veces trunca downloads si el cache está corrupto. Solución: borra del cache solo ese modelo (<code>huggingface-cli delete-cache</code>) y vuelve a descargarlo.</li>
 </ul>
 <pre><code class="language-python"># Diagnostico rapido: imprime device real y dtype
 print("device:", engine.device, "dtype:", engine._pipeline.model.dtype)
@@ -545,7 +547,7 @@ if report["pos_ratio"] &lt; 0.05 or report["pos_ratio"] &gt; 0.95:
 
 # Usa este collator SOLO en fine-tuning, no en pipeline inference
 collator = DataCollatorWithPadding(tokenizer=engine._tokenizer, padding="longest")</code></pre>
-<p>En inference, la pipeline ya hace dynamic padding por lote internamente. Lo que sí podés hacer: ordenar textos por longitud antes de mandarlos en batches. PyTorch <code>DataLoaderSampler</code> lo hace automático. Para <code>transformers.pipeline</code>, agrupá manualmente:</p>
+<p>En inference, la pipeline ya hace dynamic padding por lote internamente. Lo que sí podés hacer: ordenar textos por longitud antes de mandarlos en batches. En entrenamiento esto se hace con un sampler que agrupa por longitud (por ejemplo <code>group_by_length=True</code> en el <code>Trainer</code>). Para <code>transformers.pipeline</code>, agrupá manualmente:</p>
 <pre><code class="language-python">def predict_sorted(engine, texts: list[str]) -&gt; list[SentimentVerdict]:
     pairs = sorted(enumerate(texts), key=lambda p: len(p[1]))
     sorted_texts = [t for _, t in pairs]
@@ -555,7 +557,7 @@ collator = DataCollatorWithPadding(tokenizer=engine._tokenizer, padding="longest
     for sorted_idx, (orig_idx, _) in enumerate(pairs):
         reordered[orig_idx] = verdicts[sorted_idx]
     return reordered</code></pre>
-<p><strong>Trade-off</strong>: agregás un sort O(n log n) por batch, pero la inferencia GPU pasa de secuencias variable-length-padding-a-256 a sequences-padded-a-promedio-80. <strong>Ganancia medida: 35-45% más throughput</strong> en GPU con batch_size=64 en DistilBERT-SST2, en CPU la mejora es menor (5-10%).</p>
+<p><strong>Trade-off</strong>: agregás un sort O(n log n) por batch, pero la inferencia GPU pasa de secuencias variable-length-padding-a-256 a sequences-padded-a-promedio-80. <strong>Ganancia esperada</strong> (orden de magnitud, mídela en tu hardware): mejora apreciable de throughput en GPU con batch_size grande, bastante menor en CPU.</p>
 <p><strong>Optimización 2 — Temperature scaling para calibrar el <code>score</code></strong>.</p>
 <p>Los <code>score</code> que devuelve la pipeline son probabilidades post-softmax, pero NO están calibradas. Si necesitás que <code>score=0.90</code> signifique "90% de las veces que digo esto, es POSITIVE", necesitás temperature scaling:</p>
 $$\hat{p}(y = c_k \mid x) = \text{softmax}\left(\frac{z}{T}\right)_k$$
@@ -585,14 +587,15 @@ def find_temperature(model, val_loader):
 
     res = minimize_scalar(nll, bounds=(0.1, 5.0), method="bounded")
     return res.x  # T optimo
-# Aplicar: con T=1.5 (tipico), el ECE baja de ~0.08 a ~0.02 en SST-2.</code></pre>
+# Aplicar: con T > 1 (tipico en modelos sobreconfiados) el ECE suele bajar notoriamente;
+# mide el tuyo sobre un set de validacion.</code></pre>
 <p><strong>Trade-off</strong>: agregás un set de validación etiquetado (200-1000 ejemplos mínimos) y un paso de optimización. Ganancia: la métrica ECE (Expected Calibration Error) baja notoriamente, lo que te permite tomar decisiones de umbral con confianza. Si tu caso es "todo lo de score > 0.85 va a auto-respuesta", necesitas calibración o vas a meter la pata.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Resumen ejecutivo en bullets, para que pegues esto en el README del equipo:</p>
 <ul>
   <li><strong>Contrato explícito primero</strong> (<code>SentimentAnalyzer</code> Protocol + <code>SentimentVerdict</code> frozen dataclass). Te permite swap entre HF pipeline, ONNX Runtime, y vLLM sin tocar el resto del sistema. No hay fiesta sin contrato.</li>
   <li><strong><code>top_k=None</code> por defecto</strong> en <code>predict_batch</code>. Sin el softmax completo no podés hacer thresholding serio. Punto.</li>
-  <li><strong>Warmup obligatorio</strong> en GPU. El primer request paga 3-8s de kernel compile y aparece como incidente. Heurística: si ves un p99 de latencia >3s en los primeros 100 requests, es warmup, no degradation.</li>
+  <li><strong>Warmup obligatorio</strong> en GPU. El primer request paga varios segundos de inicialización de CUDA y aparece como incidente. Heurística: si ves picos de latencia de segundos solo en los primeros requests, es warmup, no degradation.</li>
   <li><strong>Calibración de <code>score</code> con temperature scaling</strong> si vas a tomar decisiones de negocio con umbrales duros.</li>
   <li><strong>Monitorizar distribución de predicciones</strong>, no accuracy agregada. Drift es lo que mata.</li>
   <li><strong>Threshold de margen explícito</strong> (<code>is_confident</code> con <code>margin >= 0.70</code>). Los casos abajo del umbral NO deben ir al flujo automático.</li>

@@ -132,7 +132,7 @@ nav {
 <p>Un model hub hace exactamente eso, pero con artefactos de ML:</p>
 <ul>
   <li><strong>Catalogo centralizado</strong>: miles de modelos indexados, con tags, licencias, metricas publicadas.</li>
-  <li><strong>Identificacion inmutable</strong>: cada modelo tiene un hash criptografico (SHA256). Si dos bytes cambian, el hash cambia. No hay ambiguedad.</li>
+  <li><strong>Identificacion inmutable</strong>: cada revision tiene un commit hash (Git) y cada archivo grande (LFS) un SHA256. Si dos bytes cambian, el hash cambia. No hay ambiguedad.</li>
   <li><strong>Versionado con linaje</strong>: cada revision sabe de donde viene (parent commit, dataset usado, hiperparametros).</li>
   <li><strong>Provenance</strong>: model card con quien lo entreno, con que datos, con que metricas, bajo que licencia.</li>
   <li><strong>Distribucion</strong>: CDN para que el download no demore 40 minutos desde un server en Frankfurt.</li>
@@ -164,7 +164,7 @@ $$H = \Big( \mathcal{M}, \mathcal{V}, \mathcal{E}, \text{ref} \Big)$$
 </ul>
 <p>La ventaja formal del CAS es que podes verificar la integridad sin confiar en el servidor:</p>
 $$\text{verify}(W_i, c_i, t_i, h_i) = \begin{cases} \text{true} & \text{si } \text{SHA256}(W_i \| c_i \| t_i) = h_i \\ \text{false} & \text{si no} \end{cases}$$
-<p>Esto es exactamente lo que hace el comando <code>huggingface-cli download</code> cuando vuelve a leer el archivo despues de bajarlo: <strong>confia en el hash, no en el transporte</strong>.</p>
+<p>Este es el modelo idealizado. En la practica el Hub no calcula un unico hash sobre $W_i \| c_i \| t_i$: identifica la revision con un commit hash de Git y cada archivo grande con su SHA256 (LFS). La idea es la misma: <strong>confia en el hash, no en el transporte</strong>, y si necesitas verificacion de extremo a extremo recalculas el hash tu mismo (como hacen <code>_sha256_dir</code> y <code>snapshot_manifest</code> mas abajo).</p>
 <h2>2. Como huggingface-cli resuelve esto por vos</h2>
 <p>El Hugging Face Hub no es magia. Es una combinacion de tres tecnologias que ya conoces:</p>
 <ol>
@@ -195,7 +195,7 @@ $$\text{verify}(W_i, c_i, t_i, h_i) = \begin{cases} \text{true} & \text{si } \te
        │ Verificacion SHA256 local
        ▼
    ✓ Archivo integro</code></pre>
-<p>El detalle clave es el <strong>ETag</strong>: cada blob LFS tiene un header HTTP <code>ETag</code> con el SHA256. El cliente lo compara contra el SHA256 esperado despues de la descarga. Si la red corrompio un byte, el hash no coincide y el cliente reintenta. Es CAS aplicado al transporte, y es la razon por la que descargar el mismo modelo dos veces desde maquinas distintas te da <strong>bytes identicos</strong>.</p>
+<p>El detalle clave es el <strong>ETag</strong>: cada blob LFS tiene un header HTTP <code>ETag</code> con el SHA256. El cliente usa ese ETag para nombrar el blob en el cache y detectar si cambio, y comprueba el tamano de lo descargado; no recalcula el SHA256 por defecto, asi que para una verificacion fuerte lo recalculas tu y lo comparas con el esperado. Es CAS aplicado al transporte, y es la razon por la que descargar el mismo modelo dos veces desde maquinas distintas te da <strong>bytes identicos</strong>.</p>
 <h2>3. huggingface-cli: Uso Directo y Casos de Control Fino</h2>
 <p>Los comandos que vas a usar el 90% del tiempo:</p>
 <pre><code class="language-bash"># Login (crea ~/.cache/huggingface/token)
@@ -217,12 +217,12 @@ huggingface-cli download google-bert/bert-base-uncased --revision 3b5d3a6
 huggingface-cli upload mi-org/mi-modelo ./mi-modelo-v1 . \
     --commit-message "Release v1.0: trained on dataset X"
 
-# Crear repo (privado por defecto en tu namespace)
+# Crear repo (publico por defecto; --private lo hace privado)
 huggingface-cli repo create mi-modelo-privado --type model --private
 
 # Listar archivos de un repo
-huggingface-cli repo files mi-org/mi-modelo --revision main</code></pre>
-<p>El control fino vive en las flags: <code>--token</code>, <code>--revision</code>, <code>--include</code>, <code>--exclude</code>, <code>--cache-dir</code>, <code>--local-dir</code>, <code>--force-download</code>, <code>--resume-download</code>. El comando <code>download</code> no es un wrapper de <code>wget</code>: entiende el modelo como unidad y respeta el DAG de versiones.</p>
+python -c "from huggingface_hub import list_repo_files; print(list_repo_files('mi-org/mi-modelo', revision='main'))"</code></pre>
+<p>El control fino vive en las flags: <code>--token</code>, <code>--revision</code>, <code>--include</code>, <code>--exclude</code>, <code>--cache-dir</code>, <code>--local-dir</code>, <code>--force-download</code>. El comando <code>download</code> no es un wrapper de <code>wget</code>: entiende el modelo como unidad y respeta el DAG de versiones.</p>
 <h2>4. Implementacion Production-Ready: ModelRegistry</h2>
 <p>Vamos a construir un servicio Python que envuelve la CLI con retries, verificacion, auditoria y un API tipado. Esto es lo que va dentro de una plataforma seria.</p>
 <h3>4.1 Tipos y protocolos</h3>
@@ -247,7 +247,7 @@ class Revision:
     """Identifica una revision inmutable de un modelo en el hub."""
     repo_id: str          # 'org/model-name'
     revision: str         # commit hash, branch o tag
-    etag: str | None      # SHA256 esperado (del header ETag LFS)
+    etag: str | None = None   # SHA256 esperado (del header ETag LFS)
 
     @property
     def is_pinned(self) -&gt; bool:
@@ -346,15 +346,15 @@ class HuggingFaceRegistry:
         ) from last_err
 
     def upload(self, rev: Revision, local_dir: Path, message: str) -&gt; str:
-        """Sube un directorio como nueva revision. Devuelve el identificador aplicado."""
-        self._api.upload_folder(
+        """Sube un directorio como nueva revision. Devuelve el commit hash resultante."""
+        info = self._api.upload_folder(
             folder_path=str(local_dir),
             repo_id=rev.repo_id,
             revision=rev.revision,
             commit_message=message,
             token=self._token,
         )
-        return rev.revision
+        return info.oid
 
     @staticmethod
     def _sha256_dir(path: Path) -&gt; str:
@@ -456,13 +456,14 @@ print(f"Release OK: {len(manifest)} archivos, {artifact.bytes_downloaded / 1e9:.
 SRC = "meta-llama/Llama-3.1-8B-Instruct"
 DEST = "mi-org-internal/llama-3.1-8b-mirror"
 
-registry = HuggingFaceRegistry(token=HF_TOKEN)
+registry = HuggingFaceRegistry()  # toma HF_TOKEN del entorno
 rev = Revision(repo_id=SRC, revision="main", etag=None)
 
 # Descarga legal con tu token gated.
 artifact = registry.download(rev, PullPolicy(max_retries=5))
 
-# Sube a tu namespace privado. El commit hash que devuelve es tu nuevo pin.
+# Sube a tu namespace privado (el repo DEST debe existir: huggingface-cli repo create ... --private).
+# El commit hash que devuelve es tu nuevo pin.
 commit = registry.upload(
     Revision(repo_id=DEST, revision="main", etag=None),
     artifact.local_path,
@@ -487,7 +488,7 @@ for run_label, rev_str in [("run-1", "abc1234"), ("run-2", "def5678")]:
     print(f"{run_label}: {len(manifest)} archivos, "
           f"hash dir = {art.sha256_verified[:12]}")</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
-<p><strong>Problema 1: 401 Unauthorized al descargar un modelo gated.</strong></p>
+<p><strong>Problema 1: 401/403 al descargar un modelo gated</strong> (401 si no mandas token, 403 si tu cuenta no tiene acceso).</p>
 <p>Sintoma:</p>
 <pre><code class="language-text">403 Forbidden: gated repo. You must accept the license to access this model.</code></pre>
 <p>Deteccion numerica: el header HTTP de respuesta trae <code>X-Error-Code: GatedRepo</code>. Tu script lo captura como <code>HfHubHTTPError</code> con codigo 403.</p>
@@ -502,7 +503,7 @@ for run_label, rev_str in [("run-1", "abc1234"), ("run-2", "def5678")]:
 <p>Sintoma: el archivo se descargo, pero al verificar el SHA local contra el ETag del servidor, no coinciden.</p>
 <p>Deteccion: el codigo de arriba compara <code>artifact.sha256_verified</code> con <code>EXPECTED_SHA</code>. Si difieren, hay corrupcion en el camino. Casi siempre es uno de tres:</p>
 <ol>
-  <li>Proxy corporativo que comprime/recomprime y rompe el hash. <strong>Solucion</strong>: configurar <code>--no-proxy</code> o descargar via un endpoint que respete el contenido binario literal.</li>
+  <li>Proxy corporativo que comprime/recomprime y rompe el hash. <strong>Solucion</strong>: excluir el host del Hub del proxy (variable <code>NO_PROXY</code>) o descargar via un endpoint que respete el contenido binario literal.</li>
   <li>Disco local con bit-flip (raro pero pasa en hardware viejo). <strong>Solucion</strong>: re-descargar con <code>--force-download</code> y medir la tasa de error con <code>dmesg | grep -i error</code>.</li>
   <li>Mirror/cache intermedio que sirvio una version vieja. <strong>Solucion</strong>: usar el endpoint oficial <code>huggingface.co</code> directamente, no un mirror regional que no actualiza sus blobs LFS.</li>
 </ol>
@@ -511,7 +512,7 @@ for run_label, rev_str in [("run-1", "abc1234"), ("run-2", "def5678")]:
 <p>Soluciones:</p>
 <ol>
   <li>Subir el <code>retry_backoff_s</code> y <code>max_retries</code> en <code>PullPolicy</code> hasta que la situacion se calme.</li>
-  <li>Si tu equipo descarga el mismo modelo muchas veces, <strong>compartir el cache</strong> montando el mismo <code>cache_dir</code> (NFS, EFS, ReadWriteMany PVC en Kubernetes). El hub es addressable por contenido, asi que es seguro compartir snapshots entre maquinas: el SHA256 garantiza que todos ven lo mismo.</li>
+  <li>Si tu equipo descarga el mismo modelo muchas veces, <strong>compartir el cache</strong> montando el mismo <code>cache_dir</code> (NFS, EFS, PVC ReadOnlyMany en Kubernetes). El hub es addressable por contenido, asi que es seguro compartir snapshots entre maquinas: el SHA256 garantiza que todos ven lo mismo.</li>
   <li>Si la concurrencia es alta, hacer una sola descarga "warm" al inicio del cluster (init container) y que los pods monten ese volumen de solo lectura.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
@@ -523,7 +524,7 @@ kind: PersistentVolumeClaim
 metadata:
   name: hf-cache
 spec:
-  accessModes: [ReadWriteOnce]   # un nodo escribe; los demas leen
+  accessModes: [ReadOnlyMany]    # volumen poblado antes por un Job de prefetch; los pods lo montan de solo lectura
   resources:
     requests:
       storage: 200Gi
@@ -541,7 +542,7 @@ spec:
 </ul>
 <p><strong>Mini-checklist de release</strong>:</p>
 <pre><code class="language-python"># pipelines/release_gate.py
-def can_promote(rev: Revision, expected_sha: str, artifact: ModelArtifact) -&gt; bool:
+def can_promote(rev: Revision, expected_sha: str, artifact: ModelArtifact) -&gt; tuple[bool, dict[str, bool]]:
     """Las 5 reglas duras. Cualquier False = NO promover."""
     checks = {
         "pinned_to_commit": rev.is_pinned,

@@ -123,7 +123,7 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: cuando el "Hola mundo" te explota en produccion</h2>
-<p>A las 3am del jueves te cae el page. Latencia del modelo se duplico. Empezaste a revisar el throughput del servidor GPU y todo bien, los pesos cargados OK, el batch size estable. Abres los logs del cliente y encuentras la causa: un usuario aleman metio una variable con el texto "Mülltrennungssystemstatistikbericht" en el prompt. Tu tokenizer, entrenado mayoritariamente en ingles espanol, no tiene ni la mitad de esas palabras en su vocabulario. Lo que hizo fue descomponer esa sola palabra en 24 sub-tokens, cada uno con su propio embedding lookup, cada uno gastando FLOPs del prefill. Multiplica eso por un batch de 32 y tienes un system prompt que pasa de 800 tokens a 2100, rompiendo tu ventana de contexto y disparando el costo por request.</p>
+<p>A las 3am del jueves te cae el page. Latencia del modelo se duplico. Empezaste a revisar el throughput del servidor GPU y todo bien, los pesos cargados OK, el batch size estable. Abres los logs del cliente y encuentras la causa: un usuario aleman metio una variable con el texto "Mülltrennungssystemstatistikbericht" en el prompt. Tu tokenizer, entrenado mayoritariamente en ingles, no tiene ni la mitad de esas palabras en su vocabulario. Lo que hizo fue descomponer esa sola palabra en muchos sub-tokens (del orden de 20), cada uno con su propio embedding lookup, cada uno gastando FLOPs del prefill. Multiplica eso por un batch de 32 y tienes un prompt que puede pasar de 800 tokens a mas del doble, rompiendo tu ventana de contexto y disparando el costo por request.</p>
 <p>Eso no es un caso de borde, parce. Eso es martes.</p>
 <p>La mayoria de los ingenieros trata al tokenizer como una caja negra: cargan <code>AutoTokenizer.from_pretrained("gpt2")</code>, le meten texto y reciben IDs. Pero cuando el modelo pasa de demo a produccion, ese "detalle" se convierte en cuello de botella, fuente de bugs de OOV (out-of-vocabulary) y, si tu pipeline es multilingue, una pesadilla de mantenibilidad. Hoy vamos a abrir esa caja, mirar las matematicas del BPE, y construir una utilidad production-ready que te permita auditar, validar y debuggear cualquier tokenizer HF antes de que te explote en la cara.</p>
 <h2>1. Que es un Tokenizer? (Y por que deberia importarte)</h2>
@@ -143,10 +143,10 @@ $$T(s) = (t_1, t_2, \ldots, t_n), \quad t_i \in \{0, 1, \ldots, |V|-1\}$$
 <p>con $|V|$ tipicamente entre $30\,000$ y $256\,000$ segun el modelo.</p>
 <p><strong>BPE</strong> (el algoritmo mas usado) parte del corpus como secuencia de caracteres Unicode. En cada paso cuenta pares adyacentes $(x, y)$ y fusiona el mas frecuente en un nuevo simbolo $x \oplus y$, anadiendolo al vocabulario. Despues de $k$ iteraciones tenemos un vocabulario de tamano $|V| = |\Sigma| + k$, donde $|\Sigma|$ es el alfabeto base (256 bytes UTF-8 en BPE de GPT-2). El criterio de paro es:</p>
 $$\text{STOP} \iff |V| = V_{\text{target}} \;\lor\; \max_{(x,y)} \text{count}(x, y) \le 1$$
-<p>Para codificar una palabra nueva, BPE aplica el mismo procedimiento greedy: longest-prefix-match contra el vocabulario entrenado. Si no la encuentra entera, la parte en los sub-tokens mas largos posibles.</p>
+<p>Para codificar una palabra nueva, BPE reaplica las fusiones aprendidas en el orden (prioridad) en que se aprendieron, hasta que no queda ninguna aplicable. WordPiece, en cambio, hace longest-match-first contra el vocabulario: toma el sub-token mas largo posible y sigue con el resto.</p>
 <p>La <strong>compresion</strong> del tokenizer sobre un texto se mide como:</p>
 $$R = \frac{|T(s)|}{|s|_{\text{chars}}}$$
-<p>donde $|T(s)|$ es el numero de tokens resultantes y $|s|_{\text{chars}}$ el numero de caracteres del texto original. Un $R \approx 0.25$ es tipico para ingles (un token cada 4 caracteres); idiomas con morfologia rica como aleman o turco facilmente llegan a $R \approx 0.5$ o peor.</p>
+<p>donde $|T(s)|$ es el numero de tokens resultantes y $|s|_{\text{chars}}$ el numero de caracteres del texto original. Un $R \approx 0.25$ es tipico para ingles (un token cada 4 caracteres); idiomas con morfologia rica como aleman o turco, con un tokenizer centrado en ingles, pueden acercarse a $R \approx 0.5$ o peor.</p>
 <h2>2. Como transformers.AutoTokenizer resuelve esto por vos</h2>
 <p>El flujo interno cuando llamas <code>AutoTokenizer.from_pretrained("bert-base-uncased")</code> es:</p>
 <pre><code class="language-text">1. Descarga tokenizer_config.json + tokenizer.json (o vocab.txt + merges.txt)
@@ -199,6 +199,7 @@ tf_batch = tok(text, return_tensors="tf")
 
 # --- Truncation solo en un lado (importante para generacion) ---
 # left truncation: descarta el inicio (prompt largo, quiero ver el final)
+tok.truncation_side = "left"  # por defecto es "right"
 left_truncated = tok(text, truncation=True, max_length=10, stride=0)
 
 # --- Manejo explicito de special tokens ---
@@ -207,7 +208,7 @@ with_specials = tok.build_inputs_with_special_tokens(manual_ids)
 
 # --- Tokenizacion offset (para NER, QA extractiva) ---
 enc_with_offsets = tok(text, return_offsets_mapping=True, return_tensors=None)
-print(enc_with_offsets["offset_mapping"])  # [(0,0), (0,4), (5,12), ...]</code></pre>
+print(enc_with_offsets["offset_mapping"])  # lista de (inicio, fin) por token; (0, 0) para [CLS]/[SEP]</code></pre>
 <h2>4. Implementacion Production-Ready: TokenizerInspector</h2>
 <h3>4.1 Tipos y protocolos</h3>
 <pre><code class="language-python">from __future__ import annotations
@@ -276,12 +277,12 @@ class TokenizerInspector:
         tok = self._tokenizer
         # Inferimos el backend a partir del nombre de la clase
         cls_name = type(tok).__name__.lower()
-        if "gpt2" in cls_name or "roberta" in cls_name or "bytelevel" in cls_name:
+        if "xlmroberta" in cls_name or "xlnet" in cls_name or "t5" in cls_name:
+            backend = TokenizerBackend.UNIGRAM  # SentencePiece Unigram (XLM-R incluido)
+        elif "gpt2" in cls_name or "roberta" in cls_name or "bytelevel" in cls_name:
             backend = TokenizerBackend.BYTE_LEVEL_BPE
         elif "bert" in cls_name or "wordpiece" in cls_name:
             backend = TokenizerBackend.WORDPIECE
-        elif "xlnet" in cls_name or "t5" in cls_name:
-            backend = TokenizerBackend.UNIGRAM
         else:
             backend = TokenizerBackend.BPE
 
@@ -404,12 +405,13 @@ print(f"arrendamiento -&gt; {len(ids)} tokens")</code></pre>
     "gpt2_es": TokenizerInspector("DeepESP/gpt2-spanish"),
 }
 
-long_text = "Antidisestablishmentarianism is a notably long English word." * 10
+long_text = "Anticonstitucionalmente es una palabra larguisima del espanol. " * 10
 for name, ins in inspectors.items():
     stats = ins.audit(long_text)
     print(f"{name:10s} | tokens={stats['token_count']:4d} | R={stats['compression_ratio']:.4f}")
-# Verificacion: xlm-r deberia comprimir mejor el texto en espanol
-# que gpt2 entrenado principalmente en ingles.</code></pre>
+# Verificacion: compara el R de cada tokenizer sobre el mismo texto en espanol.
+# Los tokenizers entrenados con espanol (beto, xlmr, gpt2_es) deberian dar un R
+# menor o igual que uno centrado en ingles como el de gpt2 original.</code></pre>
 <p><strong>Caso 3 — Deteccion de drift de vocabulario entre versiones del modelo:</strong></p>
 <pre><code class="language-python">old_tok = TokenizerInspector("organization/llm-v1")
 new_tok = TokenizerInspector("organization/llm-v2")
@@ -420,8 +422,9 @@ new_vocab = set(new_tok.tokenizer.get_vocab().keys())
 added = new_vocab - old_vocab
 removed = old_vocab - new_vocab
 print(f"Tokens anadidos: {len(added)} | Tokens removidos: {len(removed)}")
-# Verificacion: si |removed| &gt; 0, los IDs cambiaron -&gt; incompatibilidad
-# de embeddings para los tokens eliminados. Peligro critico.</code></pre>
+# Verificacion: si |removed| &gt; 0 hay tokens eliminados. Compara tambien los IDs de
+# los tokens comunes (old_vocab[t] != new_vocab[t] con get_vocab()): si cambiaron,
+# los embeddings viejos ya no corresponden. Peligro critico.</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <p><strong>Problema 1 — El servidor se queda sin memoria con texto en aleman</strong></p>
 <p>Sintoma: OOM aleatorio. Reproduccion:</p>
@@ -429,11 +432,12 @@ print(f"Tokens anadidos: {len(added)} | Tokens removidos: {len(removed)}")
 problematic = "Mülltrennungssystemstatistikbericht" * 100
 ids = tok.encode(problematic)
 print(f"Input chars: {len(problematic)} | Output tokens: {len(ids)}")
-# Esperado: ~200-400 tokens (cada palabra se rompe en 6-10 sub-pieces)</code></pre>
+# Esperado: cientos o miles de tokens (cada una de las 100 repeticiones se
+# rompe en varios sub-pieces); mide el numero real con tu tokenizer</code></pre>
 <p>Deteccion: la metrica clave es <code>compression_ratio</code>. Si supera $0.5$ en tu corpus tipico, tienes un problema de granularidad. Soluciones:</p>
 <ol>
-  <li>Cambiar a un tokenizer multilingue (XLM-R, mBERT, LLaMA-3 con SentencePiece).</li>
-  <li>Aumentar <code>model_max_length</code> si la GPU lo soporta.</li>
+  <li>Cambiar a un tokenizer multilingue (XLM-R, mBERT, LLaMA-3 con su vocabulario de 128K).</li>
+  <li>Usar un modelo con mayor ventana de contexto: subir <code>model_max_length</code> en el tokenizer no cambia lo que el modelo soporta.</li>
   <li>Pre-tokenizar y filtrar textos que excedan $p_{99}$ del train set antes de inferencia.</li>
 </ol>
 <p><strong>Problema 2 — Special tokens invisibles al modelo</strong></p>
@@ -450,10 +454,10 @@ print("&lt;|tool_call|&gt;" in tok.get_vocab())  # True</code></pre>
 <p>Deteccion: chequea <code>tokenizer.additional_special_tokens</code> antes y despues. Si el string aparece en <code>get_vocab()</code> pero no en <code>additional_special_tokens</code>, no esta protegido contra ser fragmentado por BPE en otra version del modelo. Solucion: usa siempre <code>add_special_tokens()</code> (no <code>add_tokens()</code>) para tokens que el modelo debe reconocer semanticamente.</p>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>Tecnica 1 — Fast tokenizers (Rust) sobre slow (Python)</strong></p>
-<pre><code class="language-python"># Lento (Python regex tokenizer, ~10k tokens/s en CPU)
+<pre><code class="language-python"># Lento (implementacion en Python)
 slow_tok = AutoTokenizer.from_pretrained("bert-base-uncased", use_fast=False)
 
-# Rapido (Rust via tokenizers crate, ~500k tokens/s)
+# Rapido (Rust via tokenizers crate; tipicamente 10x o mas, mide en tu CPU)
 fast_tok = AutoTokenizer.from_pretrained("bert-base-uncased", use_fast=True)</code></pre>
 <p>Trade-off: el fast tokenizer NO esta disponible para todos los modelos (los muy custom a veces solo tienen implementacion Python), y el offset mapping puede diferir ligeramente. Mide con <code>distribution_stats</code> sobre tu corpus real antes de hacer el switch.</p>
 <p><strong>Tecnica 2 — Pre-tokenizacion asincrona con <code>tokenizers</code> library directo</strong></p>

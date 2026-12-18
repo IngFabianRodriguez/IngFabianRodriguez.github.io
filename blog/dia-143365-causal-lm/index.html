@@ -345,15 +345,19 @@ class CausalLMEngine:
         return float(torch.exp(loss).item())
 
     def verify_causal_mask(self, seq_len: int = 16) -&gt; dict:
-        """Construye una máscara triangular inferior explícita y devuelve
-        metadata para auditoría. Útil en smoke-tests post fine-tune.
+        """Construye la máscara triangular inferior de referencia y devuelve
+        metadata para auditoría. Es la referencia teórica: para auditar el
+        modelo real usa leak_test (sección de debugging).
 
         Verificación numérica: la matriz esperada debe tener
         num_one_positions = 1+2+3+...+seq_len = seq_len*(seq_len+1)/2.
         """
         expected = torch.tril(torch.ones(seq_len, seq_len))
         return {
-            "matches_lower_triangular": True,
+            "matches_lower_triangular": bool(torch.equal(
+                expected,
+                (torch.arange(seq_len)[None, :] &lt;= torch.arange(seq_len)[:, None]).float(),
+            )),
             "expected_shape": tuple(expected.shape),
             "num_one_positions": int(expected.sum().item()),
             "expected_num_one_positions": seq_len * (seq_len + 1) // 2,
@@ -363,8 +367,9 @@ class CausalLMEngine:
 <pre><code class="language-python">engine = CausalLMEngine(model_name="gpt2")
 cfg = GenerationConfig(
     max_new_tokens=20,
-    temperature=0.0,  # greedy → determinista
-    do_sample=False,
+    temperature=1.0,  # se ignora en greedy (GenerationConfig exige > 0)
+    top_p=1.0,
+    do_sample=False,  # greedy → determinista
     seed=42,
 )
 result = engine.generate("The capital of France is", cfg)
@@ -379,8 +384,9 @@ print(result.text)
 for s in samples:
     ppl = engine.perplexity(s)
     print(f"{ppl:8.2f}  &lt;-  {s[:50]}")
-# Verificación numérica: la frase coherente debe tener perplexity &lt; 100,
-# el texto random &gt; 1000. Si las perplexities son similares, sospecha
+# Verificación numérica: la frase coherente debe tener una perplexity
+# mucho menor que el texto random (de un orden de magnitud o más; cifras
+# ilustrativas, mídelas con tu checkpoint). Si las perplexities son similares, sospecha
 # que el modelo no aprendió nada útil o que la máscara está rota.</code></pre>
 <h3>Caso 3 — Inspección de la máscara causal</h3>
 <pre><code class="language-python">inspection = engine.verify_causal_mask(seq_len=12)
@@ -415,9 +421,9 @@ print(inspection)
     return {"kl_divergence_at_position_t": kl}</code></pre>
 <p><strong>Soluciones</strong>:</p>
 <ol>
-  <li>Verifica que <code>attention_mask</code> en el forward tiene la forma triangular correcta.</li>
-  <li>Si estás entrenando con un dataloader custom, asegúrate de que los labels estén shifted una posición a la derecha (esto lo hace <code>GPT2LMHeadModel</code> automáticamente si usas <code>Trainer</code>, pero NO si rollas tu propio loop).</li>
-  <li>Inserta un assert al inicio del dataloader: <code>assert attention_mask.shape[0] == seq_len</code> y que el patrón sea triangular inferior.</li>
+  <li>Verifica con <code>leak_test</code> que el modelo aplica la máscara causal. El <code>attention_mask</code> del forward solo marca padding (no es la máscara triangular, esa la aplica el modelo por dentro).</li>
+  <li>Si estás entrenando con un dataloader custom, asegúrate de que los labels estén desplazados una posición respecto a los inputs (el label de la posición $t$ es el token $t+1$). <code>GPT2LMHeadModel</code> lo hace automáticamente cuando le pasas <code>labels</code> (por ejemplo con <code>Trainer</code>), pero NO si rollas tu propio loop.</li>
+  <li>Inserta un assert al inicio del dataloader sobre la alineación entre inputs y labels (si haces el shift tú: <code>labels[:, :-1] == input_ids[:, 1:]</code>).</li>
 </ol>
 <h3>Problema 2 — Bucles de repetición en la salida</h3>
 <p><strong>Síntoma</strong>: el modelo entra en loops como "the the the the the".</p>
@@ -430,11 +436,11 @@ print(inspection)
 </ol>
 <h2>7. Optimizaciones de Producción</h2>
 <h3>KV-Cache: la única optimización que vale la pena desde el día 1</h3>
-<p>Por defecto, <code>model.generate()</code> con <code>use_cache=True</code> (el default en GPT-2) mantiene el cache de Keys y Values de capas anteriores y solo recalcula los nuevos. En una secuencia de 512 tokens con <code>max_new_tokens=128</code>, esto convierte un bucle de $640 \times 640$ atenciones en uno de $512 \times 512 + 128 \times 1$. En la práctica es ~3-4x speedup en CPU y aún más en GPU.</p>
-<p>Trade-off: usa más memoria RAM/VRAM porque guarda los K/V de todas las capas. Si tu secuencia es muy larga (>2048) y tienes poco VRAM, desactívalo con <code>use_cache=False</code>.</p>
+<p>Por defecto, <code>model.generate()</code> con <code>use_cache=True</code> (el default en GPT-2) mantiene el cache de Keys y Values de capas anteriores y solo recalcula los nuevos. En una secuencia de 512 tokens con <code>max_new_tokens=128</code>, esto cambia unas 128 pasadas completas sobre secuencias de 512 a 640 tokens (por capa y cabeza, $\sum_{k=0}^{127}(512+k)^2 \approx 42.6$ millones de pares query-key) por una pasada de $512 \times 512$ más 128 pasos de un solo query (unos $0.34$ millones de pares, ~127x menos). El speedup real de tiempo es menor y depende del hardware y de cuánto pese el resto del modelo, pero crece con <code>max_new_tokens</code>.</p>
+<p>Trade-off: usa más memoria RAM/VRAM porque guarda los K/V de todas las capas. Con contextos largos (ojo: GPT-2 solo admite 1024 tokens) y poco VRAM, primero reduce el batch; desactivar el cache con <code>use_cache=False</code> es el último recurso y lo pagas en latencia.</p>
 <h3>torch.compile (PyTorch 2.x)</h3>
 <pre><code class="language-python">model.forward = torch.compile(model.forward, mode="reduce-overhead")</code></pre>
-<p>En GPT-2 mediano (<code>gpt2-medium</code>, 355M params) se ve típicamente 1.5-2x speedup en GPU sin cambiar el modelo. Trade-off: el primer request después de un restart es 5-10x más lento por el trace, así que necesitas warm-up antes de aceptar tráfico real.</p>
+<p>En GPT-2 mediano (<code>gpt2-medium</code>, 355M params) puede dar un speedup del orden de 1.5-2x en GPU sin cambiar el modelo (cifra ilustrativa: depende del hardware, y con longitudes variables recompila). Trade-off: el primer request después de un restart es mucho más lento por el trace, así que necesitas warm-up antes de aceptar tráfico real.</p>
 <h2>8. Conclusión: Por Qué Esto te Salva el Pellejo en Producción</h2>
 <p>Resumen ejecutivo:</p>
 <ul>

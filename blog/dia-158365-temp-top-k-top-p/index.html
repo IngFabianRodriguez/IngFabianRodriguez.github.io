@@ -164,7 +164,7 @@ $$p'_i = \frac{\tilde{p}_i}{\sum_{j \in S_k} \tilde{p}_j}$$
 <p><strong>Paso 3 — Top-p (nucleus).</strong> Sobre la distribución $p'$ resultante del paso 2, ordenamos de nuevo en forma descendente y buscamos el menor conjunto $S_p$ tal que:</p>
 $$\sum_{i \in S_p} p'_{(i)} \geq p$$
 <p>La convención de Hugging Face: el primer token que cruza el umbral <strong>se incluye completo</strong>, evitando distribuciones vacías. Máscara + renormalización análoga al paso anterior.</p>
-<p>La diferencia práctica entre top-k y top-p es la siguiente: top-k usa un <strong>corte absoluto</strong> (siempre k tokens o menos), top-p usa un <strong>corte relativo</strong> (puede retener 3 tokens en una posición уверенная y 200 en una ambigua). Por eso nucleus suele dar mejores resultados en chat, donde la agudeza de la distribución varía brutalmente entre tokens.</p>
+<p>La diferencia práctica entre top-k y top-p es la siguiente: top-k usa un <strong>corte absoluto</strong> (siempre k tokens o menos), top-p usa un <strong>corte relativo</strong> (puede retener 3 tokens en una posición segura y 200 en una ambigua). Por eso nucleus suele dar mejores resultados en chat, donde la agudeza de la distribución varía brutalmente entre tokens.</p>
 <h2>2. Como OpenAI y Hugging Face resuelven esto por vos</h2>
 <p>La API de OpenAI expone tres campos relevantes en el endpoint <code>/v1/chat/completions</code>:</p>
 <table>
@@ -197,7 +197,7 @@ $$\sum_{i \in S_p} p'_{(i)} \geq p$$
 </tr>
 </tbody>
 </table>
-<p><strong>Aviso importante</strong>: OpenAI <strong>no expone top-k</strong> en su API pública. Lo procesan internamente según heurísticas propietarias. Si necesitás control fino de top-k, tenés que ir a Hugging Face.</p>
+<p><strong>Aviso importante</strong>: OpenAI <strong>no expone top-k</strong> en su API pública. No es un parámetro configurable. Si necesitás control fino de top-k, tenés que ir a Hugging Face.</p>
 <p>Hugging Face, en cambio, expone los tres parámetros en <code>transformers.GenerationConfig</code>:</p>
 <pre><code class="language-python">from transformers import GenerationConfig
 
@@ -235,14 +235,15 @@ inputs = tok("Q: Capital de Francia?\nA:", return_tensors="pt").to("cuda")
 out = model.generate(
     **inputs,
     max_new_tokens=20,
-    temperature=0.0,         # greedy puro
-    top_k=50,
+    temperature=0.0,         # con do_sample=False se ignora (en codigo real omitila)
+    top_k=50,                # idem: transformers ignora top_k/top_p y emite un warning
     top_p=0.9,
-    do_sample=False,         # con T=0 desactivamos sampling
+    do_sample=False,         # greedy puro: desactivamos sampling
     return_dict_in_generate=True,
-    output_scores=True,      # &lt;-- clave: nos devuelve los logits pre-softmax
+    output_scores=True,      # &lt;-- scores ya procesados por temperature/top-k/top-p
+    output_logits=True,      # &lt;-- logits crudos (pre-procesamiento) en cada paso
 )</code></pre>
-<p>La diferencia operativa que importa: en HF podés pedir <code>output_scores=True</code> y obtener los logits crudos en cada paso, lo cual te deja auditar exactamente qué distribución está viendo el sampler. En OpenAI esa información no sale del backend.</p>
+<p>La diferencia operativa que importa: en HF podés pedir <code>output_scores=True</code> (scores tras temperature/top-k/top-p) y <code>output_logits=True</code> (logits crudos) en cada paso, lo cual te deja auditar exactamente qué distribución está viendo el sampler. En OpenAI esa información no sale del backend.</p>
 <h2>4. Implementacion Production-Ready: SamplerControl</h2>
 <p>Construí este módulo chico para envolver toda la lógica de sampling en un solo lugar testeable. Lo uso en tres sistemas en producción y nunca me ha tirado un NaN.</p>
 <h3>4.1 Tipos y protocolos</h3>
@@ -329,6 +330,7 @@ def sample_next_token(logits: torch.Tensor, config: SamplerConfig) -&gt; torch.T
     scaled = apply_temperature(logits, config.temperature)
     probs = F.softmax(scaled, dim=-1)
     probs = apply_top_k(probs, config.top_k)
+    probs = probs / probs.sum(dim=-1, keepdim=True)  # renormalizar: top-p opera sobre p'
     probs = apply_top_p(probs, config.top_p)
     # Renormalizacion final con epsilon para evitar 0/0 si todo fue enmascarado
     probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
@@ -371,7 +373,7 @@ def diagnose_distribution(logits: torch.Tensor, temperature: float) -&gt; dict:
         "min_nonzero_prob": float(probs[probs &gt; 0].min().item()) if (probs &gt; 0).any() else 0.0,
         "effective_vocab": effective_vocab_size(probs),
         "entropy_nats": entropy_nats(probs),
-        "top10_coverage": top_p_coverage(probs, 0.9),
+        "tokens_for_90pct": top_p_coverage(probs, 0.9),
     }</code></pre>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <p><strong>Caso 1 — Generacion de codigo determinista (T=0, greedy).</strong> Para un endpoint de autocompletar tipo Copilot no querés sorpresa, querés el token más probable, de una.</p>
@@ -385,9 +387,9 @@ assert len(set(ids)) == 1, f"No es determinista: {ids}"
 # Verificacion manual: logits.argmax() == ids[0] para todas las corridas</code></pre>
 <p><strong>Caso 2 — Escritura creativa con control de coherencia (T=0.8, top_p=0.9, top_k=50).</strong> Para storytelling la idea es mantener variedad sin que el modelo se invente palabras en klingon.</p>
 <pre><code class="language-python">cfg = SamplerConfig(temperature=0.8, top_k=50, top_p=0.9, seed=42)
-# Para 100 tokens generados, esperas:
-# - effective_vocab entre 80 y 150 tokens distintos
-# - entropy_nats entre 2.5 y 4.0
+# Esperado por paso (orden de magnitud, depende del modelo y del prompt):
+# - effective_vocab <= 50, porque top_k=50 recorta el resto
+# - entropy_nats por debajo de ln(50) = 3.91 nats
 # Verificacion: corre diagnose_distribution() cada N steps y loggea.</code></pre>
 <p><strong>Caso 3 — Brainstorming divergente (T=1.3, top_p=0.95).</strong> Cuando querés ideas locas pero filtrando lo que es 100% ruido.</p>
 <pre><code class="language-python">cfg = SamplerConfig(temperature=1.3, top_k=0, top_p=0.95, seed=None)</code></pre>
@@ -406,29 +408,29 @@ cfg = SamplerConfig(temperature=0.0, do_sample=False)
   <li>Activar <code>no_repeat_ngram_size=3</code> para vetar trigramas repetidos.</li>
 </ol>
 <p><strong>Problema 2: El sampler devuelve un token de padding o <code>&lt;eos></code> inmediatamente.</strong></p>
-<p>Causa: la combinación <code>top_k=1</code> y <code>top_p</code> cercano a 0 puede dejar una distribución vacía o dominada por <code>&lt;eos></code>. Detección: <code>effective_vocab</code> cae a 0 después del pipeline.</p>
+<p>Causa: <code>top_k=1</code> o un <code>top_p</code> cercano a 0 deja un solo token (el primero siempre se conserva): es greedy encubierto, y si ese token es <code>&lt;eos></code> la salida termina de inmediato. Detección: <code>effective_vocab == 1</code> después del pipeline.</p>
 <pre><code class="language-python">probs = apply_top_p(F.softmax(logits / 0.5, dim=-1), top_p=0.001)
-# Si effective_vocab(probs) == 0, renormalizacion devuelve NaN o degenera</code></pre>
+# Con top_p=0.001 queda un solo token: effective_vocab(probs) == 1 (greedy encubierto)</code></pre>
 <p>Solución: nunca uses <code>top_p < 0.5</code> con un modelo que ya produce distribuciones picudas. Subilo a 0.9 mínimo, o directamente desactivá top-p.</p>
 <p><strong>Problema 3: Salidas incoherentes o alucinadas masivamente.</strong></p>
 <p>Causa: <code>temperature >= 1.5</code> sin poda de nucleus. El sampler entra en la "cola larga" donde el modelo ya no sabe lo que dice.</p>
 <pre><code class="language-python">cfg_wrong = SamplerConfig(temperature=2.0, top_k=0, top_p=1.0, do_sample=True)
-# Equivalente (en el limite) a muestrear de uniforme sobre el vocab.</code></pre>
+# T=2 ya aplana mucho la distribucion; en el limite T -> infinito es uniforme sobre el vocab.</code></pre>
 <p>Solución: bajá <code>temperature</code> a 0.7-0.9 y dejá que <code>top_p=0.9</code> haga su trabajo. Si aun así alucina, el problema no es sampling, es el prompt o el modelo.</p>
-<p><strong>Problema 4: NaNs en loss o gradientes cuando hacés fine-tuning.</strong></p>
-<p>Causa: <code>temperature</code> cerca de 0 con softmax fp16 produce división por cero. Siempre pasá los logits por fp32 antes de temperature scaling si estás en mixed precision.</p>
+<p><strong>Problema 4: NaNs al samplear (sobre todo con temperature cercana a 0 en fp16).</strong></p>
+<p>Causa: dividir logits fp16 por una <code>temperature</code> muy chica puede salirse del rango (máx. 65504) y dar inf/NaN en el softmax; con $T=0$ exacto es división por cero. Siempre pasá los logits por fp32 antes de temperature scaling si estás en mixed precision.</p>
 <pre><code class="language-python">logits = model(...).logits[..., -1, :].float()  # cast a fp32
 probs = F.softmax(apply_temperature(logits, 0.01), dim=-1)</code></pre>
 <h2>7. Optimizaciones de Produccion</h2>
-<p><strong>Opt 1 — LogitProcessor chain con compilación JIT.</strong> En inference de alto QPS, cada llamada a <code>apply_top_k</code> y <code>apply_top_p</code> genera un sort que escala $O(V \log V)$. Para $V \approx 128\text{k}$ (típico en Llama) y batch de 64, son decenas de miles de sorts por step.</p>
+<p><strong>Opt 1 — LogitProcessor chain con compilación JIT.</strong> En inference de alto QPS, cada llamada a <code>apply_top_k</code> y <code>apply_top_p</code> genera un sort que escala $O(V \log V)$. Para $V \approx 128\text{k}$ (típico en Llama) y batch de 64, son 64 sorts de 128k elementos por step.</p>
 <pre><code class="language-python">@torch.compile(mode="reduce-overhead", dynamic=True)
 def fused_top_k_top_p(probs: torch.Tensor, top_k: int, top_p: float) -&gt; torch.Tensor:
     probs = apply_top_k(probs, top_k)
     return apply_top_p(probs, top_p)</code></pre>
-<p>Trade-off: el primer call paga el costo de compilación (~5-10s), después cada step baja ~30% en latencia medida. En batch grandes vale la pena; en batch=1 el JIT runtime pesa más que la ganancia.</p>
+<p>Trade-off: el primer call paga el costo de compilación (segundos) y después cada step puede bajar de latencia (cuánto, depende de tu hardware; medilo). En batch grandes vale la pena; en batch=1 el JIT runtime pesa más que la ganancia.</p>
 <p><strong>Opt 2 — Min-p sampling como reemplazo moderno.</strong> Top-p tiene un sesgo conocido: con <code>p=0.9</code> y un modelo muy seguro (un token con 0.95 de prob), el resto del nucleus tiene tan poca masa que cualquier muestreo es casi determinista. <strong>Min-p</strong> fija un piso dinámico basado en la prob máxima:</p>
 $$S_{\text{min-p}} = \{i : p_i \geq \alpha \cdot \max_j p_j\}$$
-<p>Con $\alpha = 0.1$, retiene tokens cuya prob es al menos 10% de la del token más probable. Está disponible en <code>transformers</code> desde 4.42 y es lo que Mistral y Llama 3.1 Instruct usan por default en sus checkpoints. Si tu combo <code>temperature=1.0</code> y <code>top_p=0.9</code> te da resultados inconsistentes entre runs, probá <code>min_p=0.1</code> y dejá <code>top_p=1.0</code>. Suele estabilizar la generación sin sacrificar diversidad.</p>
+<p>Con $\alpha = 0.1$, retiene tokens cuya prob es al menos 10% de la del token más probable. Está disponible en <code>transformers</code> como <code>min_p</code> (versiones de 2024 en adelante) y en varios motores de inferencia. Si tu combo <code>temperature=1.0</code> y <code>top_p=0.9</code> te da resultados inconsistentes entre runs, probá <code>min_p=0.1</code> y dejá <code>top_p=1.0</code>. Suele estabilizar la generación sin sacrificar diversidad.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Resumen accionable, sin relleno motivacional:</p>
 <ul>

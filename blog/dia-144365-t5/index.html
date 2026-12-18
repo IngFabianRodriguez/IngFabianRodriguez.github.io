@@ -133,7 +133,7 @@ nav {
 <p>T5 es el Don Pedro del NLP. Llega un cliente (input text) con cualquier problema (clasificación, QA, summarization, traducción, regresión), y T5 le entrega una respuesta (output text) en el mismo formato universal: string in, string out. El "manual" es el pre-training sobre C4 (un corpus de 750GB de texto limpio de la web). Las "herramientas" son los 12 bloques encoder y 12 bloques decoder (en <code>t5-base</code>) con atención cruzada. La "pieza que no tiene" la fabrica tu fine-tune con pocos miles de ejemplos.</p>
 <p>La diferencia clave con el concesionario de marca (digamos BERT para clasificación) es que Don Pedro no te dice "esa vaina no la trabajo yo, vaya a otra parte". Te cobra lo mismo, te devuelve el carro listo.</p>
 <h3>1.2 La matematica formal con KaTeX</h3>
-<p>T5 es una arquitectura encoder-decoder. Dado un input $x = (x_1, x_2, \ldots, x_n)$ tokenizado, el encoder produce una representación contextual $H = (h_1, h_2, \ldots, h_n) \in \mathbb{R}^{n \times d}$ donde $d$ es la dimensión oculta (512 para <code>t5-base</code>, 1024 para <code>t5-large</code>). El decoder genera autoregresivamente el output $y = (y_1, y_2, \ldots, y_m)$ condicionado en $H$ y en los tokens previos.</p>
+<p>T5 es una arquitectura encoder-decoder. Dado un input $x = (x_1, x_2, \ldots, x_n)$ tokenizado, el encoder produce una representación contextual $H = (h_1, h_2, \ldots, h_n) \in \mathbb{R}^{n \times d}$ donde $d$ es la dimensión oculta (768 para <code>t5-base</code>, 1024 para <code>t5-large</code>). El decoder genera autoregresivamente el output $y = (y_1, y_2, \ldots, y_m)$ condicionado en $H$ y en los tokens previos.</p>
 <p>El objetivo de pre-training es <strong>span corruption</strong>: se seleccionan spans contiguos del input (longitud media $\mu = 3$, tasa de corrupción 15%), se reemplazan por tokens centinela únicos ($\langle extra\_id\_i \rangle$), y el decoder aprende a reconstruir los spans reemplazados concatenados y separados por los mismos centinelas. Formalmente, si el input original es:</p>
 $$
 x = (x_1, \ldots, x_{i_1}, \underbrace{x_{i_1+1}, \ldots, x_{i_1+l_1}}_{\text{span 1}}, x_{i_1+l_1+1}, \ldots, x_{i_2}, \underbrace{x_{i_2+1}, \ldots, x_{i_2+l_2}}_{\text{span 2}}, \ldots)
@@ -168,7 +168,7 @@ $$
 <p>Detalles importantes que te ahorran horas de debugging:</p>
 <ul>
   <li><strong>Decoder start token</strong>: T5 original usa el ID del token <code>&lt;pad></code> (id 0) como <code>decoder_start_token_id</code>. Si lo configuras mal, el decoder arranca generando tokens random en la primera posición.</li>
-  <li><strong>No hay EOS clásico</strong>: el "fin de secuencia" es el token <code></s></code> (id 1), que también se usa como separador entre secuencias en el pre-training. HuggingFace lo mapea a <code>eos_token_id</code>.</li>
+  <li><strong>No hay EOS clásico</strong>: el "fin de secuencia" es el token <code>&lt;/s&gt;</code> (id 1), que también se usa como separador entre secuencias en el pre-training. HuggingFace lo mapea a <code>eos_token_id</code>.</li>
   <li><strong>RMSNorm en lugar de LayerNorm</strong>: T5 usa Root Mean Square Layer Normalization, más barato computacionalmente y sin el bias de centrado. Esto cambia la dinámica de inicialización — no copies pesos de un BERT pensando que "es lo mismo".</li>
   <li><strong>Relative position bias</strong>: T5 no usa embeddings posicionales absolutos. En su lugar, cada cabeza de atención calcula un bias aprendible $b_{ij}$ basado en la distancia relativa $|i - j|$ entre posiciones. Esto le da generalización a secuencias más largas que las del pre-training.</li>
 </ul>
@@ -196,7 +196,7 @@ with torch.no_grad():
     )
 
 print(tokenizer.decode(outputs[0], skip_special_tokens=True))</code></pre>
-<p>Si quieres español o multi-idioma, <code>t5-base</code> no te sirve — fue pre-entrenado solo en inglés. Usa <code>google/mt5-base</code> o <code>google/flan-t5-base</code> (este último ya viene con instruction tuning, te ahorra miles de ejemplos de fine-tune):</p>
+<p>Si quieres español o multi-idioma, <code>t5-base</code> no te sirve — fue pre-entrenado solo en inglés. Usa <code>google/mt5-base</code> (multilingüe, pre-entrenado con span corruption sobre mC4, así que necesita fine-tune para tu tarea). Para inglés, <code>google/flan-t5-base</code> ya viene con instruction tuning y te ahorra miles de ejemplos de fine-tune:</p>
 <pre><code class="language-python"># Para español
 model_name = "google/mt5-base"
 tokenizer = T5Tokenizer.from_pretrained(model_name)
@@ -217,13 +217,13 @@ class TaskPrefix(str, Enum):
     TRANSLATE_EN_DE = "translate English to German: "
     TRANSLATE_EN_FR = "translate English to French: "
     QUESTION = "question: "
-    CONTEXT_QA = "context: {context} question: {question}"
+    CONTEXT_QA = "question: {question} context: {context}"
     CLASSIFY = "classify: "
 
 
 @dataclass(frozen=True)
 class GenerationRequest:
-    """Request inmutable. Validamos al construir, no en runtime."""
+    """Request inmutable: ningun caller la muta despues de construirla."""
     text: str
     max_length: int = 128
     num_beams: int = 4
@@ -259,7 +259,7 @@ class T5Service:
         self,
         model_name: str,
         device: str = "cuda" if torch.cuda.is_available() else "cpu",
-        torch_dtype: torch.dtype = torch.float16 if torch.cuda.is_available() else torch.float32,
+        torch_dtype: torch.dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32,  # T5 en float16 puede dar NaN
     ):
         self.model_name = model_name
         self.device = device
@@ -324,7 +324,7 @@ class T5Service:
     def generate_batch(self, requests: list[GenerationRequest]) -&gt; list[GenerationResult]:
         """
         Batching real: pad dinamico y un solo forward.
-        3-5x mas rapido que generate() en loop.
+        Mas rapido que generate() en loop (cuanto depende del batch y la GPU).
         """
         prompts = [self._prepare_input(r) for r in requests]
         inputs = self.tokenizer(
@@ -412,8 +412,8 @@ def diagnose_generation(
     diagnostics["warnings"] = warnings
     return diagnostics</code></pre>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
-<p><strong>Caso 1: Summarization en español con <code>mt5-base</code>.</strong></p>
-<pre><code class="language-python">service = T5Service("google/mt5-base")
+<p><strong>Caso 1: Summarization en español con <code>mt5-base</code>.</strong> Ojo: el <code>mt5-base</code> crudo solo conoce span corruption y no resume sin fine-tune; este caso asume un checkpoint de mT5 ya afinado para resumen.</p>
+<pre><code class="language-python">service = T5Service("google/mt5-base")  # reemplaza por tu checkpoint afinado para resumen
 req = GenerationRequest(
     text=(
         "El transformer es una arquitectura de red neuronal propuesta en 2017. "
@@ -429,7 +429,8 @@ assert 10 &lt;= result.num_tokens_generated &lt;= 30, (
     f"Resumen fuera de rango: {result.num_tokens_generated}"
 )</code></pre>
 <p><strong>Caso 2: QA con contexto (formato SQuAD-style).</strong></p>
-<pre><code class="language-python">req = GenerationRequest(
+<pre><code class="language-python">service = T5Service("t5-base")  # el T5 original (ingles) viene con SQuAD en su mezcla multitarea
+req = GenerationRequest(
     text="The Eiffel Tower is in Paris. It was built in 1889.\nQ: When was the Eiffel Tower built?",
     prefix=TaskPrefix.CONTEXT_QA,
     max_length=32,
@@ -439,7 +440,8 @@ result = service.generate(req)
 assert "1889" in result.output_text, f"Esperaba '1889' en: {result.output_text}"</code></pre>
 <p><strong>Caso 3: Classification como text-to-text (en lugar de head adicional).</strong></p>
 <pre><code class="language-python"># Clasificacion de sentimiento sin agregar cabeza: el modelo aprende a generar
-# "positive"/"negative" durante el fine-tune.
+# "positive"/"negative" durante el fine-tune (aqui `service` apunta a un
+# checkpoint afinado con el prefijo "classify: ").
 req = GenerationRequest(
     text="This movie was absolutely fantastic, the best I've seen this year!",
     prefix=TaskPrefix.CLASSIFY,
@@ -450,7 +452,7 @@ result = service.generate(req)
 assert result.output_text.lower() in {"positive", "negative", "neutral"}</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <p><strong>Problema 1: El modelo genera tokens random sin sentido o repite el mismo token infinitamente.</strong></p>
-<p>Causa típica: <code>decoder_start_token_id</code> mal configurado, o <code>do_sample=True</code> con <code>temperature=0</code> (que satura softmax y produce NaNs).</p>
+<p>Causa típica: <code>decoder_start_token_id</code> mal configurado, logits con NaN (típico de T5 en float16) o <code>do_sample=True</code> con <code>temperature=0</code> (temperatura inválida: dividir por 0; transformers lo rechaza con un <code>ValueError</code>).</p>
 <pre><code class="language-python"># Reproducir el bug:
 from transformers import T5ForConditionalGeneration, T5Tokenizer
 
@@ -461,16 +463,16 @@ model = T5ForConditionalGeneration.from_pretrained("t5-small")
 bad_output = model.generate(
     tokenizer("summarize: hello world", return_tensors="pt")["input_ids"],
     do_sample=True,
-    temperature=0.0,  # &lt;- rompe softmax: division por cero en logits
+    temperature=0.0,  # &lt;- invalida: transformers exige temperature &gt; 0
     max_length=20,
 )
 print(tokenizer.decode(bad_output[0]))
-# Genera tokens random o vacio porque todos los logits son NaN despues de dividir por 0</code></pre>
-<p><strong>Deteccion</strong>: revisa el forward pass con logits visibles:</p>
+# En transformers recientes esto lanza ValueError (la temperatura debe ser estrictamente positiva)</code></pre>
+<p><strong>Deteccion</strong>: si sospechas NaN en los logits (típico de T5 en float16), revisa el forward pass:</p>
 <pre><code class="language-python">inputs = tokenizer("summarize: hello world", return_tensors="pt")
 with torch.no_grad():
     out = model(**inputs, decoder_input_ids=torch.tensor([[0]]))  # decoder_start
-print(torch.isnan(out.logits).any().item())  # True si hay NaN</code></pre>
+print(torch.isnan(out.logits).any().item())  # True si hay NaN (p. ej. overflow en fp16)</code></pre>
 <p><strong>Soluciones</strong>:</p>
 <ol>
   <li>Nunca uses <code>temperature=0</code>. Si quieres determinismo, usa <code>do_sample=False</code>.</li>
@@ -479,19 +481,21 @@ print(torch.isnan(out.logits).any().item())  # True si hay NaN</code></pre>
   <li>Verifica <code>model.config.decoder_start_token_id == tokenizer.pad_token_id</code> antes de hacer fine-tune.</li>
 </ol>
 <p><strong>Problema 2: <code>RuntimeError: CUDA out of memory</code> con <code>t5-large</code> o <code>t5-3b</code>.</strong></p>
-<pre><code class="language-python"># Reproducir (si tienes GPU con &lt;24GB):
+<pre><code class="language-python"># Reproducir (por ejemplo, GPU de 8GB):
 service = T5Service("t5-large", device="cuda", torch_dtype=torch.float32)
-# -&gt; OOM al cargar el modelo (t5-large en fp32 = ~3GB + gradientes + KV cache)</code></pre>
+# -&gt; t5-large en fp32 ocupa ~3GB y carga bien; el OOM llega al hacer fine-tune
+#    (pesos + gradientes + 2 estados de AdamW = ~4x = ~12GB, mas activaciones)
+#    o con batches grandes y varios beams (activaciones y KV cache).</code></pre>
 <p><strong>Soluciones</strong>:</p>
 <ol>
-  <li>Carga en <code>torch_dtype=torch.float16</code> o <code>torch.bfloat16</code> (reduce memoria ~50%).</li>
+  <li>Carga en <code>torch_dtype=torch.bfloat16</code> (reduce memoria ~50%). Evita <code>float16</code> en T5: se desborda y produce NaN/inf.</li>
   <li>Usa <code>device_map="auto"</code> + <code>load_in_4bit=True</code> con <code>bitsandbytes</code> (reduce ~75%).</li>
   <li>Activa <code>model.gradient_checkpointing_enable()</code> si estás fine-tuneando.</li>
-  <li>Reduce <code>num_beams</code> (beam=8 usa ~8x más memoria que beam=1).</li>
+  <li>Reduce <code>num_beams</code> (beam=8 multiplica por ~8 las activaciones y el KV cache respecto a beam=1; los pesos no cambian).</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
-<p><strong>Trade-off 1: Beam search vs sampling.</strong> Beam search (<code>num_beams=4</code>) da salidas más deterministas y de mayor calidad en tareas extractivas como summarization o QA. Pero en generación abierta (creative writing, dialog) se siente tieso y repite patrones. Sampling con <code>top_p=0.92, top_k=50, temperature=0.8</code> da más variedad pero menos control. Para clasificación o QA: siempre beam search, nunca sampling.</p>
-<p><strong>Trade-off 2: Quantization 4-bit con bitsandbytes.</strong> Reduce el modelo de 3GB (<code>t5-large</code> en fp16) a ~800MB, con pérdida de calidad <2% en la mayoría de tareas (medida en ROUGE/BLEU). Trade-off: incompatibilidad con algunos kernels custom (Flash Attention 2 puede desactivarse en configs cuantizadas), latencia ligeramente mayor por dequantización on-the-fly. Vale la pena si tu infra es memory-bound, no la pongas si tienes GPU con RAM de sobra.</p>
+<p><strong>Trade-off 1: Beam search vs sampling.</strong> Beam search (<code>num_beams=4</code>) da salidas más deterministas y de mayor calidad en tareas extractivas como summarization o QA. Pero en generación abierta (creative writing, dialog) se siente tieso y repite patrones. Sampling con <code>top_p=0.92, top_k=50, temperature=0.8</code> da más variedad pero menos control. Para clasificación o QA: beam search (o greedy), nunca sampling.</p>
+<p><strong>Trade-off 2: Quantization 4-bit con bitsandbytes.</strong> Reduce <code>t5-large</code> (770M parámetros) de ~3GB en fp32 (~1.5GB en 16 bits) a ~0.5GB en 4-bit, con una pérdida de calidad que suele ser pequeña pero que debes medir en tu tarea (ROUGE/BLEU). Trade-off: incompatibilidad con algunos kernels custom (Flash Attention 2 puede desactivarse en configs cuantizadas), latencia ligeramente mayor por dequantización on-the-fly. Vale la pena si tu infra es memory-bound, no la pongas si tienes GPU con RAM de sobra.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong>Una API, N tareas</strong>: T5 colapsa el código de inferencia. Si tienes que mantener summarization, QA y clasificación, son tres métodos sobre el mismo modelo, no tres servicios distintos.</li>

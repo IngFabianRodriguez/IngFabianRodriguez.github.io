@@ -135,7 +135,7 @@ nav {
 <h3>1.2 La matematica formal</h3>
 <p>Definamos las piezas con precision. Un <strong>token</strong> es la unidad minima que el modelo procesa — puede ser una palabra completa, un fragmento de silaba, un simbolo de puntuacion. Los modelos modernos usan tokenizadores como BPE (Byte Pair Encoding) o SentencePiece que parten el texto en unidades estadisticamente optimas, no linguisticas.</p>
 $$x = (x_1, x_2, \ldots, x_T), \quad x_t \in \mathcal{V}$$
-<p>Simbolo por simbolo: $x$ es la secuencia de entrada (el prompt + la respuesta en entrenamiento), $T$ su longitud en tokens, y $\mathcal{V}$ el vocabulario (tipicamente entre 32k y 200k tokens para modelos modernos; 100k-256k en Llama 3, 200k en GPT-4o).</p>
+<p>Simbolo por simbolo: $x$ es la secuencia de entrada (el prompt + la respuesta en entrenamiento), $T$ su longitud en tokens, y $\mathcal{V}$ el vocabulario (tipicamente entre 32k y 200k tokens para modelos modernos; 128k en Llama 3, ~200k en GPT-4o).</p>
 <p>Un LLM es una funcion parametrica $f_\theta$ que produce una distribucion de probabilidad sobre el vocabulario en cada posicion $t$:</p>
 $$p_\theta(x_t \mid x_{&lt;t}) = \mathrm{softmax}\!\left(\frac{f_\theta(x_{&lt;t})_t}{\tau}\right)$$
 <ul>
@@ -163,7 +163,7 @@ $$\mathrm{Attention}(Q, K, V) = \mathrm{softmax}\!\left(\frac{Q K^{\top}}{\sqrt{
   <li>$V$: los <strong>values</strong> — "que informacion devuelvo si hay match"</li>
   <li>$d_k$: dimension de las keys. El factor $\sqrt{d_k}$ evita que los dot products exploten cuando $d_k$ es grande, lo que saturaria el softmax</li>
 </ul>
-<p>Multiples cabezas de atencion en paralelo ($Q, K, V$ proyectados a sub-espacios distintos), apiladas en $L$ capas (32, 80, 120...), con residual connections y feed-forward networks entre cada bloque. Eso es un Transformer. Un LLM moderno (Llama 3, GPT-4o, Claude 3.5 Sonnet, Gemini) es un Transformer decoder-only con $L$ capas y miles de millones de parametros.</p>
+<p>Multiples cabezas de atencion en paralelo ($Q, K, V$ proyectados a sub-espacios distintos), apiladas en $L$ capas (32, 80, 120...), con residual connections y feed-forward networks entre cada bloque. Eso es un Transformer. Un LLM moderno (Llama 3 es el caso publico; de GPT-4o, Claude o Gemini no se publica la arquitectura exacta, pero todo indica algo equivalente) es un Transformer decoder-only con $L$ capas y miles de millones de parametros.</p>
 <p>Y para que la teoria aterrice en algo ejecutable, esto es lo minimo que demuestra la mecanica de sampling en codigo production-grade:</p>
 <pre><code class="language-python">import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM
@@ -193,9 +193,9 @@ for score, idx in zip(top5.values.tolist(), top5.indices.tolist()):
 <h2>2. Como un LLM Cambia el Diseno de Sistemas</h2>
 <p>Hasta 2022 los sistemas de software tenian un contrato limpio: entrada deterministica, salida deterministica (o casi). Un LLM rompe ese contrato, y rompe varias suposiciones que damos por sentadas.</p>
 <p><strong>Estado explicito vs implicito.</strong> Un LLM no tiene memoria entre llamadas por defecto — cada request es independiente. Tu sistema tiene que mantener el historial del chat y reenviarlo completo. Esto se come el context window rapido. Por eso existen patrones de compaction, summarization incremental y sliding window. Si lo ignoras, el modelo "olvida" la conversacion en cuanto crece.</p>
-<p><strong>Latencia variable y no descomponible.</strong> Un call a un LLM de 70B parametros en una H100 toma entre 150ms y 600ms para el primer token (time to first token), y luego 30-80ms por token siguiente. Es 5-20x mas lento que una consulta a base de datos tradicional. Tu UI debe asumir streaming (Server-Sent Events o WebSocket) y nunca bloquear un thread esperando respuesta completa.</p>
+<p><strong>Latencia variable y no descomponible.</strong> Un call a un LLM de 70B parametros en un nodo de H100 (en bf16 no cabe en una sola) toma, como orden de magnitud, entre 150ms y 600ms para el primer token (time to first token), y luego 30-80ms por token siguiente. Es 5-20x mas lento que una consulta a base de datos tradicional. Tu UI debe asumir streaming (Server-Sent Events o WebSocket) y nunca bloquear un thread esperando respuesta completa.</p>
 <p><strong>Coste variable y no lineal.</strong> Pagas por token procesado (input + output). Un agente que decide llamar 5 herramientas encadena 5 llamadas (mas sus retries), multiplicando coste y latencia. Esto rompe los presupuestos SaaS tipicos por-seat. Sin cap por request, una sola sesion patologica te puede costar dolares.</p>
-<p><strong>No-determinismo intencional.</strong> Dos llamadas identicas pueden dar respuestas distintas incluso con $\tau = 0$ si usas sampling top-k o top-p. Si no disenas con eval suites desde el dia uno, no tienes forma de saber si una migracion de modelo (gpt-4o → claude-sonnet-4) rompe tu producto silenciosamente.</p>
+<p><strong>No-determinismo intencional.</strong> Dos llamadas identicas pueden dar respuestas distintas incluso con $\tau = 0$ (por no-determinismo numerico: batching, orden de operaciones en GPU, MoE) y, desde luego, con $\tau > 0$ o sampling top-k/top-p. Si no disenas con eval suites desde el dia uno, no tienes forma de saber si una migracion de modelo (gpt-4o → claude-sonnet-4) rompe tu producto silenciosamente.</p>
 <h2>3. Patrones y Anti-Patrones</h2>
 <p><strong>Patrones que funcionan en produccion:</strong></p>
 <ul>
@@ -209,7 +209,7 @@ for score, idx in zip(top5.values.tolist(), top5.indices.tolist()):
   <li>"El prompt es de 4000 tokens, debe ser bueno". No. Prompts largos diluyen la atencion y gastan presupuesto. Se especifico y denso. Si necesitas 4000 tokens, probablemente necesitas RAG.</li>
   <li>"Cambiamos a GPT-5 porque suena mejor". Sin eval suite, esto es mejorar a ciegas. He visto migraciones que duplicaban latencia sin mover metricas de calidad, y otras que subian el "score humano" pero duplicaban las alucinaciones.</li>
   <li>"El LLM decidira que hacer". No. El LLM es el ejecutor, no el orquestador. La logica de negocio va en tu codigo. La eleccion de herramientas, el orden, los abort conditions — eso es tu responsabilidad.</li>
-  <li>"Lo afinamos con nuestros datos" como primera opcion. El 90% de los casos se resuelven con mejor prompt + RAG + few-shot examples. Fine-tuning es costoso, fragil, y tienes que mantenerlo cuando el modelo base cambia.</li>
+  <li>"Lo afinamos con nuestros datos" como primera opcion. La mayoria de los casos se resuelven con mejor prompt + RAG + few-shot examples. Fine-tuning es costoso, fragil, y tienes que mantenerlo cuando el modelo base cambia.</li>
 </ul>
 <h2>4. Trade-offs en Produccion</h2>
 <table>
@@ -257,7 +257,7 @@ for score, idx in zip(top5.values.tolist(), top5.indices.tolist()):
 <p>Otra decision que no es obvia: <strong>self-host vs API</strong>. Self-host (vLLM, TGI, SGLang en tu cluster) te da control de datos, latencia predecible y coste marginal bajo a volumen alto. Pero requiere ML platform engineers, capacity planning de GPUs y actualizacion constante. API de vendor te da zero-ops y modelos de frontera, pero pierdes control, tienes lock-in y la factura escala linealmente con adopcion.</p>
 <h2>5. Casos de Uso Reales</h2>
 <p><strong>Klarna (customer support agent).</strong> Reporto en febrero 2024 que su agente basado en LLMs manejaba el equivalente al trabajo de ~700 agentes a tiempo completo, con resolucion de problemas comparable y reduccion de tiempo medio de consulta de 11 minutos a 2 minutos. Cifras reportadas por la propia empresa — tomar con cautela, pero la tendencia direccional es real y replicable.</p>
-<p><strong>Cursor / GitHub Copilot (coding assist).</strong> Es el caso mas estudiado. El estudio interno de GitHub (Peng et al., 2023) midio mejoras entre 26% y 55% en velocidad de tareas de codigo, dependiendo del seniority. Insight clave: los developers senior se benefician <strong>menos</strong> porque ya tienen patrones internalizados. No es magia, es autocomplete contextual con retrieval sobre el codigo del repo.</p>
+<p><strong>Cursor / GitHub Copilot (coding assist).</strong> Es el caso mas estudiado. El experimento controlado de GitHub (Peng et al., 2023) midio ~55% menos tiempo en una tarea de codigo, y estudios de campo posteriores (Cui et al., 2024) reportan ~26% mas tareas completadas. Insight clave: los developers menos experimentados se benefician <strong>mas</strong>; los senior ganan menos porque ya tienen patrones internalizados. No es magia, es autocomplete contextual con retrieval sobre el codigo del repo.</p>
 <p><strong>Notion AI.</strong> La leccion aqui no es la capacidad del modelo, sino la integracion: no es un chatbot al lado del editor, es <strong>inline generation</strong> que transforma el patron de uso del producto. Cuando un LLM desaparece en el flujo del usuario, funciona. Cuando aparece como "una pestaña de IA", se usa tres veces y se abandona.</p>
 <table>
 <thead>
@@ -306,9 +306,9 @@ for score, idx in zip(top5.values.tolist(), top5.indices.tolist()):
 <h2>7. Stack Tipico en Produccion</h2>
 <p><strong>Inference / serving open source:</strong></p>
 <ul>
-  <li><strong>vLLM.</strong> El mas popular. PagedAttention para gestionar el KV cache eficientemente, lo que te da 2-4x mas throughput que implementaciones naive. Si montas tu propio cluster, empieza aqui.</li>
+  <li><strong>vLLM.</strong> El mas popular. PagedAttention para gestionar el KV cache eficientemente, lo que, segun su paper, da 2-4x mas throughput que sistemas previos como FasterTransformer u Orca (y mucho mas frente a un loop ingenuo de HF). Si montas tu propio cluster, empieza aqui.</li>
   <li><strong>TGI</strong> (Text Generation Inference, de HuggingFace). Alternativa solida con integracion nativa al ecosistema HF.</li>
-  <li><strong>SGLang.</strong> Optimizado para agentes con muchas llamadas estructuradas (el paper de 2024 mostro 2-5x speedup sobre vLLM en workloads con tool calling denso).</li>
+  <li><strong>SGLang.</strong> Optimizado para agentes con muchas llamadas estructuradas (el paper de 2024 reporta mejoras de throughput de hasta ~6x sobre sistemas previos en workloads con mucho prefijo compartido y salida estructurada).</li>
   <li><strong>TensorRT-LLM / Triton.</strong> Si estas full NVIDIA y queres tunear a mano rendimiento maximo.</li>
 </ul>
 <p><strong>Frameworks de orquestacion:</strong></p>
@@ -330,7 +330,7 @@ for score, idx in zip(top5.values.tolist(), top5.indices.tolist()):
 <p>Antes de meter un LLM en tu sistema, marca mentalmente esta checklist:</p>
 <ul>
   <li>La tarea es <strong>narrowly scoped</strong> (no "hagame el analisis del negocio")</li>
-  <li>Tengo un <strong>eval set</strong> de al menos 30-50 casos con respuesta esperada</li>
+  <li>Tengo un <strong>eval set</strong> de al menos 50 casos con respuesta esperada</li>
   <li>He definido <strong>structured outputs</strong> o al menos un schema de validacion</li>
   <li>El <strong>coste por llamada</strong> esta acotado y presupuestado</li>
   <li>Tengo un <strong>fallback</strong> cuando el modelo falla o degrada (incluido rate limiting y timeout)</li>

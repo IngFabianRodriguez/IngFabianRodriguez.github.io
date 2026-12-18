@@ -124,7 +124,7 @@ nav {
   <article class="article-body">
 <h2>Introduccion: cuando tu dashboard te miente con "accuracy 92%"</h2>
 <p>Tienes tu modelo de lenguaje entrenado. Loss en training bajo de 4.5 a 2.1. Te emocionas, le pasas el validation set y el <code>classification_report</code> te tira 92% de accuracy. Lo publicas en el canal de Slack. Tu tech lead pregunta: "¿y la perplejidad?". Te quedas mirando el monitor como al que le preguntan algo en la misa.</p>
-<p>Parce, esto pasa todos los dias. Accuracy en language modeling es una metrica rota: mide "¿el top-1 de tu modelo coincide con el token correcto?". Si tu vocab es 50,000 y el modelo tiene razon una de cada 50 veces al azar, accuracy=2%. Pero si distribuye probabilidad entre varios candidatos plausibles y el correcto esta en el top-3, accuracy=0% aunque el modelo este haciendo exactamente lo que deberia. Necesitas una metrica que respete la DISTRIBUCION de probabilidad, no que te premie solo por acertar el <code>.argmax()</code>. Esa metrica es perplejidad, y su implementacion canonica en PyTorch es literalmente <code>torch.exp(loss)</code>.</p>
+<p>Parce, esto pasa todos los dias. Accuracy en language modeling es una metrica rota: mide "¿el top-1 de tu modelo coincide con el token correcto?". Si tu vocab es 50,000 y el modelo acierta el top-1 una de cada 50 veces, accuracy=2% (el azar daria 0.002%). Pero si distribuye probabilidad entre varios candidatos plausibles y el correcto esta en el top-3, accuracy=0% aunque el modelo este haciendo exactamente lo que deberia. Necesitas una metrica que respete la DISTRIBUCION de probabilidad, no que te premie solo por acertar el <code>.argmax()</code>. Esa metrica es perplejidad, y su implementacion canonica en PyTorch es literalmente <code>torch.exp(loss)</code>.</p>
 <p>Una linea. Dos decadas de teoria detras. Y si no la entendes, el dia que te tire <code>nan</code> en produccion no vas a saber ni por donde empezar a debuggear.</p>
 <h2>1. Que es Perplexity (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia del tendero de barrio</h3>
@@ -172,10 +172,10 @@ loss = F.cross_entropy(
     shift_labels.view(-1),
 )
 ppl = torch.exp(loss)</code></pre>
-<p>Si no shifteas, terminas evaluando trivialmente "¿el modelo sabe devolver el mismo token que vio?" y <code>PPL</code> te va a dar ~$1$ falsamente. Es uno de los bugs mas silenciosos que existen en evaluacion de LM.</p>
+<p>Si no shifteas, comparas la prediccion del token siguiente contra el token actual y la <code>PPL</code> sale absurdamente alta; y si el shift queda al reves o la mascara causal esta rota, el modelo ve la respuesta y la <code>PPL</code> sale ~$1$ falsamente. Es uno de los bugs mas silenciosos que existen en evaluacion de LM.</p>
 <h2>3. torch.exp(loss): Uso Directo y Casos de Control Fino</h2>
 <p>El caso directo, ya cubierto. Ahora los finos:</p>
-<p><strong>Caso 1: Queres PPL por sequence, no por batch.</strong> Promediar loss sobre un batch donde una secuencia tiene 1024 tokens y otra 8 distorsiona la metrica. La corta aporta igual al promedio que la larga. Solucion: acumular NLL * num_tokens y dividir por tokens totales. Esto se cubre en la seccion 4.</p>
+<p><strong>Caso 1: Queres PPL por sequence, no por batch.</strong> Promediar la loss por secuencia (o promediar promedios por batch) cuando una secuencia tiene 1024 tokens y otra 8 distorsiona la metrica: la corta pesa igual en el promedio que la larga. Solucion: acumular NLL * num_tokens y dividir por tokens totales. Esto se cubre en la seccion 4.</p>
 <p><strong>Caso 2: Queres ignorar padding.</strong> Si tu collator mete tokens de padding con id=0 y tu loss los cuenta, te estan inflando la NLL. Pasale <code>ignore_index=pad_id</code> a <code>F.cross_entropy</code> o, mejor todavia, enmascara el padding como $-100$ en labels (HuggingFace usa $-100$ por convencion porque ese id nunca aparece en vocab reales).</p>
 <p><strong>Caso 3: Queres PPL condicional vs. global.</strong> Para tareas de generation condicionada (resumenes, captions, RAG answers) queres la PPL solo sobre los tokens generados, no sobre el prompt. Eso se hace con un mask en labels: prompt en $-100$, generacion con id real.</p>
 <p><strong>Caso 4: Queres comparar modelos en vocabularios distintos.</strong> La PPL no es directamente comparable entre BERT, GPT-2 y T5 porque operan sobre tokenizers diferentes. El "numero efectivo de opciones" no es comparable si el grano del vocab es diferente. Usá bits-per-token (<code>log2(PPL)</code>) o bits-per-character para hacer comparaciones cross-vocab mas justas.</p>
@@ -254,8 +254,8 @@ def compute_perplexity(
     """
     Sanity check obligatorio antes de confiar en cualquier numero de PPL.
 
-    Si el modelo predice siempre &lt;pad&gt;, PPL deberia estar en [1, V].
-    Si devuelve logits uniformes, PPL deberia ser ≈ vocab_size.
+    Un modelo util da PPL mucho menor que V. Con logits uniformes, PPL ≈ vocab_size
+    (azar); un modelo confiadamente equivocado puede dar PPL &gt; V.
     """
     text = "Hola mundo desde Bogota"
     enc = tokenizer(text, return_tensors="pt").to(device)
@@ -265,7 +265,7 @@ def compute_perplexity(
         V = logits.size(-1)
 
         uniform_loss = torch.log(torch.tensor(V, dtype=torch.float32))
-        print(f"Techo PPL (azar uniforme) ≈ {torch.exp(uniform_loss).item():.0f}")
+        print(f"Referencia PPL (azar uniforme) ≈ {torch.exp(uniform_loss).item():.0f}")
 
         shift_logits = logits[..., :-1, :].contiguous()
         shift_labels = enc["input_ids"][..., 1:].contiguous()
@@ -289,20 +289,23 @@ def compute_perplexity(
     model.eval()
     max_len = input_ids.size(1)
     total_nll, total_tokens = 0.0, 0
+    prev_end = 0
 
     with torch.no_grad():
         for begin in range(0, max_len, stride):
             end = min(begin + window_size, max_len)
-            target_len = end - begin
+            target_len = end - prev_end  # solo los tokens nuevos de esta ventana
 
             chunk = input_ids[:, begin:end].to(device)
             targets = chunk.clone()
             targets[:, :-target_len] = -100  # no evaluar contexto previo
 
             outputs = model(chunk, labels=targets)
-            num_tokens = (targets != -100).sum().item()
+            # el modelo descarta el primer label al hacer el shift interno
+            num_tokens = (targets[:, 1:] != -100).sum().item()
             total_nll += outputs.loss.item() * num_tokens
             total_tokens += num_tokens
+            prev_end = end
 
             if end == max_len:
                 break
@@ -331,14 +334,16 @@ def collate(batch_texts):
         truncation=True,
         max_length=1024,
     )
-    enc["labels"] = enc["input_ids"].clone()
+    # el padding (id del EOS) se ignora en la loss: -100 donde attention_mask es 0
+    enc["labels"] = enc["input_ids"].masked_fill(enc["attention_mask"] == 0, -100)
     return enc
 
 batch_size = 4
 loader = [collate(texts[i:i+batch_size]) for i in range(0, 200, batch_size)]
 
 result = compute_perplexity(model, loader, device=device)
-# Verificacion: GPT-2 base (124M) reporta ~29.35 en WikiText-2 (paper original)
+# Verificacion: el paper de GPT-2 reporta ~29.41 para el modelo pequeno en WikiText-2
+# (test set completo y su propio preprocesado; con 200 textos sueltos tu numero sera distinto)
 print(f"GPT-2 baseline PPL = {result.perplexity:.2f}")
 print(f"Tokens evaluados = {result.num_tokens}")</code></pre>
 <p>Sanity check manual: vocab GPT-2 es $V=50257$. Si logits uniformes, $PPL \approx 50257$. GPT-2 base reporta $\approx 29$, lo que significa que cae $\approx 1700\times$ sobre azar pero todavia esta muy lejos de $PPL=1$. Diferencia = "el modelo aprendio estructura pero no es perfecto". $\log_2(29) \approx 4.86$ bits por token: el modelo reduce la incertidumbre desde $\log_2(50257) \approx 15.6$ bits hasta $4.86$ bits.</p>
@@ -393,7 +398,7 @@ for ckpt in checkpoints:
     res = compute_perplexity(m, loader, device=device)
     results.append((ckpt, res.perplexity))
     print(f"{ckpt:25s} -&gt; PPL = {res.perplexity:.2f}")</code></pre>
-<p>Si la PPL no baja monotonicamente con los steps, hay un bug. O el LR se fue al carajo en algun momento, o el data loader le esta sirviendo data con leakage del validation set. La PPL es tu detector de anomalias mas barato en el loop de entrenamiento.</p>
+<p>Si la PPL de validacion no baja con los steps, sospecha: LR muy alto en algun momento, overfitting, o un data loader con problemas. Y una baja demasiado buena para ser cierta puede ser leakage del validation set. La PPL es tu detector de anomalias mas barato en el loop de entrenamiento.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: PPL = NaN o inf</h3>
 <p><strong>Causa</strong>: $loss > 88$ para float32 (overflow en $\exp$). float16 aguanta solo hasta $loss \approx 11$.</p>
@@ -402,8 +407,9 @@ for ckpt in checkpoints:
 huge_loss = torch.tensor(100.0)
 print(torch.exp(huge_loss))  # tensor(inf)
 
-# Mas realista: division rota cuando NLL se acumula mal
-broken = torch.exp(torch.log(torch.tensor(1e30)))  # inf</code></pre>
+# Mas realista: olvidar dividir la NLL acumulada (reduction='sum') por los tokens
+nll_sum = torch.tensor(5000.0)  # p. ej. 1000 tokens x loss 5.0
+broken = torch.exp(nll_sum)  # inf</code></pre>
 <p><strong>Deteccion numerica</strong>: en el loop de evaluacion, agregar un guard:</p>
 <pre><code class="language-python">if not torch.isfinite(loss):
     print(f"Loss no finita en step {step}: {loss.item()}")
@@ -413,7 +419,7 @@ broken = torch.exp(torch.log(torch.tensor(1e30)))  # inf</code></pre>
   <li>Clampear logits antes de softmax: <code>logits.clamp(min=-50, max=50)</code>. Es parche, no solucion.</li>
   <li>Mejor: revisar tu collator. Casi siempre hay tokens $-100$ que no estan siendo ignorados.</li>
   <li>Gradient clipping mas agresivo en training (<code>max_norm=0.5</code> en vez de $1.0$).</li>
-  <li>Pasate a <code>bfloat16</code> si tu hardware aguanta. Rango dinamico del exponente es $\approx 1000\times$ mayor que fp16.</li>
+  <li>Pasate a <code>bfloat16</code> si tu hardware aguanta. El rango del exponente de bf16 es el de fp32 (max $\approx 3.4 \times 10^{38}$ contra $65504$ de fp16), asi que $\exp$ y las sumas no se desbordan tan facil.</li>
 </ol>
 <h3>Problema 2: PPL "se congela" en el mismo valor</h3>
 <p><strong>Causa</strong>: data loader sirviendo los mismos batches, o el modelo en <code>train</code> mode con dropout activo durante eval.</p>
@@ -474,47 +480,43 @@ print(f"OOV rate = {oov:.2%}")</code></pre>
 
     avg = (total_nll / total_tokens).item()
     return torch.exp(torch.tensor(avg)).item()</code></pre>
-<p>Trade-off: bf16 reduce VRAM $\approx 30\%$ y permite batches mas grandes, pero si el modelo no fue entrenado en bf16 vas a ver degradation. Verifica primero que tu checkpoint soporta bf16 antes de correr 4 horas de evaluacion para descubrir que la PPL salio 10 puntos peor por un mismatch de dtype.</p>
-<h3>Optimizacion 2: Sliding window con KV-cache para secuencias muy largas</h3>
-<p>Si tu eval set es un libro de 200k tokens y tu ventana es 2048, el sliding window vanilla re-calcula atencion desde cero en cada ventana. Con <code>past_key_values</code> mantenes el cache de las ventanas previas y solo procesas el stride nuevo. Speedup tipico: $4\times$ a $8\times$ en GPU.</p>
-<pre><code class="language-python">def sliding_window_ppl_with_kv_cache(model, input_ids, window=2048, stride=1024, device="cuda"):
-    """Esquema simplificado; en produccion usa KV-cache de HuggingFace."""
+<p>Trade-off: bf16 reduce VRAM (a la mitad en los pesos si ademas cargas el modelo en bf16) y permite batches mas grandes, pero si el modelo no fue entrenado en bf16 vas a ver degradation. Verifica primero que tu checkpoint soporta bf16 antes de correr 4 horas de evaluacion para descubrir que la PPL salio 10 puntos peor por un mismatch de dtype.</p>
+<h3>Optimizacion 2: Reutilizar el KV-cache entre ventanas (con cuidado)</h3>
+<p>Si tu eval set es un libro de 200k tokens y tu ventana es 2048, el sliding window vanilla re-calcula atencion desde cero en cada ventana. Con <code>past_key_values</code> mantenes el cache de las ventanas previas y solo procesas los tokens nuevos. Ojo con el trade-off: el cache crece y los tokens ya no ven una ventana fija, asi que solo es valido mientras el contexto acumulado quepa en la ventana maxima del modelo (GPT-2: 1024). El ahorro maximo es window/stride respecto al sliding window vanilla (con 2048/1024, $2\times$); mide el tuyo.</p>
+<pre><code class="language-python">def chunked_ppl_with_kv_cache(model, input_ids, chunk_size=512, device="cuda"):
+    """Esquema simplificado: chunks SIN solape que reutilizan el KV-cache.
+    Valido solo mientras el contexto acumulado quepa en la ventana del modelo."""
     model.eval()
     total_nll, total_tokens = 0.0, 0
     past_key_values = None
+    seq_len = input_ids.size(1)
 
     with torch.no_grad():
-        for begin in range(0, input_ids.size(1), stride):
-            end = min(begin + window, input_ids.size(1))
-            chunk = input_ids[:, begin:end].to(device)
+        for begin in range(0, seq_len, chunk_size):
+            ids = input_ids[:, begin:begin + chunk_size].to(device)
 
-            outputs = model(chunk, past_key_values=past_key_values, use_cache=True)
+            outputs = model(ids, past_key_values=past_key_values, use_cache=True)
             past_key_values = outputs.past_key_values
 
-            # Solo evaluamos loss sobre los ultimos 'stride' tokens
-            logits = outputs.logits[:, -stride:, :]
-            labels = chunk[:, -stride:]
-
-            shift_logits = logits[..., :-1, :].contiguous()
-            shift_labels = labels[..., 1:].contiguous()
-
+            # Dentro del chunk, el logit en t predice el token t+1.
+            # (El primer token de cada chunk, que se predice con el ultimo logit
+            # del chunk anterior, se omite por simplicidad.)
+            logits = outputs.logits[:, :-1, :]
+            labels = ids[:, 1:]
             nll = F.cross_entropy(
-                shift_logits.view(-1, shift_logits.size(-1)),
-                shift_labels.view(-1),
+                logits.reshape(-1, logits.size(-1)),
+                labels.reshape(-1),
                 reduction="sum",
             )
             total_nll += nll.item()
-            total_tokens += shift_labels.numel()
-
-            if end == input_ids.size(1):
-                break
+            total_tokens += labels.numel()
 
     return torch.exp(torch.tensor(total_nll / total_tokens)).item()</code></pre>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong>PPL es el contrato entre tu modelo y el usuario</strong>, no un numero arbitrario. Si decis "mi chatbot tiene $PPL=18$ sobre el test set interno", tu lead sabe que es competitivo. Si decis "mi chatbot tiene accuracy 89%", no sabe nada.</li>
   <li><strong><code>torch.exp(loss)</code> no es magia, es la implementacion literal de la formula</strong>: cross-entropy exponenciada. Si entendes la formula, podes debuggear cuando falla. Si solo copy-pasteas, cuando de <code>NaN</code> te quedas mirando.</li>
-  <li><strong>Sanity check obligatorio</strong>: techo $PPL = V$ (tamano del vocab), piso $PPL = 1$. Si tu modelo cae en ese rango, hay chance de que este funcionando.</li>
+  <li><strong>Sanity check obligatorio</strong>: referencia de azar $PPL = V$ (tamano del vocab), piso $PPL = 1$. Un modelo util tiene que quedar muy por debajo de $V$; si esta cerca de $V$ (o por encima), algo esta roto.</li>
   <li><strong>PPL no es todo</strong>: combina con eval humana y metricas de tarea. PPL te dice "¿el modelo asigna probabilidad alta al ground truth?", no "¿el output es bueno?".</li>
   <li><strong>Mismo tokenizer, mismo dominio, mismo split</strong>: solo bajo esas tres condiciones se puede comparar PPL entre dos modelos. Si no, estas comparando peras con manzanas.</li>
 </ul>

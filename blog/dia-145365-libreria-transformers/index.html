@@ -191,18 +191,19 @@ with torch.no_grad():
         early_stopping=True,
     )
 summary = tokenizer.decode(summary_ids[0], skip_special_tokens=True)</code></pre>
-<p>La diferencia: en el caso 2 controlas el beam search, la penalizacion de longitud, el truncado a nivel de tokens (no de caracteres, que es lo que hace <code>pipeline</code> internamente), y evitas el overhead de validacion que <code>pipeline</code> anade en cada llamada.</p>
+<p>La diferencia: en el caso 2 controlas el beam search, la penalizacion de longitud, el truncado explicito a nivel de tokens, y evitas el overhead de validacion que <code>pipeline</code> anade en cada llamada.</p>
 <h2>4. Implementacion Production-Ready: Servicio de Analisis de Sentimientos</h2>
 <p>Vamos a construir un servicio FastAPI que carga el modelo una sola vez al arrancar y expone inferencia batch. Production-grade: tipado estricto, logging estructurado, healthcheck, manejo de errores.</p>
 <h3>4.1 Tipos y protocolos</h3>
-<pre><code class="language-python"># types.py
-from pydantic import BaseModel, Field, validator
+<pre><code class="language-python"># schemas.py (no lo llames types.py: taparia el modulo types de la libreria estandar)
+from pydantic import BaseModel, Field, field_validator
 from typing import Literal
 
 class SentimentRequest(BaseModel):
-    texts: list[str] = Field(..., min_items=1, max_items=64)
+    texts: list[str] = Field(..., min_length=1, max_length=64)
 
-    @validator("texts")
+    @field_validator("texts")
+    @classmethod
     def texts_not_empty(cls, v: list[str]) -&gt; list[str]:
         for i, t in enumerate(v):
             if not t.strip():
@@ -262,6 +263,8 @@ class SentimentEngine:
 
         start = time.perf_counter()
         logits = self.model(**inputs).logits
+        if self.device == "cuda":
+            torch.cuda.synchronize()  # sin esto mides solo el lanzamiento asincrono
         elapsed_ms = (time.perf_counter() - start) * 1000
 
         probs = torch.softmax(logits, dim=-1)
@@ -272,12 +275,12 @@ class SentimentEngine:
             {"label": id2label[p.item()], "score": probs[i, p].item()}
             for i, p in enumerate(preds)
         ], elapsed_ms</code></pre>
-<p>El patron Singleton con double-check locking es importante: en produccion, el modelo pesa ~250 MB y tarda segundos en cargar al GPU. No queres que cada request lo recargue. <code>torch.inference_mode()</code> es mas agresivo que <code>no_grad()</code>: desactiva el autograd engine completo, no solo el tracking, y eso se nota en latencia bajo carga.</p>
+<p>El patron Singleton con double-check locking es importante: en produccion, el modelo pesa ~250 MB y tarda segundos en cargar al GPU. No queres que cada request lo recargue. <code>torch.inference_mode()</code> es mas estricto que <code>no_grad()</code>: ademas de no registrar el grafo, desactiva el tracking de vistas y de version counters, lo que da algo mas de rendimiento.</p>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
 <pre><code class="language-python"># app.py
 from fastapi import FastAPI, HTTPException
 from engine import SentimentEngine
-from types import SentimentRequest, SentimentResponse
+from schemas import SentimentRequest, SentimentResponse
 
 app = FastAPI(title="Sentiment Service", version="1.0.0")
 engine: SentimentEngine | None = None
@@ -317,7 +320,9 @@ result = classifier(
     candidate_labels=["queja", "consulta", "elogio", "pedido"],
 )
 
-# Verificacion numerica manual:
+# Ojo: bart-large-mnli es solo ingles. Para espanol usa un modelo XNLI
+# multilingue (p. ej. joeddav/xlm-roberta-large-xnli) o traduce a ingles.
+# Verificacion numerica manual (salida ilustrativa):
 # BART-MNLI produce scores de softmax sobre las etiquetas candidatas.
 # Los scores suman ~1.0 por construccion. El primer label tiene
 # el score mas alto si la confianza supera el umbral.
@@ -334,8 +339,8 @@ import torch
 tokenizer = AutoTokenizer.from_pretrained("distilbert-base-cased-distilled-squad")
 model = AutoModelForQuestionAnswering.from_pretrained("distilbert-base-cased-distilled-squad")
 
-context = "HuggingFace fue fundada en 2016 por Clement Delangue, Julien Chaumond y Thomas Wolf."
-question = "Quien fundo HuggingFace?"
+context = "HuggingFace was founded in 2016 by Clement Delangue, Julien Chaumond and Thomas Wolf."
+question = "Who founded HuggingFace?"  # modelo SQuAD en ingles
 
 inputs = tokenizer(question, context, return_tensors="pt", truncation=True, max_length=384)
 with torch.no_grad():
@@ -343,14 +348,14 @@ with torch.no_grad():
 
 # outputs.start_logits y outputs.end_logits: shape (1, seq_len)
 # El span de respuesta es el par (argmax(start_logits), argmax(end_logits))
-# con la restriccion end &gt;= start.
+# con la restriccion end &gt;= start (aqui simplificado: en produccion valida que se cumpla).
 start_idx = torch.argmax(outputs.start_logits)
 end_idx = torch.argmax(outputs.end_logits)
 
 answer_tokens = inputs["input_ids"][0][start_idx:end_idx + 1]
 answer = tokenizer.decode(answer_tokens, skip_special_tokens=True)
 print(answer)
-# "Clement Delangue, Julien Chaumond y Thomas Wolf"</code></pre>
+# "Clement Delangue, Julien Chaumond and Thomas Wolf" (salida esperada, ilustrativa)</code></pre>
 <h3>Caso C: Generacion de texto con truncado correcto</h3>
 <pre><code class="language-python">from transformers import AutoTokenizer, AutoModelForCausalLM
 
@@ -373,30 +378,31 @@ output_ids = model.generate(
 print(tokenizer.decode(output_ids[0], skip_special_tokens=True))</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: Tokenizer-model mismatch</h3>
-<p>Sintoma: <code>RuntimeError: The size of tensor a (30522) must match the size of tensor b (50257)</code> al cargar pesos.</p>
+<p>Sintoma: <code>IndexError: index out of range in self</code> en la capa de embeddings (ids del tokenizer fuera del vocabulario del modelo) o, peor, predicciones basura sin ningun error.</p>
 <p>Causa: cargaste un modelo BERT con un tokenizer GPT-2 (o viceversa). Los vocabularios no coinciden.</p>
 <pre><code class="language-python">from transformers import AutoTokenizer, AutoModel
 
-# MAL: esto va a explotar
+# MAL: carga sin error; falla (o da basura) recien en el forward
 tokenizer = AutoTokenizer.from_pretrained("gpt2")
 model = AutoModel.from_pretrained("bert-base-uncased")  # vocab 30522 vs 50257
 
-# Deteccion numerica: chequea que los vocab sizes coincidan antes de cargar pesos
+# Deteccion numerica: chequea los vocab sizes antes de servir trafico
 print(f"tokenizer vocab: {len(tokenizer)}")   # 50257
 print(f"model vocab: {model.config.vocab_size}")  # 30522 — ¡no coincide!</code></pre>
 <p>Soluciones:</p>
 <ol>
   <li><strong>Siempre usa el mismo <code>MODEL_NAME</code></strong> para tokenizer y modelo. Si el modelo es <code>bert-base-uncased</code>, el tokenizer tambien.</li>
-  <li><strong>Validacion explicita antes de cargar pesos</strong>: <code>assert len(tokenizer) == model.config.vocab_size</code> en tu pre-flight check.</li>
+  <li><strong>Validacion explicita antes de cargar pesos</strong>: <code>assert len(tokenizer) &lt;= model.config.vocab_size</code> en tu pre-flight check (el modelo puede traer embeddings de relleno, por eso <code>&lt;=</code> y no <code>==</code>).</li>
   <li><strong>Guarda el commit hash</strong> del modelo en tu config, no solo el nombre. El nombre apunta a <code>main</code>, el hash a una version inmutable.</li>
 </ol>
 <h3>Problema 2: Padding incorrecto en batch</h3>
-<p>Sintoma: el modelo devuelve predicciones aleatorias o el accuracy cae a 50% en produccion, pero funciona bien en notebook con un solo texto.</p>
+<p>Sintoma: el servicio falla al batchear o las predicciones de un texto cambian segun con quien lo agrupes, pero funciona bien en notebook con un solo texto.</p>
 <pre><code class="language-python">texts = ["Short.", "This is a much longer text with many more tokens to process."]
 
 # MAL: padding por defecto a "longest" pero sin return_tensors
-# produce listas de Python, no tensores. El modelo intenta operar
-# sobre listas y falla silenciosamente o da resultados incoherentes.
+# produce listas de Python, no tensores: model(**inputs) falla con un error.
+# Y si le pasas input_ids sin attention_mask, el modelo atiende al padding
+# y las predicciones cambian segun el largo del resto del batch.
 inputs = tokenizer(texts, padding=True)  # ⚠️
 
 # BIEN: especificas truncation, max_length, y return_tensors="pt"
@@ -408,17 +414,17 @@ inputs = tokenizer(
     return_tensors="pt",
 )
 print(inputs["attention_mask"])
-# tensor([[1, 1, 1, 0, 0], [1, 1, 1, 1, 1, 1, 1, 1]])
+# tensor([[1, 1, 1, 1, 0, 0, 0, 0], [1, 1, 1, 1, 1, 1, 1, 1]])  # ilustrativo
 # Los ceros marcan padding — el modelo los ignora gracias a la mask</code></pre>
 <p>Deteccion numerica: si la suma de tu <code>attention_mask</code> por fila no es igual a la cantidad de tokens reales del texto, tenes un bug de padding o truncado.</p>
 <h3>Problema 3: CUDA OOM con secuencias largas</h3>
 <p>Sintoma: <code>torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 512.00 MiB</code>.</p>
-<p>Causa: la atencion de BERT escala $O(n^2)$ en memoria con la longitud de secuencia. A 512 tokens son 262K celdas por cabeza. Multiplica por 12 cabezas, batch size 32, y se te fueron 6 GB solo en attention scores.</p>
+<p>Causa: la atencion de BERT escala $O(n^2)$ en memoria con la longitud de secuencia. A 512 tokens son 262K celdas por cabeza. Multiplica por 12 cabezas y batch size 32: son ~100 millones de celdas, ~0.4 GB en fp32 por capa solo en attention scores. En fine-tuning se guardan los de las 12 capas para el backward: ~5 GB.</p>
 <p>Soluciones:</p>
 <ol>
-  <li><strong>Truncado agresivo</strong>: <code>max_length=256</code> cubre 95% de los casos reales. Medilo con <code>np.percentile(text_lens, 95)</code> antes de elegir el limite.</li>
+  <li><strong>Truncado agresivo</strong>: <code>max_length=256</code> suele cubrir la gran mayoria de textos cortos (tickets, resenas). Medilo con <code>np.percentile(text_lens, 95)</code> antes de elegir el limite.</li>
   <li><strong>Gradient checkpointing</strong> en fine-tuning (no en inferencia): intercambia memoria por recomputacion.</li>
-  <li><strong>Cuantizacion 8-bit</strong>: <code>AutoModel.from_pretrained(MODEL, load_in_8bit=True)</code> con <code>bitsandbytes</code> instalado. Reduce el modelo a 1/4 de su peso en VRAM con perdida de precision menor al 1%.</li>
+  <li><strong>Cuantizacion 8-bit</strong>: <code>AutoModel.from_pretrained(MODEL, load_in_8bit=True)</code> con <code>bitsandbytes</code> instalado. Reduce el modelo a 1/4 de su peso en VRAM respecto a fp32 (1/2 respecto a fp16), con una perdida de precision que suele ser pequena pero que debes medir.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>Tecnica 1: Dynamic padding con DataCollator</h3>
@@ -429,7 +435,7 @@ collator = DataCollatorWithPadding(tokenizer, padding="longest")  # no "max_leng
 
 # En el DataLoader:
 # batch = collator(list_of_examples)
-# Padding se aplica al max del batch, no al max global → 30-50% menos computo</code></pre>
+# Padding se aplica al max del batch, no al max global → menos computo (cuanto, depende de la dispersion de longitudes)</code></pre>
 <p>Trade-off: batches con longitudes variables hacen que la GPU este subutilizada en los pasos cortos. En inferencia online casi siempre gana dynamic padding. En fine-tuning con batches uniformes pre-definidos, a veces gana <code>max_length</code> fijo por el throughput constante.</p>
 <h3>Tecnica 2: Export a ONNX para inferencia CPU</h3>
 <pre><code class="language-python">from transformers import AutoTokenizer
@@ -441,7 +447,7 @@ model = ORTModelForSequenceClassification.from_pretrained(
     export=True,
 )
 model.save_pretrained("./model-onnx")</code></pre>
-<p>Trade-off: ONNX Runtime da 2-4x speedup en CPU comparado con PyTorch eager mode, y elimina el overhead de importacion de CUDA. Pero pierde flexibilidad: no podes cambiar la arquitectura sin re-exportar, y algunas operaciones custom no tienen equivalente en ONNX. Si tu modelo cambia cada semana, ONNX te frena. Si es estable, te vuela en latencia y costo.</p>
+<p>Trade-off: ONNX Runtime suele dar un speedup de varias veces en CPU comparado con PyTorch eager mode (mide el tuyo: depende del modelo y del hardware), y elimina el overhead de importacion de CUDA. Pero pierde flexibilidad: no podes cambiar la arquitectura sin re-exportar, y algunas operaciones custom no tienen equivalente en ONNX. Si tu modelo cambia cada semana, ONNX te frena. Si es estable, te vuela en latencia y costo.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong>Usa <code>pipeline</code> para prototipos, <code>AutoModel</code> para produccion.</strong> El overhead del pipeline es bajo pero impredecible; en inferencia de alto QPS queres control fino.</li>
@@ -454,7 +460,7 @@ model.save_pretrained("./model-onnx")</code></pre>
 <pre><code class="language-python">checks = {
     "model_loaded_once": engine._initialized,
     "device_set": engine.device in ("cuda", "cpu"),
-    "vocab_matches": len(engine.tokenizer) == engine.model.config.vocab_size,
+    "vocab_matches": len(engine.tokenizer) &lt;= engine.model.config.vocab_size,
     "max_length_set_in_config": True,  # hardcodealo en config, no en cada call
     "error_handling_present": True,    # RuntimeError capturado y loggeado
     "inference_mode_used": True,       # torch.inference_mode(), no no_grad()

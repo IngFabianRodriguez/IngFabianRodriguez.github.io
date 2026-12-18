@@ -123,7 +123,7 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: Cuando el modelo se "olvida" en plena conversacion</h2>
-<p>Te dejo un caso que me mordio en produccion: estaba diseniando un pipeline para analizar contratos legales de hasta 400 paginas cada uno. El modelo "aguantaba" 128K tokens en el brochure del proveedor. Meti el documento completo. La respuesta fue coherente en el primer parrafo y desconectada en el ultimo. Que paso? El modelo habia procesado los tokens, si, pero la atencion se diluyo. El context window no es "cuanta memoria tienes" — es "cuanta atencion puedes mantener coherente sobre lo que ya leiste". Esa confusion le cuesta a equipos enteros seis meses de iteracion si no la entendes desde el dia uno.</p>
+<p>Te dejo un caso que me mordio en produccion: estaba diseniando un pipeline para analizar contratos legales de hasta 150 paginas cada uno. El modelo "aguantaba" 128K tokens en el brochure del proveedor. Meti el documento completo. La respuesta fue coherente en el primer parrafo y desconectada en el ultimo. Que paso? El modelo habia procesado los tokens, si, pero la atencion se diluyo. El context window no es "cuanta memoria tienes" — es "cuanta atencion puedes mantener coherente sobre lo que ya leiste". Esa confusion le cuesta a equipos enteros seis meses de iteracion si no la entendes desde el dia uno.</p>
 <p>El context window es probablemente la variable de configuracion mas malentendida en produccion. La gente mira el numero en el brochure — 128K, 200K, 1M — y asume que eso es "memoria del modelo". No lo es. Es el tamano de la mesa de trabajo donde el modelo puede operar. Y esa mesa tiene costos que escalan mal. Por eso en este articulo vamos a desmontar que es, que cambia en tu arquitectura, y por que mas grande no es siempre mejor.</p>
 <h2>1. Que es Context Window? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana: el meson del chef</h3>
@@ -142,12 +142,12 @@ $$M_{\text{KV}} = 2 \cdot n \cdot d_h \cdot H \cdot L \cdot p$$
   <li>$2$ = keys mas values (dos matrices por cabeza de atencion)</li>
   <li>$n$ = longitud de la secuencia en tokens</li>
   <li>$d_h$ = dimension por cabeza (tipicamente 64-128)</li>
-  <li>$H$ = numero de cabezas de atencion</li>
+  <li>$H$ = numero de cabezas de key/value (con atencion multi-cabeza clasica son todas las cabezas; con GQA son menos que las de query)</li>
   <li>$L$ = numero de capas del transformer</li>
   <li>$p$ = bytes por parametro del cache (tipicamente 2 para fp16)</li>
 </ul>
-<p>Para Llama-3-70B con $L = 80$, $d_h = 128$, $H = 64$, en fp16, una secuencia de 128K tokens consume aproximadamente:</p>
-$$M_{\text{KV}} \approx 2 \cdot 131072 \cdot 128 \cdot 64 \cdot 80 \cdot 2 \approx 17 \text{ GB}$$
+<p>Para Llama-3-70B con $L = 80$, $d_h = 128$ y $H = 8$ cabezas KV (usa GQA: 64 cabezas de query pero solo 8 de key/value), en fp16, una secuencia de 128K tokens consume aproximadamente:</p>
+$$M_{\text{KV}} \approx 2 \cdot 131072 \cdot 128 \cdot 8 \cdot 80 \cdot 2 \approx 43 \text{ GB}$$
 <p>Solo el KV cache. Sin contar los pesos del modelo. Eso te tira abajo cualquier plan de batch grande en GPUs de 40 GB.</p>
 <p>El positional encoding define como el modelo entiende el orden. Los mas usados en produccion hoy:</p>
 <ul>
@@ -155,7 +155,7 @@ $$M_{\text{KV}} \approx 2 \cdot 131072 \cdot 128 \cdot 64 \cdot 80 \cdot 2 \appr
   <li><strong>RoPE</strong> (Rotary Position Embedding): rota los vectores query y key por un angulo funcion de la posicion:</li>
 </ul>
 $$q_i' = R_{\theta, i} \cdot q_i, \quad k_j' = R_{\theta, j} \cdot k_j$$
-<p>donde $R_{\theta, i}$ es una matriz de rotacion con $\theta$ dependiente de la dimension. Eso permite generalizar a longitudes mayores que las de entrenamiento sin reentrenar.</p>
+<p>donde $R_{\theta, i}$ es una matriz de rotacion con $\theta$ dependiente de la dimension. Como codifica posiciones relativas, es una buena base para extenderlo con interpolacion (YaRN, NTK-aware scaling); por si solo no garantiza generalizar bien mas alla de la longitud de entrenamiento.</p>
 <ul>
   <li><strong>YaRN</strong> (Yet another RoPE extensioN): extiende RoPE con dos trucos — interpolar la frecuencia base $\theta_b$ y tratar dimensiones altas y bajas de forma distinta. Permite saltar de 8K a 128K con fine-tuning minimo.</li>
   <li><strong>ALiBi</strong>: aplica una bias lineal a la atencion segun distancia: $\text{score}_{ij} = q_i \cdot k_j - r \cdot |i - j|$. Lo usa BLOOM. Mas simple pero menos flexible.</li>
@@ -163,7 +163,7 @@ $$q_i' = R_{\theta, i} \cdot q_i, \quad k_j' = R_{\theta, j} \cdot k_j$$
 <h2>2. Como Context Window Cambia el Diseno de Sistemas</h2>
 <p>Cuando tu modelo tiene 8K de context, disenas una cosa. Cuando tiene 128K o 1M, disenas otra muy distinta. No es solo "mas capacidad", es un cambio de paradigma.</p>
 <p><strong>1. RAG vs. Long Context ya no es obvio.</strong> Hasta 2023, la regla era clara: "no metas el documento entero, usa retrieval". Hoy, con Gemini 1.5 procesando PDFs de hasta 1M de tokens, la ecuacion cambio. Si el documento cabe entero y el costo por token lo justifica, puedes saltarte la indexacion. Pero ojo: el paper de Liu et al. (2023) "Lost in the Middle" demostro que los modelos performan peor en informacion ubicada en el centro del contexto, aunque la atencion tecnicamente la "vea". Mas contexto no es sinonimo de mejor atencion distribuida.</p>
-<p><strong>2. El KV cache dicta el batch size maximo.</strong> En serving (vLLM, TGI, SGLang), el KV cache se preasigna por request. Si tu secuencia puede ocupar hasta 128K, no puedes batchear muchos requests en una sola A100 de 80 GB. Hay tecnicas — PagedAttention de vLLM, por ejemplo — que paginan el KV cache como memoria virtual, pero el techo fisico sigue siendo la suma de los contextos activos.</p>
+<p><strong>2. El KV cache dicta el batch size maximo.</strong> En un serving ingenuo, el KV cache se preasigna por request al largo maximo. Si tu secuencia puede ocupar hasta 128K, no puedes batchear muchos requests en una sola A100 de 80 GB. Hay tecnicas — PagedAttention de vLLM, por ejemplo — que paginan el KV cache como memoria virtual, pero el techo fisico sigue siendo la suma de los contextos activos.</p>
 <p><strong>3. La latencia del primer token se vuelve predecible y cara.</strong> Pre-filling de un prompt de 100K tokens toma segundos, no milisegundos. En sistemas interactivos eso destruye UX. Sistemas maduros separan el prefill (lento) del decode (rapido), o pre-procesan el contexto en background.</p>
 <p><strong>4. Cambian las metricas de evaluacion.</strong> Ya no evaluas solo accuracy en una pregunta aislada. Evaluas <em>multi-hop reasoning sobre el documento</em>, <em>recall de hechos en distintas posiciones</em>, <em>consistencia de respuestas a lo largo de la conversacion</em>.</p>
 <h2>3. Patrones y Anti-Patrones</h2>
@@ -252,12 +252,12 @@ $$q_i' = R_{\theta, i} \cdot q_i, \quad k_j' = R_{\theta, j} \cdot k_j$$
 </tr>
 </tbody>
 </table>
-<p><strong>El calculo del costo por token</strong>: en modelos frontera, pasar de 8K a 128K no es 16x mas caro en precio de API — es mas cerca de 2-4x, porque los proveedores subsidian contextos largos para empujar la adopcion. Pero el costo real en GPUs propias (throughput degradado, memoria ociosa) si escala cercano al $O(n^2)$ de la atencion completa durante el prefill.</p>
+<p><strong>El calculo del costo por token</strong>: en modelos frontera, en precio de API el costo de input crece de forma lineal con los tokens (16x mas tokens son ~16x mas costo de input; algunos proveedores cobran un recargo por token al pasar ciertos umbrales de contexto). El costo real en GPUs propias (throughput degradado, memoria ociosa) crece mas rapido, cercano al $O(n^2)$ de la atencion completa durante el prefill.</p>
 <p><strong>El trade-off de throughput vs. latencia individual</strong>: si bajas el batch size para acomodar contextos largos, tu costo por token servido sube, pero tu latencia por request baja. Es un balance segun el caso de uso. Asistentes interactivos se inclinan a batches chicos; pipelines batch nocturnos se inclinan a lo contrario.</p>
 <h2>5. Casos de Uso Reales</h2>
-<p><strong>Caso 1: Analisis de codebase con Gemini 1.5 Pro (Google, 2024)</strong> Google reporto que Gemini 1.5 Pro con 1M de tokens puede razonar sobre codebases extensas identificando bugs, refactorizando y explicando dependencias entre modulos. El caso publicado mostro que en tareas de "encuentra el bug" sobre repositorios reales, el modelo supero a pipelines de RAG con chunking tradicional sobre los mismos repos, eliminando la necesidad del pipeline completo de indexacion. Costo: 10-20x mas por consulta, pero simplifico drasticamente la arquitectura.</p>
-<p><strong>Caso 2: Legal contract review con Claude 2.1 200K (Anthropic, 2023)</strong> Anthropic documento el uso de su modelo de 200K para extraccion de clausulas en contratos M&A de 50-150 paginas. El truco reportado fue usar el context largo para mantener el documento legal completo mientras se hacia extraccion estructurada, en lugar de fragmentar con RAG. Resultado: mayor recall de clausulas entre secciones, y menos幻觉 sobre referencias cruzadas entre clausulas distantes.</p>
-<p><strong>Caso 3: Magic.dev y el experimento de 100M tokens (2024)</strong> Magic.dev anuncio un modelo experimental con 100M de context window. No es production-ready todavia, pero demostro que la arquitectura (combinando ring attention con modificaciones a RoPE) puede escalar mucho mas alla de lo que asumiamos posible. Trade-off publicado: throughput degradado a fracciones del modelo base de 8K, pero permite razonar sobre bases de codigo completas de proyectos como el kernel de Linux en una sola inferencia.</p>
+<p><strong>Caso 1: Analisis de codebase con Gemini 1.5 Pro (Google, 2024)</strong> Google mostro demos (no benchmarks comparativos contra RAG) de Gemini 1.5 Pro con 1M de tokens razonando sobre codebases completas: ubicar un cambio, explicar dependencias entre modulos. La promesa es simplificar la arquitectura al evitar el pipeline de indexacion, a cambio de un costo por consulta bastante mayor (cuanto, depende del caso y de la tarifa); verificalo con tu propio repo.</p>
+<p><strong>Caso 2: Legal contract review con Claude 2.1 200K (Anthropic, 2023)</strong> Claude 2.1 popularizo el uso de 200K tokens para documentos largos como contratos. El patron tipico es mantener el contrato completo en contexto y hacer extraccion estructurada, en lugar de fragmentar con RAG. Beneficio esperado: mejor recall de clausulas entre secciones y menos alucinaciones sobre referencias cruzadas entre clausulas distantes; hay que verificarlo con tu propio set de contratos (y recordar "lost in the middle").</p>
+<p><strong>Caso 3: Magic.dev y el experimento de 100M tokens (2024)</strong> Magic.dev anuncio (agosto de 2024) un modelo experimental, LTM-2-mini, con 100M de tokens de contexto (segun la propia empresa, unos 10 millones de lineas de codigo). Afirma usar un algoritmo sobre la dimension de secuencia mucho mas barato que la atencion estandar, pero la arquitectura no esta publicada y no es production-ready: tomalo como una senal de hacia donde va la frontera, no como una opcion de despliegue.</p>
 <h2>6. Cuando NO Usarlo</h2>
 <ol>
   <li><strong>Cuando los datos cambian rapido.</strong> Si tu base de conocimiento se actualiza por hora (catalogo de e-commerce, precios, inventario), el context largo se queda obsoleto antes de terminar la inferencia. RAG gana.</li>
@@ -285,16 +285,17 @@ $$q_i' = R_{\theta, i} \cdot q_i, \quad k_j' = R_{\theta, j} \cdot k_j$$
 <p><strong>Tecnicas de extension</strong>:</p>
 <ul>
   <li><strong>YaRN</strong> (Peng et al., 2023): fine-tuning barato para saltar de 8K a 64K-128K en modelos RoPE.</li>
-  <li><strong>LongRoRA</strong> (2024): combinacion de LoRA mas representacion sparse para extender sin entrenar todo.</li>
+  <li><strong>LongLoRA</strong> (Chen et al., 2023): LoRA mas atencion sparse (shifted sparse attention) para extender el contexto sin entrenar todo el modelo.</li>
   <li><strong>Ring Attention</strong> (Liu et al., 2023): distribuye el computo de atencion entre dispositivos, permitiendo teoriticamente contextos ilimitados con suficiente hardware.</li>
-  <li><strong>InfLLM</strong> (2024): entrenamiento con atencion fuera-de-ventana para mantener coherencia en secuencias largas.</li>
+  <li><strong>InfLLM</strong> (2024): atencion con memoria externa de bloques de contexto, sin entrenamiento adicional (training-free), para mantener coherencia en secuencias largas.</li>
 </ul>
 <p><strong>Configuracion tipica con vLLM</strong>:</p>
 <pre><code class="language-python">from vllm import LLM, SamplingParams
 
-# Llama-3.1 con 128K de context, GPU A100
+# Llama-3.1-70B con 128K de context en 4x A100 80GB (los pesos en fp16 son ~140 GB)
 llm = LLM(
     model="meta-llama/Meta-Llama-3.1-70B-Instruct",
+    tensor_parallel_size=4,         # 70B en fp16 no cabe en una sola GPU
     max_model_len=131072,           # 128K tokens
     gpu_memory_utilization=0.92,
     enable_prefix_caching=True,     # reusar KV cache en system prompts
@@ -318,7 +319,7 @@ response = llm.generate(long_prompt, sampling)</code></pre>
   <li><strong>Tu base de conocimiento es >1M tokens y cambia seguido?</strong> -> RAG con re-ranking fuerte mas context largo solo para el top-K.</li>
 </ul>
 <p>El context window no es un numero en un brochure. Es un compromiso entre costo, latencia, throughput y calidad de atencion. <strong>Mide siempre el <em>effective context utilization</em> de tu caso, no el techo teorico</strong>.</p>
-<p>Y <strong>de una</strong>, antes de subir a 1M tokens, asegurate de que tu problema realmente lo necesita. El 80% de los casos que vi justificar "context largo" en diseno se resolvian mejor con retrieval bien hecho. <strong>Parce, el meson mas grande no te convierte en mejor chef</strong> — solo te deja regar mas ingredientes.</p>
+<p>Y <strong>de una</strong>, antes de subir a 1M tokens, asegurate de que tu problema realmente lo necesita. La mayoria de los casos que vi justificar "context largo" en diseno se resolvian mejor con retrieval bien hecho. <strong>Parce, el meson mas grande no te convierte en mejor chef</strong> — solo te deja regar mas ingredientes.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-159365-alucinaciones/">Anterior</a>
