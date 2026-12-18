@@ -125,7 +125,7 @@ nav {
 <h2>Introduccion: cuando el "embedding promedio" se te queda corto</h2>
 <p>Parce, si llevás más de un año haciendo RAG o búsqueda semántica, ya te topaste con esto: tu bi-encoder (Sentence-BERT, DPR, lo que sea) le pumpea una pregunta técnica, devuelve 10 documentos, y los 10 están <em>cerca</em> pero ninguno acierta. La aguja en el pajar está ahí, pero tu vector de 768 dimensiones la está disfrazando de paja.</p>
 <p>No hay fiesta con eso. El problema es estructural: cuando comprimís un documento de 2,000 tokens en un único vector denso, hacés un promedio implícito de toda la semántica. Y los promedios, en lenguaje natural, borran exactamente lo que diferencia un documento de otro. El término técnico raro, el nombre propio específico, la frase que define el caso de uso — todo eso se diluye en el coseno.</p>
-<p>La solución obvia sería un cross-encoder: concatenás query y documento, pasás por BERT, sacás un score. Brutal en accuracy, pero $O(N)$ por query sobre tu corpus de 10 millones. Inviables para retrieval en línea. Entonces llegó ColBERT (Khattab & Zaharia, 2020) con una idea que rompe el tradeoff: <em>mantener todas las representaciones de tokens</em> tanto en query como en documento, y hacer la interacción <strong>al final</strong>, no al principio. El costo: indexar más pesado. La ganancia: top-10 recall sube 5-15 puntos sobre bi-encoder en BEIR sin necesidad de rerank con cross-encoder.</p>
+<p>La solución obvia sería un cross-encoder: concatenás query y documento, pasás por BERT, sacás un score. Brutal en accuracy, pero $O(N)$ por query sobre tu corpus de 10 millones. Inviables para retrieval en línea. Entonces llegó ColBERT (Khattab & Zaharia, 2020) con una idea que rompe el tradeoff: <em>mantener todas las representaciones de tokens</em> tanto en query como en documento, y hacer la interacción <strong>al final</strong>, no al principio. El costo: indexar más pesado. La ganancia: en benchmarks como BEIR el recall de top-10 suele subir varios puntos sobre un bi-encoder (cuantos, depende del dataset), muchas veces sin necesidad de rerank con cross-encoder.</p>
 <p>Hoy vamos a destripar ColBERT v2 + PLAID: la matemática real, el código que de verdad corre, y dónde se rompe en producción.</p>
 <h2>1. Qué es ColBERT y por qué importa</h2>
 <h3>1.1 La analogía cotidiana: el relojero que destapa cada reloj</h3>
@@ -150,12 +150,12 @@ $$S(q, d) = \sum_{i=1}^{m} \max_{j=1}^{n} (S_{\text{mat}})_{ij}$$
   <li><strong>Bi-encoder:</strong> $O(d)$ — un solo dot product</li>
   <li><strong>ColBERT:</strong> $O(m \cdot n \cdot d)$ — matriz de similaridad completa</li>
 </ul>
-<p>Con $m=32, n=180, d=128$: $\approx 737{,}000$ operaciones por par query-documento vs. $128$ del bi-encoder. <strong>Tres órdenes de magnitud más caro.</strong></p>
+<p>Con $m=32, n=180, d=128$: $\approx 737{,}000$ operaciones por par query-documento vs. $128$ del bi-encoder (un factor $m \cdot n = 5{,}760$). <strong>Casi cuatro órdenes de magnitud más caro.</strong></p>
 <p>Y acá es donde PLAID entra. PLAID (Santhanam et al., 2022) hace tres cosas combinadas:</p>
 <ol>
   <li><strong>Clustering de embeddings de tokens del documento</strong> en $k$ centroides al indexar.</li>
   <li><strong>IVF (Inverted File)</strong> que mapea cada centroide a la lista de documentos que tienen tokens cercanos.</li>
-  <li><strong>Product Quantization (PQ)</strong> sobre los residuos (lo que queda después de restar el centroide), para comprimir sin perder recall.</li>
+  <li><strong>Product Quantization (PQ)</strong> sobre los residuos (lo que queda después de restar el centroide), para comprimir con poca pérdida de recall.</li>
 </ol>
 <p>Al momento de la query, en vez de comparar contra los $n$ tokens de cada documento, solo comparás contra los centroides representativos y expandís selectivamente los mejores.</p>
 <h2>2. Mecanismo interno: cómo funciona de verdad</h2>
@@ -211,8 +211,8 @@ $$S(q, d) = \sum_{i=1}^{m} \max_{j=1}^{n} (S_{\text{mat}})_{ij}$$
                                           └──────────────────────┘</code></pre>
 <p>Tres cosas que se pasan por alto y no deberías:</p>
 <ol>
-  <li><strong><code>[CLS]</code> y <code>[SEP]</code> se descartan.</strong> Esos tokens dominan la representación y son "ruido distribuido" para MaxSim. Solo nos importan los tokens de contenido.</li>
-  <li><strong>La proyección lineal es no trivial.</strong> Sin ella, los embeddings BERT de 768 dims son demasiado genéricos — la proyección los especializa para MaxSim con dimensión baja (128). Y se entrena con supervisión contrastiva, no es genérica.</li>
+  <li><strong>En este esqueleto, <code>[CLS]</code> y <code>[SEP]</code> se descartan.</strong> Esos tokens son resúmenes globales y tienden a coincidir entre cualquier par query-documento, así que aplanan el MaxSim. Ojo: es una simplificación. El ColBERT original no los descarta: antepone marcadores <code>[Q]</code>/<code>[D]</code>, rellena la query con tokens <code>[MASK]</code> hasta 32 (query augmentation) y filtra la puntuación del documento.</li>
+  <li><strong>La proyección lineal es no trivial.</strong> Sin ella, los embeddings BERT de 768 dims son demasiado genéricos — la proyección los especializa para MaxSim con dimensión baja (128). Y se entrena junto con el encoder con supervisión contrastiva (tripletas query, positivo, negativo), no es genérica.</li>
   <li><strong>L2 norm por token, no por documento.</strong> Cada embedding de token es unitario independientemente. Esto hace que el dot product sea coseno sin necesidad de normalizar en scoring.</li>
 </ol>
 <h2>3. Uso directo: cuándo conviene y cuándo NO</h2>
@@ -227,12 +227,12 @@ $$S(q, d) = \sum_{i=1}^{m} \max_{j=1}^{n} (S_{\text{mat}})_{ij}$$
 <ul>
   <li>Documentos muy cortos (<50 tokens, tipo títulos de productos) — bi-encoder funciona casi igual.</li>
   <li>Necesitás latencia sub-50ms sobre millones de documentos sin GPU potente — considerá SPLADE v2 o bi-encoder + cross-encoder rerank top-100.</li>
-  <li>No tenés presupuesto de RAM para indexar (ColBERT v2 indexado ocupa ~3-5x más que bi-encoder equivalente).</li>
+  <li>No tenés presupuesto de RAM/disco para indexar (guardás cientos de vectores por documento en vez de uno; ColBERT v2 lo mitiga con compresión residual, pero el índice sigue pesando bastante más que el de un bi-encoder).</li>
   <li>El dominio es super general (chit-chat, recomendaciones genéricas) — bi-encoder bien entrenado compite.</li>
 </ul>
-<p>La regla de oro: si bi-encoder te da <code>recall@10 < 0.6</code> en tu set de validación, saltá a ColBERT. Si te da <code>> 0.8</code>, no vale la pena el costo extra.</p>
+<p>La regla de oro: como heurística (no es ley), si bi-encoder te da <code>recall@10 < 0.6</code> en tu set de validación, saltá a ColBERT. Si te da <code>> 0.8</code>, probablemente no vale la pena el costo extra.</p>
 <h2>4. Implementación production-ready</h2>
-<p>Te dejo el esqueleto ejecutable de un engine ColBERT v2 simplificado. No es la versión de 12,000 líneas de Stanford (esa usa kernels CUDA + C++ por todas partes), pero captura la esencia y corre en CPU/GPU con PyTorch estándar.</p>
+<p>Te dejo el esqueleto ejecutable de un engine ColBERT v2 simplificado. No es la versión de 12,000 líneas de Stanford (esa usa kernels CUDA + C++ por todas partes), pero captura la esencia y corre en CPU/GPU con PyTorch estándar. Ojo: carga el encoder con <code>AutoModel</code>, que no trae la proyección lineal 768 a 128 del checkpoint de ColBERT, así que aquí los vectores quedan de 768 dims (6x más memoria por token que los 128 de ColBERT real). Para ColBERT fiel usá la librería oficial (<code>colbert-ai</code>) o RAGatouille.</p>
 <h3>4.1 Tipos: contratos y dataclasses</h3>
 <pre><code class="language-python"># colbert_types.py
 from __future__ import annotations
@@ -433,6 +433,7 @@ class ColBERTEngine:
 
         for _ in range(1, k):
             dists = np.min(1.0 - vectors @ vectors[indices].T, axis=1)
+            dists = np.maximum(dists, 0.0)  # el error de float32 puede dar valores levemente negativos
             dists[indices] = 0.0
             total = dists.sum()
             if total &lt;= 0:
@@ -469,7 +470,7 @@ class ColBERTEngine:
         k_keep = max(
             1, int(self._config.centroid_prune_factor * self._centroids.shape[0])
         )
-        top_centroids = np.argpartition(-q_sim, kth=k_keep, axis=1)[:, :k_keep]
+        top_centroids = np.argpartition(-q_sim, kth=k_keep - 1, axis=1)[:, :k_keep]
 
         candidate_docs: set[str] = set()
         for token_idx in range(top_centroids.shape[0]):
@@ -636,16 +637,16 @@ if __name__ == "__main__":
 <p>Para correrlo necesitás <code>pip install torch transformers numpy</code> y acceso a GPU (o cambiá <code>device="cuda"</code> a <code>"cpu"</code>).</p>
 <h2>6. Debugging: las 5 cosas que SIEMPRE se rompen en producción</h2>
 <ol>
-  <li><strong>"Mi MaxSim da scores negativos o mayores a 1."</strong> Tus embeddings no están normalizados. ColBERT exige L2 norm <strong>por token</strong> antes del dot product. Si normalizás por documento (promediando), los dot products se van a cualquier lado.</li>
+  <li><strong>"Mi MaxSim da scores por encima de $m$."</strong> El máximo teórico es $m$ (1 por cada token de la query, con $m \le 32$); si lo superás, tus embeddings no están normalizados. ColBERT exige L2 norm <strong>por token</strong> antes del dot product. Si normalizás por documento (promediando), los dot products se van a cualquier lado.</li>
 </ol>
 <ol>
-  <li><strong>"Todos los documentos obtienen score casi igual."</strong> Estás incluyendo <code>[CLS]</code> y <code>[SEP]</code> en el MaxSim. Esos tokens dominan porque BERT los entrena para ser resúmenes de todo. Filtrá con <code>mask</code> antes de proyectar.</li>
+  <li><strong>"Todos los documentos obtienen score casi igual."</strong> En este esqueleto, si dejás <code>[CLS]</code> y <code>[SEP]</code> en el MaxSim, esos tokens (que BERT usa como resúmenes globales) coinciden con casi cualquier cosa y aplanan los scores. Filtrá con <code>mask</code> y recortá los extremos como en <code>encode_query</code>.</li>
 </ol>
 <ol>
   <li><strong>"La latencia explota con > 100K docs."</strong> No estás haciendo PLAID pruning, o tu <code>centroid_prune_factor</code> está muy alto (1.0 = sin pruning). Bajalo a 0.1-0.3 para queries cortas y 0.4-0.6 para queries largas.</li>
 </ol>
 <ol>
-  <li><strong>"La RAM se va a 32 GB+."</strong> Estás guardando embeddings fp32 sin compresión. Para > 1M documentos, pasate a fp16 o aplicá Product Quantization real (PLAID v2 lo hace via <code>faiss</code> con IVFPQ). El código de arriba es la versión simplificada — la versión producción usa índices FAISS nativos.</li>
+  <li><strong>"La RAM se va a 32 GB+."</strong> Estás guardando embeddings fp32 sin compresión. Para > 1M documentos, pasate a fp16 o aplicá compresión real: ColBERT v2 guarda el id del centroide más el residuo cuantizado a 1-2 bits por dimensión (faiss solo se usa para entrenar los centroides). El código de arriba es la versión simplificada — la versión producción usa la librería oficial.</li>
 </ol>
 <ol>
   <li><strong>"El <code>recall@10</code> está 15 puntos abajo del paper."</strong> Probablemente estás truncando documentos a 128 tokens cuando ColBERT v2 usa 180 (o 512 si tu dominio es técnico). Sube <code>max_doc_len</code> y reindexá. Y verificá que el modelo sea exactamente <code>colbert-ir/colbertv2.0</code> o equivalente fine-tuneado, no BERT base crudo.</li>
@@ -653,22 +654,22 @@ if __name__ == "__main__":
 <p>Bonus: <strong>"El RAG alucina igual que antes."</strong> ColBERT mejora recall, no resuelve alucinación. Si tu LLM sigue inventando, el problema es el prompt template o el fine-tune del generator, no el retriever.</p>
 <h2>7. Optimizaciones que mueven la aguja de verdad</h2>
 <ol>
-  <li><strong>Product Quantization (PQ) real.</strong> En lugar de fp32 (4 bytes × dim), codificá cada dimensión en un codebook de 256 valores → 1 byte por dim. Para $d = 128$, pasás de 512 bytes/token a 128 bytes/token. <strong>4x reducción de memoria</strong> con < 5% de pérdida en recall si re-entrenás el codebook con tus datos, no con uno genérico.</li>
+  <li><strong>Cuantización de los vectores de token.</strong> En lugar de fp32 (4 bytes × dim), cuantizá cada dimensión a 1 byte (cuantización escalar de 8 bits; Product Quantization real codifica sub-vectores y comprime más). Para $d = 128$, pasás de 512 bytes/token a 128 bytes/token. <strong>4x reducción de memoria</strong> con una pérdida de recall que suele ser pequeña si calibrás la cuantización con tus datos, no con unos genéricos: medila.</li>
 </ol>
 <ol>
-  <li><strong>Batched MaxSim en GPU.</strong> En lugar de un doc a la vez, stackeá los candidatos en <code>(batch, n, d)</code> y computá <code>(m, batch, n)</code> → <code>(batch,)</code> en una sola pasada con broadcasting. Pasás de ~500 docs/seg a ~5,000 docs/seg en una A100. Esto es lo que hace que PLAID sea deployable en tráfico real.</li>
+  <li><strong>Batched MaxSim en GPU.</strong> En lugar de un doc a la vez, stackeá los candidatos en <code>(batch, n, d)</code> y computá <code>(m, batch, n)</code> → <code>(batch,)</code> en una sola pasada con broadcasting. La ganancia es de varias veces en docs/seg (orden de magnitud ilustrativo, medí en tu GPU). Esto es lo que hace que PLAID sea deployable en tráfico real.</li>
 </ol>
 <ol>
   <li><strong>Centroid pruning adaptativo.</strong> Si tu query tiene $m = 8$ tokens, podés podar más agresivamente ($k_{\text{keep}} = 32$). Si tiene $m = 32$, necesitás más cobertura ($k_{\text{keep}} = 128$). Implementalo como: $k_{\text{keep}} = \max(8, \min(256, 4m))$.</li>
 </ol>
 <ol>
-  <li><strong>Hybrid scoring con BM25.</strong> Para queries con terminología muy técnica (nombres de fármacos, jerga legal), combiná ColBERT con BM25: $\text{score} = \alpha \cdot S_{\text{ColBERT}} + (1 - \alpha) \cdot S_{\text{BM25}}$ con $\alpha \approx 0.7$. Mejora <code>recall@10</code> en 3-8 puntos sin sacrificar semántica.</li>
+  <li><strong>Hybrid scoring con BM25.</strong> Para queries con terminología muy técnica (nombres de fármacos, jerga legal), combiná ColBERT con BM25: $\text{score} = \alpha \cdot S_{\text{ColBERT}} + (1 - \alpha) \cdot S_{\text{BM25}}$ con $\alpha \approx 0.7$ como punto de partida (ajustalo en validación). Normalizá ambos scores antes de mezclar (los de ColBERT llegan hasta $m$ y los de BM25 no tienen techo) o usá RRF como en el día anterior. Suele mejorar <code>recall@10</code> en queries con terminología muy técnica; cuánto, depende de tu dominio.</li>
 </ol>
 <ol>
-  <li><strong>Pre-encode de queries frecuentes.</strong> Si tenés un dashboard con queries recurrentes, cacheá los <code>TokenizedQuery</code> con TTL de 5-10 minutos. En tráfico de búsqueda, el top 1% de queries concentra 30-50% del volumen. Esos casos los resolvés en RAM sin tocar GPU.</li>
+  <li><strong>Pre-encode de queries frecuentes.</strong> Si tenés un dashboard con queries recurrentes, cacheá los <code>TokenizedQuery</code> con TTL de 5-10 minutos. En tráfico de búsqueda, una fracción pequeña de queries suele concentrar buena parte del volumen (medí la distribución en tus logs). Esos casos los resolvés en RAM sin tocar GPU.</li>
 </ol>
 <h2>Conclusión</h2>
-<p>ColBERT v2 + PLAID es la respuesta correcta cuando bi-encoder pierde por averaging y cross-encoder no escala. El costo real: indexar ocupa ~3-5x más RAM que bi-encoder equivalente, y la latencia de query es ~10x mayor sin PLAID, ~2-3x con PLAID agresivo. La ganancia medible: <code>top-10 recall</code> sube 5-15 puntos en BEIR, LoTTE, y similares — y en RAG, eso es la diferencia entre alucinar y acertar.</p>
+<p>ColBERT v2 + PLAID es la respuesta correcta cuando bi-encoder pierde por averaging y cross-encoder no escala. El costo real: el índice pesa bastante más que el de un bi-encoder equivalente, y la latencia de query es mayor; PLAID la reduce de forma sustancial, pero medila en tu hardware. La ganancia: el <code>top-10 recall</code> suele subir varios puntos en BEIR, LoTTE y similares (cuántos, depende del dataset) — y en RAG, eso es la diferencia entre alucinar y acertar.</p>
 <p>Pilas con esto: si tu RAG está fallando en queries técnicas y ya tenés bi-encoder en producción, el salto a ColBERT v2 es de ~2 semanas de ingeniería si ya tenés el encoder BERT corriendo. No lo hagas si tus queries son genéricas o tus documentos son cortos.</p>
 <p>La diferencia conceptual que te llevás hoy: <strong>late interaction</strong> significa mantener la granularidad de tokens hasta el momento de comparar. Bi-encoder pierde esa granularidad al promediar; cross-encoder la usa pero a costo $O(N)$. ColBERT te da el balance, y PLAID lo hace deployable.</p>
   </article>

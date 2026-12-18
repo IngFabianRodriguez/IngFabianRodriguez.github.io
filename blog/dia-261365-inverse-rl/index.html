@@ -155,7 +155,7 @@ $$\text{RRF}(d) = \sum_{i=1}^{n} \frac{1}{c + \text{rank}_i(d)}$$
   <li>$c \in \mathbb{Z}^+$ es una constante de suavizacion (Cormack uso $c = 60$).</li>
 </ul>
 <p>RRF es monotono respecto al rank y no requiere calibrar pesos por fuente. Por eso escala bien cuando tienes 5 reformulaciones hoy y 20 manana.</p>
-<p><strong>Self-RAG</strong> (Asai et al. 2023) introduce reflection tokens $[R], [R\text{-Rel}], [R\text{-Sup}], [R\text{-Use}]$ que el LLM emite inline:</p>
+<p><strong>Self-RAG</strong> (Asai et al. 2023) introduce reflection tokens $[\text{Retrieve}], [\text{IsRel}], [\text{IsSup}], [\text{IsUse}]$ que el LLM emite inline:</p>
 $$P(y | x, \mathcal{R}) = \prod_{t=1}^{T} P(y_t | x, y_{&lt;t}, \mathcal{R}, c_t)$$
 <p>Donde $c_t \in \{[\text{Retrieve}], [\text{IsRel}], [\text{IsSup}], [\text{IsUse}]\}$ son los special tokens que controlan el flujo. Concretamente:</p>
 <ul>
@@ -172,20 +172,21 @@ $$\text{grade}(d) = \text{LLM}(q, d) \in \{\text{Correct}, \text{Incorrect}, \te
 $$\frac{|\{d \in \text{Top-}k : \text{grade}(d) = \text{Correct}\}|}{k} < \tau$$
 <p>Dispara web search y reinserta los resultados en el contexto. $\tau = 0.5$ es un default razonable; en regulatory compliance lo subimos a 0.7.</p>
 <h2>2. Como LangChain resuelve esto por vos</h2>
-<p>LangChain trae tres abstracciones listas para produccion: <code>MultiQueryRetriever</code>, que envuelve cualquier <code>BaseRetriever</code> y dispara $k$ reformulaciones en paralelo, <code>HypotheticalDocumentEmbedder</code>, que es el wrapper minimo para HyDE, y <code>LangGraphSelfRAG</code> (experimental pero suficiente para prototipos). El resto (CRAG, fusion custom, thresholds configurables) te toca armarlo a mano, y eso es lo que vamos a hacer en la seccion 4.</p>
+<p>LangChain trae tres abstracciones listas para produccion: <code>MultiQueryRetriever</code>, que envuelve cualquier <code>BaseRetriever</code> y dispara $k$ reformulaciones en paralelo, <code>HypotheticalDocumentEmbedder</code>, que es el wrapper minimo para HyDE, mientras que Self-RAG no viene como clase lista: LangGraph lo documenta como un tutorial que se arma con un grafo de nodos. El resto (CRAG, fusion custom, thresholds configurables) te toca armarlo a mano, y eso es lo que vamos a hacer en la seccion 4.</p>
 <p>Detras de bambalinas:</p>
 <ul>
   <li><code>MultiQueryRetriever</code> reutiliza <code>ChatOpenAI</code> con un prompt fijo (<code>You are an AI language model assistant. Your task is to generate 3 different versions of the given user question...</code>) que suele ser inutil en dominios especificos.</li>
   <li><code>HypotheticalDocumentEmbedder</code> corre el LLM con un prompt neutro (<code>Please write a passage to answer the question</code>). Para compliance, ese prompt es una basura: necesitas indicarle al LLM que genere el chunk en el registro linguistico de tu dominio.</li>
-  <li><code>SelfRAG</code> en LangGraph todavia requiere el modelo <code>selfrag/selfrag_llama2_7b</code> o un fine-tune propio. En la mayoria de equipos no vale la pena; mejor un Self-RAG "logico" sobre GPT-4 con judge prompts.</li>
+  <li>El Self-RAG original (Asai et al.) usa un modelo afinado como <code>selfrag/selfrag_llama2_7b</code> que emite los reflection tokens, y hay que servirlo aparte. En la mayoria de equipos no vale la pena; mejor un Self-RAG "logico" sobre un LLM general con judge prompts, que es lo que arma el tutorial de LangGraph y lo que implementamos abajo.</li>
 </ul>
 <h2>3. LangChain: uso directo y casos de control fino</h2>
 <p>Para el caso facil (consulta sobre FAQs publicas, donde cualquier reformulacion sirve), <code>MultiQueryRetriever</code> literal sirve:</p>
 <pre><code class="language-python">from langchain.retrievers.multi_query import MultiQueryRetriever
-from langchain.chat_models import ChatOpenAI
-from langchain.vectorstores import Chroma
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from langchain_community.vectorstores import Chroma
 
 llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.3)
+embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
 vectordb = Chroma(persist_directory="./chroma", embedding_function=embeddings)
 
 retriever = MultiQueryRetriever.from_llm(
@@ -472,9 +473,9 @@ def retrieval_quality_report(
     }</code></pre>
 <p>Esto lo corres en CI contra un <code>golden_eval_set.json</code> con queries anotados a mano y los <code>doc_ids</code> esperados. Si <code>mrr_mean</code> baja de $0.7$ en una PR, no hay merge.</p>
 <h2>5. Ejemplos de uso en casos reales</h2>
-<p><strong>Caso 1: compliance regulatorio en fintech.</strong> Consulta: "¿que pasa si no cumplimos el SLA de uptime del 99.9%?". Con RAG basico, el retriever trae el documento de SLA general, no las penalizaciones. Con HyDE en modo <code>domain="legal/compliance"</code>, el LLM genera algo como "El incumplimiento del SLA de 99.9% genera un credito al cliente equivalente al 10% del fee mensual..." que ya vive cerca de los chunks de penalizaciones. Recall top-5 sube de $0.42$ a $0.78$ en el golden set propio, validado manualmente por el equipo legal.</p>
-<p><strong>Caso 2: soporte interno de una SaaS B2B.</strong> Consulta: "como migro de plan Pro a Enterprise?". MultiQuery genera cuatro variantes: en pricing page, en upgrade flow, en admin docs, en FAQ. RRF une y el top-3 balancea contexto comercial + tecnico + billing. Sin MultiQuery, el retriever se va al primer embedding cercano y omite el matiz de facturacion. En el golden set, NDCG@5 sube de $0.61$ a $0.83$ con <code>n_queries=4</code> y <code>per_query_k=10</code>.</p>
-<p><strong>Caso 3: medical claims summarization.</strong> Self-RAG con <code>support_threshold=0.7</code> rechaza respuestas cuyo LLM-judge <code>IsSup</code> da menor a 0.7. Para el caso clinico esto es obligatorio: prefieres un "[No encontrado en el historial]" explicito a una respuesta con citas inventadas. Verificacion manual en una muestra de 200 consultas: Self-RAG rechazo 14 con <code>support < 0.7</code> que pasaban en RAG plano, y de esas 14, 11 eran alucinaciones reales (precision del judge LLM: $\frac{11}{14} \approx 0.79$).</p>
+<p><strong>Caso 1: compliance regulatorio en fintech.</strong> Consulta: "¿que pasa si no cumplimos el SLA de uptime del 99.9%?". Con RAG basico, el retriever trae el documento de SLA general, no las penalizaciones. Con HyDE en modo <code>domain="legal/compliance"</code>, el LLM genera algo como "El incumplimiento del SLA de 99.9% genera un credito al cliente equivalente al 10% del fee mensual..." que ya vive cerca de los chunks de penalizaciones. Como orden de magnitud ilustrativo (no es una medicion publicada), el recall top-5 de un golden set anotado por el equipo legal puede pasar de $0.42$ a $0.78$; la cifra real la mides en tu propio golden set.</p>
+<p><strong>Caso 2: soporte interno de una SaaS B2B.</strong> Consulta: "como migro de plan Pro a Enterprise?". MultiQuery genera cuatro variantes: en pricing page, en upgrade flow, en admin docs, en FAQ. RRF une y el top-3 balancea contexto comercial + tecnico + billing. Sin MultiQuery, el retriever se va al primer embedding cercano y omite el matiz de facturacion. En un golden set ilustrativo, el NDCG@5 podria subir de $0.61$ a $0.83$ con <code>n_queries=4</code> y <code>per_query_k=10</code>; mide el tuyo antes de creerle a nadie.</p>
+<p><strong>Caso 3: medical claims summarization.</strong> Self-RAG con <code>support_threshold=0.7</code> rechaza respuestas cuyo LLM-judge <code>IsSup</code> da menor a 0.7. Para el caso clinico esto es obligatorio: prefieres un "[No encontrado en el historial]" explicito a una respuesta con citas inventadas. Ejemplo ilustrativo sobre una muestra de 200 consultas revisadas a mano: si Self-RAG rechaza 14 con <code>support &lt; 0.7</code> que pasaban en RAG plano y 11 de esas eran alucinaciones reales, la precision del judge LLM es $\frac{11}{14} \approx 0.79$.</p>
 <h2>6. Debugging: cuando todo se va a la mierda</h2>
 <p><strong>Problema 1: las variantes de MultiQuery son casi identicas entre si.</strong> Detectas esto midiendo la diversidad lexica: si la media de $\text{Jaccard}(q_i, q_j)$ para $i \neq j$ es mayor a $0.6$, tu LLM no esta divergiendo. Causa tipica: el prompt es vago (<code>"give me 3 rephrasings"</code>). Tres soluciones verificadas en produccion:</p>
 <ol>
@@ -494,10 +495,10 @@ def retrieval_quality_report(
   <li>Pon un <code>max_iter</code> cap en el controlador: si despues de 2 ciclos no hay docs relevantes, devuelve el mejor chunk disponible con un disclaimer explicito al usuario.</li>
 </ol>
 <h2>7. Optimizaciones de produccion</h2>
-<p><strong>Cache de hipotesis HyDE.</strong> La mayoria de queries de soporte tecnico repiten patron. Implementa un cache LRU con TTL de 24 horas keyed por hash del query normalizado (lowercase, trim, sin stopwords). En el caso propio, el cache hit rate es 38% y se reduce el costo de inferencia de $\$0.0007$ por query a $\$0.0001$. Tradeoff: si el corpus cambia, el cache queda stale. Por eso el TTL corto y la invalidacion por version del corpus (<code>corpus_hash: 0x...</code>).</p>
+<p><strong>Cache de hipotesis HyDE.</strong> La mayoria de queries de soporte tecnico repiten patron. Implementa un cache LRU con TTL de 24 horas keyed por hash del query normalizado (lowercase, trim, sin stopwords). Con un hit rate ilustrativo de 38%, y suponiendo que una query nueva cuesta $\$0.0007$ y un hit casi nada ($\$0.0001$), el costo medio por query baja a $0.62 \cdot 0.0007 + 0.38 \cdot 0.0001 \approx \$0.0005$. Tradeoff: si el corpus cambia, el cache queda stale. Por eso el TTL corto y la invalidacion por version del corpus (<code>corpus_hash: 0x...</code>).</p>
 <p><strong>Adaptive thresholds para CRAG.</strong> En vez de un umbral fijo $\tau = 0.5$, ajustalo por la dispersion del score de cosine similarity:</p>
 $$\tau_{\text{adaptive}} = \tau_0 + \alpha \cdot \left(0.5 - \text{std}(\text{scores})\right)$$
-<p>Donde $\text{std}(\text{scores})$ es la desviacion estandar de los top-$k$ cosine similarities del primer retrieval. Si <code>std</code> es alta (un chunk muy cerca del query + el resto lejos), baja el umbral para no sobreactuar. Si <code>std</code> es baja (todos los chunks estan igual de cerca), subelo porque el retrieval esta confundido. Esta modificacion cayo los disparos de web search de 22% a 9% sin perder recall en el golden set.</p>
+<p>Donde $\text{std}(\text{scores})$ es la desviacion estandar de los top-$k$ cosine similarities del primer retrieval. Si <code>std</code> es alta (un chunk muy cerca del query + el resto lejos), baja el umbral para no sobreactuar. Si <code>std</code> es baja (todos los chunks estan igual de cerca), subelo porque el retrieval esta confundido. En un escenario ilustrativo, esto podria bajar los disparos de web search de 22% a 9% sin perder recall en el golden set; verificalo en el tuyo.</p>
 <h2>8. Conclusion: por que esto te salva el pellejo en produccion</h2>
 <ul>
   <li><strong>Cosine similarity NO es sinonimo de pertinencia.</strong> Es geometria, no semantica. HyDE y MultiQuery te dan embeddings que viven en la region util del espacio.</li>

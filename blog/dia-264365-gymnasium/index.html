@@ -139,11 +139,11 @@ $$p_\theta(y_t \mid y_{&lt;t}, x) = \frac{\exp(z_t)}{\sum_{v \in V} \exp(z_v)}$$
   <li>$x$ es el prompt completo (sistema + usuario + contexto).</li>
   <li>$y_{&lt;t}$ es la secuencia ya generada antes del paso $t$.</li>
   <li>$z_v$ es el logit (pre-softmax) que el modelo asigna al token $v$.</li>
-  <li>$V$ es el vocabulario entero, tipicamente $|V| \approx 50\text{k}$ a $100\text{k}$ tokens.</li>
+  <li>$V$ es el vocabulario entero, tipicamente $|V| \approx 50\text{k}$ a $200\text{k}$ tokens.</li>
   <li>$\theta$ son los pesos del modelo; el subindice se omite por brevedad cuando es claro.</li>
 </ul>
 <p>En constrained decoding definimos un subconjunto $V_t^{(c)} \subseteq V$ de tokens <em>validos</em> dado el schema y el historial generado hasta el momento. Los logits fuera de ese subconjunto se enmascaran a $-\infty$ antes del softmax:</p>
-$$p_\theta^{c}(y_t \mid y_{&lt;t}, x) = \frac{\exp(z_t) \cdot \mathbb{1}[v \in V_t^{(c)}]}{\sum_{v \in V_t^{(c)}} \exp(z_v)}$$
+$$p_\theta^{c}(y_t \mid y_{&lt;t}, x) = \frac{\exp(z_t) \cdot \mathbb{1}[y_t \in V_t^{(c)}]}{\sum_{v \in V_t^{(c)}} \exp(z_v)}$$
 <p>Que es equivalente a asignar $z_v = -\infty$ para todo $v \notin V_t^{(c)}$ antes de aplicar softmax. La funcion $\mathbb{1}[\cdot]$ es el indicador: vale $1$ si la condicion se cumple, $0$ si no.</p>
 <p>$V_t^{(c)}$ lo construye un <em>parser incremental</em> del JSON Schema: lee lo que llevo generado, proyecta los siguientes caracteres que harian al documento syntacticamente valido (llaves balanceadas, tipos respetados, enums fijos) y solo deja pasar esos tokens.</p>
 <p>El efecto: la distribucion original del modelo se conserva (sigue prefiriendo tokens de alta probabilidad) pero filtrada por la gramatica. Formalmente:</p>
@@ -158,18 +158,18 @@ $$\mathrm{KL}\!\left(p_\theta^{c} \,\|\, p_\theta\right) \to 0 \quad \text{cuand
 <p>Lo que pasa por debajo, paso a paso:</p>
 <ol>
   <li><strong>El servidor recibe</strong> tu <code>response_format</code> con el JSON Schema.</li>
-  <li><strong>Compila el schema</strong> a una gramatica libre de contexto (estilo BNF). Esto es delicado: tiene que soportar <code>$ref</code>, <code>oneOf</code>, <code>anyOf</code>, <code>allOf</code>, <code>enum</code> y <code>format</code>.</li>
-  <li><strong>En cada paso de decodificacion</strong>, un <em>incremental parser</em> (tipo Earley con chart-sharing) consume los tokens generados y proyecta el conjunto $V_t^{(c)}$ valido.</li>
+  <li><strong>Compila el schema</strong> a una gramatica libre de contexto (estilo BNF). Esto es delicado: solo soporta un subconjunto de JSON Schema (<code>$ref</code>, <code>anyOf</code>, <code>enum</code>, <code>format</code>...; <code>allOf</code> y otras palabras clave no estan soportadas).</li>
+  <li><strong>En cada paso de decodificacion</strong>, un <em>incremental parser</em> (por ejemplo tipo Earley; OpenAI no publica el detalle de su implementacion) consume los tokens generados y proyecta el conjunto $V_t^{(c)}$ valido.</li>
   <li><strong>Los logits invalidos se enmascaran</strong> a $-\infty$ <em>antes</em> del sampling.</li>
-  <li><strong>El resultado</strong> se envia al cliente ya parseado por <code>json.loads()</code>. Garantizado por construccion, no por post-hoc.</li>
+  <li><strong>El resultado</strong> llega al cliente como un string JSON que <code>json.loads()</code> parsea sin error. Garantizado por construccion, no por post-hoc.</li>
 </ol>
-<p>La garantia documentada: si el schema es valido segun el subset soportado por OpenAI, el output es <em>siempre</em> parseable y respeta <code>required</code> al 100%.</p>
+<p>La garantia documentada: si el schema es valido segun el subset soportado por OpenAI, el output es <em>siempre</em> parseable y respeta <code>required</code> al 100%, siempre que la respuesta termine completa: si el modelo se niega (<code>refusal</code>) o se corta por <code>max_tokens</code> (<code>finish_reason == "length"</code>), el JSON puede venir vacio o truncado.</p>
 <p>Restricciones importantes del subset (revisalas en la doc oficial antes de cada deploy):</p>
 <ul>
   <li><code>additionalProperties: false</code> obligatorio en todos los objects.</li>
-  <li>Todos los <code>required</code> deben aparecer explicitamente.</li>
-  <li><code>oneOf</code> no soporta tipos incompatibles entre las ramas.</li>
-  <li><code>format</code> se valida solo si pones <code>"strict": true</code> y esta en la whitelist (<code>email</code>, <code>date</code>, <code>uuid</code>, <code>uri</code>, etc.).</li>
+  <li>Todas las propiedades deben ir en <code>required</code> (un campo opcional se modela como union con <code>null</code>).</li>
+  <li>Para uniones usa <code>anyOf</code>; <code>oneOf</code> y <code>allOf</code> no estan soportados en modo estricto.</li>
+  <li><code>format</code> solo funciona con <code>"strict": true</code> y si esta en la whitelist de la doc (<code>email</code>, <code>date</code>, <code>date-time</code>, <code>uuid</code>, etc.).</li>
 </ul>
 <h2>3. OpenAI JSON Schema: Uso Directo y Casos de Control Fino</h2>
 <p>Llamada cruda, sin libreria intermedia, control total:</p>
@@ -280,10 +280,8 @@ class StructuredOutputEngine:
                 f"Modo {config.mode} todavia no implementado; empieza con INSTRUCTOR."
             )
         # instructor v1.x: from_openai parchea al cliente para aceptar response_model
-        self._client = instructor.from_openai(
-            OpenAI(),
-            max_retries=config.max_retries,
-        )
+        # (max_retries se pasa en cada llamada a create, no aca)
+        self._client = instructor.from_openai(OpenAI())
 
     def generate(
         self,
@@ -298,6 +296,7 @@ class StructuredOutputEngine:
                 model=self._config.model,
                 response_model=response_model,
                 messages=list(messages),
+                max_retries=self._config.max_retries,
                 temperature=self._config.temperature,
                 max_tokens=self._config.max_tokens,
                 timeout=self._config.request_timeout_s,
@@ -341,8 +340,9 @@ logger = logging.getLogger(__name__)
 def schema_size_tokens_estimate(schema_dict: dict, avg_chars_per_token: float = 4.0) -&gt; int:
     """Estima cuantos tokens ocupa serializar el schema en el prompt.
 
-    Util para presupuestar max_tokens: si tu schema 'pesa' 800 tokens, el
-    response no puede ser mas largo que max_tokens - 800.
+    Util para presupuestar la ventana de contexto: el schema viaja en el
+    prompt, asi que si 'pesa' 800 tokens, a la ventana le quedan 800 menos.
+    No cuenta contra max_tokens, que limita solo la respuesta.
     """
     serialized = json.dumps(schema_dict, separators=(",", ":"), ensure_ascii=False)
     return int(round(len(serialized) / avg_chars_per_token))
@@ -410,7 +410,7 @@ factura, usage = engine.generate(
 #   factura.moneda == "COP"              -&gt; assertTrue
 #   factura.proveedor == "Distribuidora Andina S.A.S" -&gt; assertTrue
 #   factura.nit == "900123456"           -&gt; assertTrue
-print(usage)  # TokenUsage(prompt_tokens=187, completion_tokens=42, total_tokens=229)</code></pre>
+print(usage)  # ilustrativo: TokenUsage(prompt_tokens=187, completion_tokens=42, total_tokens=229)</code></pre>
 <h3>5.2 Clasificacion multi-label para tickets de soporte</h3>
 <pre><code class="language-python">from typing import Literal
 from pydantic import BaseModel, Field
@@ -434,7 +434,7 @@ ticket, usage = engine.generate(
 )
 # Esperado: categoria='facturacion', prioridad='P0',
 #           requiere_humano=True</code></pre>
-<p>Los <code>Literal</code> son <em>mucho</em> mas baratos que los strings libres: reducen el espacio de muestreo de miles de combinaciones a 4, bajan latencia y suben exactitud. Pilas con esto: cualquier campo con dominio cerrado, pasalo a <code>Literal</code> o <code>Enum</code>. La diferencia en el percentil 95 de latencia la medimos en un paper interno en ~3x.</p>
+<p>Los <code>Literal</code> son <em>mucho</em> mas baratos que los strings libres: reducen el espacio de muestreo de miles de combinaciones a 4, bajan latencia y suben exactitud. Pilas con esto: cualquier campo con dominio cerrado, pasalo a <code>Literal</code> o <code>Enum</code>. La diferencia de latencia depende del modelo y del schema: mide la tuya en vez de creerle a un numero ajeno.</p>
 <h3>5.3 Parsing de recetas medicas estructuradas</h3>
 <pre><code class="language-python">from pydantic import BaseModel, Field
 
@@ -472,10 +472,10 @@ receta, usage = engine.generate(
 #   len(receta.medicamentos) == 2          -&gt; assertTrue
 #   receta.medicamentos[0].dosis == "20mg" -&gt; assertTrue
 #   receta.valida_hasta == "2026-06-30"    -&gt; assertTrue</code></pre>
-<p>El constrained decoding garantiza que <code>medicamentos</code> no viene vacio (<code>min_length=1</code>), que las dosis tienen unidad (regex), y que <code>valida_hasta</code> es ISO-8601. Si el modelo falla en cualquiera de los validadores, <code>instructor</code> reintenta con el <code>ValidationError</code> inyectado en el prompt.</p>
+<p>Aca quien comprueba que <code>medicamentos</code> no viene vacio (<code>min_length=1</code>), que las dosis tienen unidad (regex) y que <code>valida_hasta</code> es ISO-8601 es la validacion Pydantica <em>despues</em> de generar; el constrained decoding solo garantiza la estructura del JSON. Si el modelo falla en cualquiera de los validadores, <code>instructor</code> reintenta con el <code>ValidationError</code> inyectado en el prompt.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>6.1 Problema 1: "El JSON retorna valido pero los valores son incoherentes"</h3>
-<p>Sintoma: el parseo anda perfecto, los tipos estan bien, pero <code>moneda = "BRL"</code> cuando deberia ser <code>"COP"</code>, o <code>total = 523450</code> cuando lo correcto es <code>523450.0</code>.</p>
+<p>Sintoma: el parseo anda perfecto, los tipos estan bien, pero <code>moneda = "BRL"</code> cuando deberia ser <code>"COP"</code>, o <code>total = 523.45</code> cuando lo correcto es <code>523450.0</code> (el punto de miles leido como decimal).</p>
 <p>Causa: el constrained decoding <em>garantiza</em> estructura, no fidelidad semantica. La eleccion entre <code>"COP"</code> y <code>"BRL"</code> la decide el modelo segun probabilidad, no el schema.</p>
 <p>Deteccion numerica: comparar distribuciones de <code>field_stats()</code> entre batches. Implementacion:</p>
 <pre><code class="language-python">from structured_outputs.analysis import field_stats
@@ -526,11 +526,11 @@ def classify_validation_error(exc: ValidationError) -&gt; Counter:
 </ol>
 <h3>6.3 Problema 3: Tokens agotados a mitad de un objeto grande</h3>
 <p>Sintoma: <code>json.decoder.JSONDecodeError</code> aunque <code>response_format=json_schema</code> este activo.</p>
-<p>Causa: <code>max_tokens</code> corto, schema con <code>list[Item]</code> con <code>max_length</code> alto. El constrained decoding trunca el JSON final sin avisar de forma explicita.</p>
-<p>Deteccion: comparar <code>usage.completion_tokens</code> con tu budget. Si <code>usage.completion_tokens >= max_tokens - 1</code>, sabes que se trunco.</p>
+<p>Causa: <code>max_tokens</code> corto, schema con <code>list[Item]</code> con <code>max_length</code> alto. La generacion se corta en <code>max_tokens</code> y el JSON queda a medias; la API lo marca con <code>finish_reason == "length"</code>, pero si no lo revisas nadie te avisa.</p>
+<p>Deteccion: revisar <code>finish_reason</code> en cada respuesta y comparar <code>usage.completion_tokens</code> con tu budget. Si <code>finish_reason == "length"</code> (o <code>usage.completion_tokens >= max_tokens</code>), sabes que se trunco.</p>
 <p>Soluciones:</p>
 <ol>
-  <li>Usar <code>schema_size_tokens_estimate()</code> de mi modulo de analisis antes de cada llamada para no quedar corto.</li>
+  <li>Subir <code>max_tokens</code> con margen sobre el <code>completion_tokens</code> que ves en las respuestas mas largas (el limite aplica a la respuesta, no al schema). <code>schema_size_tokens_estimate()</code> sirve para presupuestar la ventana de contexto.</li>
   <li>Si el schema es muy grande, splitear: primero clasificar, despues extraer campos segun la clase.</li>
   <li>Streaming con parser incremental propio (mas complejo, no lo recomiendo para v1).</li>
 </ol>
@@ -547,9 +547,9 @@ def schema_cache_key(model: type[T]) -&gt; str:
     schema = model.model_json_schema()
     blob = json.dumps(schema, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode()).hexdigest()[:16]</code></pre>
-<p>Pareselo a Redis con TTL de 24h. En benchmarks contra <code>gpt-4o-mini</code>, solo evitar la re-serializacion bajo el percentil 95 de latencia en un 18%. Es optimizacion barata, sin trade-offs reales.</p>
+<p>Pareselo a Redis con TTL de 24h. Es una optimizacion barata del lado cliente, sin trade-offs reales, pero no esperes milagros: la latencia de extremo a extremo la domina el modelo. Mide cuanto te ahorra en tu stack.</p>
 <h3>7.2 <code>Literal</code>/<code>Enum</code> por encima de strings libres</h3>
-<p>No es una micro-optimizacion: cambia la naturaleza del problema. Un schema con <code>ciudad: str</code> deja $|V_t^{(c)}|$ con miles de tokens validos. Un schema con <code>ciudad: Literal["Bogota", "Medellin", "Cali", "Barranquilla"]</code> lo restringe a 4. La velocidad de parsing del constrained decoder escala con el <em>branching factor</em> del schema, no con su longitud total. En pruebas internas, pasar de <code>str</code> a <code>Literal[6 valores]</code> bajo la latencia p50 del parsing de $380$ ms a $95$ ms.</p>
+<p>No es una micro-optimizacion: cambia la naturaleza del problema. Un schema con <code>ciudad: str</code> deja $|V_t^{(c)}|$ con miles de tokens validos. Un schema con <code>ciudad: Literal["Bogota", "Medellin", "Cali", "Barranquilla"]</code> lo restringe a 4. El costo del constrained decoder depende sobre todo del <em>branching factor</em> del schema mas que de su longitud total. El efecto exacto de pasar de <code>str</code> a <code>Literal[6 valores]</code> depende del motor y del schema: mide el tuyo.</p>
 <p><strong>Trade-off</strong>: si tu dominio crece, tenes que actualizar el <code>Literal</code>/<code>Enum</code> y re-deployar. A veces es preferible <code>str</code> + post-validacion (<code>ciudad in COLOMBIAN_CITIES</code>).</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Resumen rapido antes de que se te olvide:</p>
@@ -565,12 +565,12 @@ def schema_cache_key(model: type[T]) -&gt; str:
   <li>[ ] Schema con <code>additionalProperties: false</code> y todos los <code>required</code> declarados.</li>
   <li>[ ] <code>Literal</code>/<code>Enum</code> en todo dominio cerrado.</li>
   <li>[ ] <code>temperature=0</code> para extraccion determinista.</li>
-  <li>[ ] <code>max_tokens >= schema_size_tokens_estimate() + 64</code> de margen.</li>
-  <li>[ ] <code>max_retries=3</code> y al tercer fallo, ex propagada al caller.</li>
+  <li>[ ] <code>max_tokens</code> con margen sobre el <code>completion_tokens</code> maximo observado, y <code>finish_reason</code> revisado en cada respuesta.</li>
+  <li>[ ] <code>max_retries=3</code> y al tercer fallo, la excepcion se propaga al caller.</li>
   <li>[ ] Metrica de <code>completion_tokens</code> por llamada (presupuesto fin de mes).</li>
   <li>[ ] Alerta de drift en <code>field_stats()</code> con umbral del $5\%$.</li>
 </ul>
-<p>Cerrar con la verdad: cada vez que metes un LLM a un pipeline de datos sin structured outputs, estas apostando a que el modelo no se va a confiar al $100\%$ por mucho tiempo. El constrained decoding no es lujo de academicos, es lo que separa una demo de LinkedIn de un sistema que pasa un audit. De una, pega esto en tu siguiente PR de extraccion de facturas y me contas como te fue. ⚙️</p>
+<p>Cerrar con la verdad: cada vez que metes un LLM a un pipeline de datos sin structured outputs, estas apostando a que el modelo va a acertar el formato el $100\%$ de las veces. El constrained decoding no es lujo de academicos, es lo que separa una demo de LinkedIn de un sistema que pasa un audit. De una, pega esto en tu siguiente PR de extraccion de facturas y me contas como te fue. ⚙️</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-263365-mcts-alphago/">Anterior</a>

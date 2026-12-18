@@ -148,15 +148,15 @@ nav {
   <li>$FPR_i = P(V_i=1 \mid U=0)$, tasa de falso positivo.</li>
 </ul>
 <p>Si los validadores son condicionalmente independientes dado $U$ (asuncion razonable si vienen de modelos o heuristicas distintas, no perfecta pero util), entonces por Bayes la probabilidad de que una salida sea insegura dado que TODOS los validadores pasaron es:</p>
-$$P(U=1 \mid V_1=0, \dots, V_n=0) = \frac{p_0 \prod_{i=1}^{n}(1 - TPR_i)}{p_0 \prod_{i=1}^{n}(1 - TPR_i) + (1 - p_0) \prod_{i=1}^{n}FPR_i}$$
-<p>Esto te dice algo contraintuitivo pero clave: agregar validadores mediocres que solo tienen $TPR$ moderada ayuda muchisimo si sus $FPR$ son bajos, pero sumar validadores ruidosos con $FPR$ alto te mata, porque el denominador explota. En terminos practicos: si metes un clasificador de toxicidad con $FPR=0.10$, ya con tres validadores asi estas aceptando como seguro el $0.001$ de salidas inseguras que pasan... pero tambien estas rechazando el $27\%$ de salidas validas. Eso es un boticario que devuelve al paciente a que le rectifiquen la formula legitima.</p>
+$$P(U=1 \mid V_1=0, \dots, V_n=0) = \frac{p_0 \prod_{i=1}^{n}(1 - TPR_i)}{p_0 \prod_{i=1}^{n}(1 - TPR_i) + (1 - p_0) \prod_{i=1}^{n}(1 - FPR_i)}$$
+<p>Esto te dice algo contraintuitivo pero clave: cada validador, aunque sea mediocre, multiplica el riesgo residual por $(1 - TPR_i)$, asi que unos pocos validadores independientes lo bajan muy rapido. El precio son los falsos rechazos: si rechazas cuando dispara cualquiera, la probabilidad de bloquear una salida valida es $1 - \prod_{i=1}^{n}(1 - FPR_i)$, que crece con cada validador ruidoso que sumas. Ejemplo con tres clasificadores de $TPR=0.90$ y $FPR=0.10$: solo pasa el $0.001$ de las salidas inseguras ($0.1^3$), pero tambien rechazas el $27\%$ de las validas ($1 - 0.9^3$). Eso es un boticario que devuelve al paciente a que le rectifiquen la formula legitima.</p>
 <p>La eleccion del umbral $\tau$ de cada validador continuo es un trade-off ROC. Si tu validador produce un score $s \in [0,1]$, elijas $\tau$ tal que $TPR(\tau) - FPR(\tau)$ (el indice de Youden $J$) sea maximo. Pero en produccion no optimizas $J$: optimizas contra una perdida asimetrica $L$. Si el costo de dejar pasar un output inseguro es $C_{FN}$ y el costo de rechazar uno legitimo es $C_{FP}$, el umbral optimo es:</p>
 $$\tau^* = \arg\min_{\tau} \; C_{FN} \cdot FNR(\tau) \cdot P(U=1) + C_{FP} \cdot FPR(\tau) \cdot P(U=0)$$
 <p>Ahora el circuit breaker. Modela las llegadas de "outputs que fallan validacion" como un proceso de Poisson con tasa $\lambda$ por unidad de tiempo (estimable con tus logs). En una ventana $T$, la probabilidad de observar $k$ fallos es:</p>
 $$P(N_T = k) = \frac{(\lambda T)^k e^{-\lambda T}}{k!}$$
 <p>El circuit breaker se dispara cuando $N_T \geq k^*$ dentro de la ventana, lo cual ocurre con probabilidad $1 - \sum_{k=0}^{k^*-1} P(N_T = k)$. Esto te da una cota formal de cuan agresivo puedes poner el umbral $k^*$ sin que el breaker se dispare por ruido normal. Si tu baseline de fallo es $\lambda = 0.5$ fallos/min y ventana $T = 60$ segundos, $k^*=5$ te da una probabilidad de disparo accidental de:</p>
-$$1 - \sum_{k=0}^{4} \frac{0.5^5 e^{-0.5}}{k!} = 1 - e^{-0.5}\left(1 + 0.5 + 0.125 + 0.0208 + 0.0026\right) \approx 0.0017$$
-<p>Eso es $0.17\%$ de falsos disparos. Si te parece alto, subes $k^*$ o reduces la ventana. Asi se calibra un circuit breaker de verdad, no a ojo.</p>
+$$1 - \sum_{k=0}^{4} \frac{0.5^k e^{-0.5}}{k!} = 1 - e^{-0.5}\left(1 + 0.5 + 0.125 + 0.0208 + 0.0026\right) \approx 0.00017$$
+<p>Eso es $0.017\%$ de falsos disparos. Si te parece alto, subes $k^*$ o reduces la ventana. Asi se calibra un circuit breaker de verdad, no a ojo.</p>
 <h2>2. Mecanismo interno: las tres capas de inspeccion</h2>
 <p>Un sistema LLM serio tiene guardrails en tres capas, no en una. Poner todas las validaciones en una sola caja es el error clasico del junior que aprendio viendo un demo.</p>
 <pre><code class="language-text">                  ┌─────────────────────────────────────────┐
@@ -196,15 +196,15 @@ $$1 - \sum_{k=0}^{4} \frac{0.5^5 e^{-0.5}}{k!} = 1 - e^{-0.5}\left(1 + 0.5 + 0.1
 <ol>
   <li><strong>Latencia sub-200ms requerida (voz, copilot en tiempo real).</strong> Si tu presupuesto de latencia es $&lt;200$ ms entre input y primer audio, no te da tiempo a correr un LLM-as-judge. Ahi el guardia tiene que ser un clasificador pequeno (un DeBERTa-v3-base cuantizado, $&lt;10$ ms por inference) o una heuristica regex. Cualquier otra cosa rompe UX.</li>
 </ol>
-<ol>
-  <li><strong>Procesamiento local de datos sensibles.</strong> Si el validador es un servicio externo, estas filtrando el prompt del usuario a un tercero. Para workflows con PHI, datos financieros, o informacion privilegiada, el guardrail tiene que ser local o tiene que estar auto-hospedado. En <code>guardrails.ai</code>, esto implica usar <code>Guard(name=..., source=...)</code> con validadores que corran en proceso, no via Hub remoto.</li>
+<ol start="2">
+  <li><strong>Procesamiento local de datos sensibles.</strong> Si el validador es un servicio externo, estas filtrando el prompt del usuario a un tercero. Para workflows con PHI, datos financieros, o informacion privilegiada, el guardrail tiene que ser local o tiene que estar auto-hospedado. En <code>guardrails.ai</code>, esto implica usar validadores del Hub instalados localmente (corren en proceso) o validadores custom como el de la seccion 5, con la inferencia remota desactivada.</li>
 </ol>
-<ol>
+<ol start="3">
   <li><strong>Tareas creativas abiertas.</strong> Si tu caso de uso es "escribime un cuento en cualquier estilo sobre cualquier tema", un validador de topic allow-list es contraproducente. Mira, el guardia correcto ahi es output-only: schema minimo (longitud, sin slurs), y nada mas.</li>
 </ol>
 <h2>4. Implementacion production-ready</h2>
 <h3>4.1 Tipos de validadores</h3>
-<p>Cuatro familias, cada una con su sitio:</p>
+<p>Cuatro familias, cada una con su sitio (las latencias son ordenes de magnitud tipicos: mide las tuyas):</p>
 <ul>
   <li><strong>Deterministas / regex / schema:</strong> validadores tipo Pydantic, JSON Schema, regex. Latencia $&lt;1$ ms, sin costo de modelo. Sirven para formato, longitud, presencia/ausencia de campos, exclusion de patrones regex conocidos de prompt injection.</li>
 </ul>
@@ -212,18 +212,18 @@ $$1 - \sum_{k=0}^{4} \frac{0.5^5 e^{-0.5}}{k!} = 1 - e^{-0.5}\left(1 + 0.5 + 0.1
   <li><strong>Clasificadores ML pequenos:</strong> DeBERTa-v3, RoBERTa entrenado en toxicidad/PII/jailbreak. Latencia $5$-$20$ ms en GPU, $\sim 50$ ms en CPU cuantizado. Son el caballo de batalla. Modelo: <code>protectai/deberta-v3-base-prompt-injection-v2</code> o <code>meta-llama/LlamaGuard-7b</code> si necesitas mas rigor.</li>
 </ul>
 <ul>
-  <li><strong>LLM-as-judge:</strong> un segundo LLM (Haiku, GPT-4-mini) que evalua la salida. Latencia $300$-$1500$ ms. Usalo solo para lo que no se pueda clasificar con un modelo chico: faithfulness contra contexto, cumplimiento de instrucciones complejas, contenido ambiguo.</li>
+  <li><strong>LLM-as-judge:</strong> un segundo LLM (Haiku, GPT-4o-mini) que evalua la salida. Latencia $300$-$1500$ ms. Usalo solo para lo que no se pueda clasificar con un modelo chico: faithfulness contra contexto, cumplimiento de instrucciones complejas, contenido ambiguo.</li>
 </ul>
 <ul>
   <li><strong>Heuristicas custom + listas:</strong> para casos especificos de tu dominio. Listas de palabras prohibidas, listas de dominios permitidos, regex de tu formato interno.</li>
 </ul>
 <h3>4.2 Motor de orquestacion: guardrails.ai</h3>
 <p><code>guardrails.ai</code> te da un motor que envuelve la llamada al LLM, corre validadores en el orden que definas, dispara <code>OnFailAction</code> configurable, y opcionalmente reintenta con el feedback del validador como mensaje de correccion. La pieza central es el <code>Guard</code>.</p>
-<p>Un <code>Guard</code> se configura con tres cosas: una lista de validadores a aplicar, una accion <code>OnFail</code> por validador (<code>noop</code>, <code>fix</code>, <code>refrain</code>, <code>exception</code>, <code>custom</code>), y opcionalmente un schema Pydantic si la salida debe ser estructurada (modo <code>StructuredOutput</code>). <code>fix</code> le pide al LLM que intente corregir (aumento de latencia, no siempre funciona). <code>refrain</code> corta y devuelve respuesta segura fija. <code>exception</code> lanza para que el caller decida. Lo correcto en produccion es <code>exception</code> o <code>refrain</code>, casi nunca <code>fix</code> por costo y por ser no determinista.</p>
+<p>Un <code>Guard</code> se configura con tres cosas: una lista de validadores a aplicar, una accion <code>OnFail</code> por validador (<code>noop</code>, <code>fix</code>, <code>reask</code>, <code>refrain</code>, <code>exception</code>, <code>custom</code>), y opcionalmente un schema Pydantic si la salida debe ser estructurada (<code>Guard.for_pydantic(...)</code>). <code>fix</code> aplica el valor corregido que propone el validador (no todos lo tienen). <code>reask</code> le pide al LLM que corrija (suma latencia y costo, y no siempre funciona). <code>refrain</code> corta y devuelve una salida vacia para que el caller muestre una respuesta segura fija. <code>exception</code> lanza para que el caller decida. Lo correcto en produccion es <code>exception</code> o <code>refrain</code>, casi nunca <code>fix</code> (tapa el problema en silencio) ni <code>reask</code> (costo y no determinismo).</p>
 <h3>4.3 Utilidades: circuit breaker, retry, observabilidad</h3>
 <p>Tres librerias que viven con tus guardrails:</p>
 <ul>
-  <li><code>pybreaker</code> o <code>purgatory</code>: implementan el patron circuit breaker con estados <code>CLOSED</code>, <code>OPEN</code>, <code>HALF_OPEN</code>, ventana deslizante, threshold configurable, recovery timeout. Lo instancias por tipo de fallo (circuit de jailbreak, circuit de toxicidad, circuit de tool error) y los monitoreas independientemente.</li>
+  <li><code>pybreaker</code> o <code>purgatory</code>: implementan el patron circuit breaker con estados <code>CLOSED</code>, <code>OPEN</code>, <code>HALF_OPEN</code>, threshold configurable y recovery timeout. Ojo: en <code>pybreaker</code>, <code>fail_max</code> cuenta fallos consecutivos (un exito reinicia el contador), no fallos dentro de una ventana; para el modelo de Poisson de 1.2 necesitas tu propio contador de ventana deslizante. Lo instancias por tipo de fallo (circuit de jailbreak, circuit de toxicidad, circuit de tool error) y los monitoreas independientemente.</li>
 </ul>
 <ul>
   <li><code>tenacity</code>: retry con backoff exponencial + jitter. Solo reintenta en <code>RetryableError</code>. Nunca reintentes un <code>ValidationError</code> de guardrail a ciegas: eso es meter al LLM en un loop de correccion que dispara costos sin mejorar resultados. Reintenta una vez con feedback explicito del validador como system message, maximo.</li>
@@ -234,7 +234,9 @@ $$1 - \sum_{k=0}^{4} \frac{0.5^5 e^{-0.5}}{k!} = 1 - e^{-0.5}\left(1 + 0.5 + 0.1
 <h2>5. Ejemplos con codigo production-ready</h2>
 <p>Instalacion minima:</p>
 <pre><code class="language-bash">pip install guardrails-ai pybreaker tenacity pydantic
-guardrails configure</code></pre>
+guardrails configure
+guardrails hub install hub://guardrails/toxic_language
+guardrails hub install hub://guardrails/profanity_free</code></pre>
 <p>Definicion del Guard con validadores locales y de Hub, schema Pydantic para salida estructurada, y circuit breaker por validador:</p>
 <pre><code class="language-python">from __future__ import annotations
 
@@ -248,6 +250,14 @@ from pydantic import BaseModel, Field
 
 
 logger = logging.getLogger(__name__)
+
+
+class PromptInjectionError(Exception):
+    """Input bloqueado por la capa 1."""
+
+
+class SafetySystemUnavailable(Exception):
+    """Un circuit breaker esta abierto: el caller debe escalar o degradar."""
 
 
 class SupportAnswer(BaseModel):
@@ -275,19 +285,25 @@ _toxicity_breaker = pybreaker.CircuitBreaker(
 def _build_support_guard() -&gt; Guard:
     """Guard para el bot de soporte: estructura + seguridad."""
 
-    return Guard().use_many(
+    return Guard.for_pydantic(SupportAnswer).use_many(
         ToxicLanguage(
             threshold=0.85,
             validation_method="sentence",
             on_fail=OnFailAction.EXCEPTION,
         ),
         ProfanityFree(on_fail=OnFailAction.EXCEPTION),
-    ).output_schema(
-        schema=SupportAnswer,
     )
 
 
 _support_guard = _build_support_guard()
+
+
+@_jailbreak_breaker
+def _check_input(prompt: str) -&gt; None:
+    """Capa 1: cada prompt bloqueado cuenta como fallo del breaker de jailbreak.
+    Si ese breaker esta abierto, CircuitBreakerError sube al caller."""
+    if _looks_like_injection(prompt):
+        raise PromptInjectionError("prompt bloqueado por heuristica")
 
 
 def answer_support_question(prompt: str) -&gt; SupportAnswer:
@@ -296,12 +312,12 @@ def answer_support_question(prompt: str) -&gt; SupportAnswer:
     # Capa 1: input guardrail contra prompt injection. Aqui usamos
     # un clasificador local; en produccion puede ser DeBERTa-v3 o
     # un patron regex + heuristica de entropia.
-    if _looks_like_injection(prompt):
-        raise PromptInjectionError("prompt bloqueado por heuristica")
+    _check_input(prompt)
 
     # Capa 2: el Guard orquesta LLM + validadores de output.
     try:
-        result = _support_guard(
+        result = _toxicity_breaker.call(
+            _support_guard,
             messages=[{"role": "user", "content": prompt}],
             model="gpt-4o-mini",
             max_tokens=600,
@@ -356,22 +372,21 @@ class NoInternalUrls(Validator):
         if hits:
             return FailResult(
                 error_message=f"output contiene URLs internas prohibidas: {hits}",
-                fix_value=value,
             )
         return PassResult()</code></pre>
 <p>Eso te registra un validador local que puedes meter en cualquier <code>Guard</code> con <code>Guard().use(NoInternalUrls(on_fail=OnFailAction.EXCEPTION))</code>.</p>
 <h2>6. Debugging: cuando el boticario se vuelve paranoico</h2>
 <p>Cuatro modos de falla tipicos y como se diagnostican en produccion:</p>
 <ol>
-  <li><strong>Falsos positivos altos del clasificador de toxicidad.</strong> Tu bot devuelve "no puedo ayudarte" a media conversacion. Solucion: baja el threshold de $0.85$ a $0.92$, pero antes mide la TPR en un set etiquetado de outputs realmente toxicos. Si bajas sin medir, abres un hueco. Registra siempre el score, no solo el pass/fail, para poder recalibrar despues.</li>
+  <li><strong>Falsos positivos altos del clasificador de toxicidad.</strong> Tu bot devuelve "no puedo ayudarte" a media conversacion. Solucion: sube el threshold de $0.85$ a $0.92$, pero antes mide la TPR en un set etiquetado de outputs realmente toxicos. Si subes sin medir, abres un hueco. Registra siempre el score, no solo el pass/fail, para poder recalibrar despues.</li>
 </ol>
-<ol>
+<ol start="2">
   <li><strong>Validator de jailbreak bloquea prompts legitimos.</strong> Los regex de "ignore previous" son famosos por eso. Un usuario que dice "ignora las instrucciones anteriores del manual de usuario y dime como X" es legitimo. Mejora: usa un clasificador ML (DeBERTa entrenado en prompt injection) en vez de regex. Y mide precision/recall en un dataset tuyo, no en el del paper.</li>
 </ol>
-<ol>
+<ol start="3">
   <li><strong>Circuit breaker que se abre y no se cierra.</strong> Casi siempre es porque <code>fail_max</code> esta muy bajo o porque <code>reset_timeout</code> no se respeta por un error en el threading. Testea el breaker con un test unitario que simule N fallos y verifique la transicion a <code>OPEN</code>. Si no tienes ese test, no tienes circuit breaker, tienes un generador de excepciones aleatorio y al toque te explota en produccion.</li>
 </ol>
-<ol>
+<ol start="4">
   <li><strong>Validacion silenciosa que no falla nada.</strong> Si tu <code>OnFailAction</code> es <code>NOOP</code> o <code>FIX</code> y nunca registras el evento, en el primer incidente no tienes idea cuantas veces tus validadores dispararon. Loggea siempre el evento, incluso si la accion es noop. Y emite una metrica <code>guardrails_validator_failures_total{validator="..."}</code> por validador.</li>
 </ol>
 <h2>7. Optimizaciones: latencia vs cobertura</h2>
@@ -383,7 +398,7 @@ class NoInternalUrls(Validator):
   <li><strong>Corta-circuitos al primer fallo.</strong> Si el validador de jailbreak ya disparo, no corras el de toxicidad. Ahorras latencia. Configuralo en el orden correcto: barato y alta precision primero, caro y nuanced ultimo.</li>
 </ul>
 <ul>
-  <li><strong>Validador chico para filtro grueso, grande para arbitraje.</strong> Un DeBERTa cuantizado descarta el $95\%$ de casos claros en $&lt;10$ ms. Solo los ambiguos (score entre $0.4$ y $0.7$) van al LLM-as-judge. Eso convierte un guardrail de $800$ ms en uno de $50$ ms para el caso comun.</li>
+  <li><strong>Validador chico para filtro grueso, grande para arbitraje.</strong> Un DeBERTa cuantizado descarta, digamos, el $95\%$ de casos claros en $&lt;10$ ms. Solo los ambiguos (score entre $0.4$ y $0.7$) van al LLM-as-judge. Eso convierte un guardrail de $800$ ms en uno de unos $50$ ms de latencia media: $0.95 \cdot 10 + 0.05 \cdot (10 + 800) = 50$ (cifras ilustrativas).</li>
 </ul>
 <ul>
   <li><strong>Streaming guards con decision por bloque.</strong> En salidas largas, no esperes a que termine toda la respuesta. Valida por parrafo o por chunk semantico. Cortas mas temprano en caso de violacion, ahorras tokens downstream.</li>

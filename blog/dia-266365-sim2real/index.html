@@ -134,8 +134,8 @@ nav {
 <p>Si tu stack actual no te responde alguna de las tres, es hora de poner una bateria de pruebas. No mas "bueno a ojo".</p>
 <h2>1. Que es un Evaluation Framework? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana: Euro NCAP para LLM apps</h3>
-<p>Cuando compras un carro en Europa, ves las 5 estrellas del Euro NCAP. Eso no es marketing — es el resultado de un protocolo estandarizado: crash test frontal, impacto lateral, proteccion al peaton, whiplash, frenado automatico de emergencia, control electronico de estabilidad. Cada prueba es reproducible, cada resultado esta scored, los pesos estan predefinidos, y distintos laboratorios (ADAC, IIHS, Thatcham) corren el mismo protocolo para verificar consistencia entre si.</p>
-<p>Lo mas importante: <strong>el protocolo evoluciona</strong>. En 2009 anadieron control electronico de estabilidad. En 2024, frenado automatico para ciclistas. En 2026, intrusion en cabina. La calificacion 5-estrellas de 2010 no es equivalente a la de 2025.</p>
+<p>Cuando compras un carro en Europa, ves las 5 estrellas del Euro NCAP. Eso no es marketing — es el resultado de un protocolo estandarizado: crash test frontal, impacto lateral, proteccion al peaton, whiplash, frenado automatico de emergencia, control electronico de estabilidad. Cada prueba es reproducible, cada resultado esta scored, los pesos estan predefinidos, y distintos laboratorios (ADAC, Thatcham, IDIADA) corren el mismo protocolo para verificar consistencia entre si.</p>
+<p>Lo mas importante: <strong>el protocolo evoluciona</strong>. En 2009 anadieron control electronico de estabilidad. En 2018, frenado automatico de emergencia para ciclistas. Y cada pocos anos endurecen el protocolo. La calificacion 5-estrellas de 2010 no es equivalente a la de 2025.</p>
 <p>Un evaluation framework para una aplicacion LLM hace exactamente lo mismo, de una:</p>
 <ul>
   <li><strong>Golden dataset versionado</strong> como el vehiculo a probar.</li>
@@ -150,12 +150,12 @@ nav {
 $$
 F = \frac{\text{claims soportadas por contexto}}{\text{total claims en la respuesta}}
 $$
-<p>Si tu modelo dice "la politica permite X" y el contexto nunca menciona X, $F = 0$. Ragas, TruLens y LangSmith lo implementan via LLM-as-judge: un clasificador que decide "soportado / no soportado" oracion por oracion.</p>
+<p>Si tu modelo dice "la politica permite X" y el contexto nunca menciona X (y esa es su unica afirmacion), $F = 0$. Ragas, TruLens y LangSmith lo implementan via LLM-as-judge: un clasificador que decide "soportado / no soportado" oracion por oracion.</p>
 <p><strong>Answer Relevancy</strong> — la respuesta aborda realmente la pregunta? Ragas lo aproxima como similitud coseno entre el embedding de la pregunta y embeddings de preguntas plausibles generadas a partir de la respuesta:</p>
 $$
 R = \frac{1}{n} \sum_{i=1}^{n} \frac{\vec{e_q} \cdot \vec{e_{q_i}}}{\|\vec{e_q}\|\ \|\vec{e_{q_i}}\|}
 $$
-<p><strong>Context Precision</strong> — el contexto recuperado es el correcto? Con $k$ chunks recuperados:</p>
+<p><strong>Context Precision</strong> — el contexto recuperado es el correcto? Con $k$ chunks recuperados (version simplificada: precision@k; la de Ragas ademas pondera por posicion en el ranking):</p>
 $$
 CP@k = \frac{\text{chunks relevantes en top } k}{k}
 $$
@@ -164,7 +164,7 @@ $$
 \text{Score} = \alpha F + \beta R + \gamma CP \quad \text{con} \quad \alpha + \beta + \gamma = 1
 $$
 <p>Pilas con la eleccion de $\alpha, \beta, \gamma$: cada negocio los pesa distinto. Un sistema legal tributa faithfulness por encima de answer_relevancy (preferible decir "no se" antes que inventar); un sistema de creative writing invierte la jerarquia —$R$ pesa mas que $F$, porque la imaginacion es justo lo que premia el usuario.</p>
-<p>Detalle que muchos frameworks omiten: el LLM-as-judge tiene su propio sesgo. Si tu juez es GPT-4 y tu evaluee es Claude Sonnet, el sesgo cross-family introduce ruido sistematico. Solucion habitual: <strong>pairwise comparison</strong> (modelo A vs modelo B, cual es mejor) — al juez le sale mas facil el juicio relativo que el absoluto. Esto es matematica, no opinion: la varianza inter-rater colapsa ~30-50% cuando pasas de scoring absoluto a pairwise, documentado en estudios de G-Eval y Prometheus.</p>
+<p>Detalle que muchos frameworks omiten: el LLM-as-judge tiene su propio sesgo. Si tu juez es de la misma familia que el modelo evaluado, tiende a favorecerlo (self-preference), y ademas sufre sesgo de posicion y de longitud (prefiere la primera respuesta y las mas largas). Solucion habitual: <strong>pairwise comparison</strong> (modelo A vs modelo B, cual es mejor, con el orden aleatorizado) — al juez le sale mas facil el juicio relativo que el absoluto. Los estudios de LLM-as-judge (por ejemplo MT-Bench) reportan que el juicio por pares suele ser mas consistente que el puntaje absoluto; igual mide la concordancia de tu juez contra humanos.</p>
 <h2>2. Como un Evaluation Framework Cambia el Diseno de Sistemas</h2>
 <p>Tres cambios arquitectonicos que ves cuando un equipo adopta eval riguroso. Es brutal el antes/despues.</p>
 <p><strong>Trazabilidad por nodo.</strong> Tu <code>chain</code> deja de ser un call opaco. Cada nodo (retriever, reranker, generator, tool-call, post-processor) emite un span con inputs y outputs que se pueden scorear despues. LangSmith, Phoenix y LangFuse lo implementan sobre OpenTelemetry. Esto es brutal para reducir tiempo de root cause — pasas de "algo se rompio" a "el reranker bajo de 0.89 a 0.71 entre commit <code>abc123</code> y <code>def456</code>, y faithfulness del chunk #2 cayo a 0.40".</p>
@@ -183,7 +183,7 @@ client.create_dataset(
 )
 
 for q, gt, ctx in zip(questions, ground_truths, contexts):
-    client.add_example(
+    client.create_example(
         dataset_name=dataset_name,
         inputs={"question": q},
         outputs={"answer": gt},
@@ -191,16 +191,20 @@ for q, gt, ctx in zip(questions, ground_truths, contexts):
     )</code></pre>
 <p>Anti-patron — usar las primeras 20 preguntas que se te ocurrieron para "validar" el sistema, al toque. Eso no es evaluacion, es una demo extendida, parce. Tampoco sirve para regression detection: necesitas suficientes ejemplos distribuidos sobre los casos reales.</p>
 <p><strong>Patron — Pairwise comparison para reducir ruido del judge:</strong></p>
-<pre><code class="language-python">from langsmith.evaluation import evaluate_comparative
+<pre><code class="language-python">from langsmith.evaluation import evaluate, evaluate_comparative
 
+# 1) Cada version corre como experimento sobre el MISMO dataset
+r2 = evaluate(chain_v2.invoke, data="golden-v2", experiment_prefix="chain_v2")
+r3 = evaluate(chain_v3.invoke, data="golden-v2", experiment_prefix="chain_v3")
+
+# 2) El juez compara las dos salidas ejemplo por ejemplo.
+#    preference_evaluator(runs, example) decide cual run gana.
 results = evaluate_comparative(
-    targets={"chain_v2": chain_v2, "chain_v3": chain_v3},
-    dataset="golden-v2",
-    evaluators=[correctness_evaluator, helpfulness_evaluator],
+    (r2.experiment_name, r3.experiment_name),
+    evaluators=[preference_evaluator],
     randomize_order=True,
-)
-print(results)</code></pre>
-<p>Anti-patron — usar el mismo modelo como juez y como evaluee. Sesgo automatico de 5 a 15 puntos en favor del evaluee, medible, y aun asi mucha gente lo hace por pereza.</p>
+)</code></pre>
+<p>Anti-patron — usar el mismo modelo como juez y como evaluee. Es el sesgo de self-preference: el juez tiende a favorecer su propia salida, es medible, y aun asi mucha gente lo hace por pereza.</p>
 <p><strong>Patron — Online eval sampling.</strong> Evalua cada K-esima query de produccion (tipicamente 1-5%) con un LLM-judge, loguea el score, agrega dashboards:</p>
 <pre><code class="language-python">import random
 from langfuse import Langfuse
@@ -213,24 +217,25 @@ def score_response(trace_id: str, response: str, contexts: list[str]) -&gt; None
     if random.random() &gt; SAMPLE_RATE:
         return
     score = compute_faithfulness(response=response, contexts=contexts)
-    langfuse.score(trace_id=trace_id, name="faithfulness", value=score)</code></pre>
+    # SDK v3: create_score (en v2 el metodo se llamaba score)
+    langfuse.create_score(trace_id=trace_id, name="faithfulness", value=score)</code></pre>
 <p>Anti-patron — confundir $F \to 1$ con respuesta util. Una respuesta puede ser 100% fiel al contexto y aun asi confundir al usuario. Necesitas $R$ y $CP@k$ ademas de $F$, no en lugar de.</p>
 <h2>4. Trade-offs en Produccion</h2>
-<p><strong>Costo.</strong> GPT-4 como judge sobre 1000 ejemplos cuesta ~<span class="usd">$</span>30 USD a tarifas de API de OpenAI 2024-2025. Human labeling cuesta <span class="usd">$</span>2,000-5,000 USD para el mismo volumen (rates de Scale AI / Labelbox / Surgo segun trabajo publicado). La diferencia de 100x justifica LLM-as-judge para volumen, pero necesitas calibracion. Patron habitual: 95% LLM-judge para volumen, 5% humano como ground truth.</p>
-<p><strong>Latencia en CI.</strong> Una suite completa de 2000 ejemplos con GPT-4 judge tarda 30-60 minutos dependiendo del largo de las respuestas. Esto rompe el ciclo de PR. Hagale pues soluciones: nightly runs completas + smoke test rapido (50 ejemplos) en cada PR + smoke test mas agresivo (200 ejemplos) en nightly merge a main.</p>
+<p><strong>Costo.</strong> Orden de magnitud ilustrativo: GPT-4 como judge sobre 1000 ejemplos de ~1,000 tokens de entrada cuesta del orden de <span class="usd">$</span>30 USD a la tarifa de lista de GPT-4 (recalcula con las tarifas vigentes). Human labeling puede costar del orden de <span class="usd">$</span>2,000-5,000 USD para el mismo volumen (cotiza con tu proveedor). La diferencia de dos ordenes de magnitud justifica LLM-as-judge para volumen, pero necesitas calibracion. Patron habitual: 95% LLM-judge para volumen, 5% humano como ground truth.</p>
+<p><strong>Latencia en CI.</strong> Una suite completa de 2000 ejemplos con GPT-4 judge puede tardar del orden de decenas de minutos, dependiendo del largo de las respuestas y del paralelismo (mide el tuyo). Esto rompe el ciclo de PR. Hagale pues soluciones: nightly runs completas + smoke test rapido (50 ejemplos) en cada PR + smoke test mas agresivo (200 ejemplos) en nightly merge a main.</p>
 <p><strong>Online vs offline.</strong> Offline = golden set en CI, reproducible, atrapas regresiones. Online = sample de produccion, atrapas distribution shift no anticipado (queries nuevas, embeddings drift, modelo upstream cambiando sin avisar). Necesitas las dos; no son intercambiables. Offline te dice "rompi algo que ya conocia"; online te dice "algo nuevo aparecio que no anticipaba".</p>
-<p><strong>Seleccion de judge.</strong> GPT-4 es la referencia pero la mas cara y rate-limited. Mixtral-8x7B self-hosted con vLLM cuesta 1/10 del API y anda en ~80% de accuracy contra GPT-4 para triage segun benchmarks publicos. Para legal/medico paga GPT-4; para triage usa local y revisa periodicamente con gold set.</p>
+<p><strong>Seleccion de judge.</strong> GPT-4 es la referencia pero la mas cara y rate-limited. Un modelo open-weights self-hosted con vLLM (por ejemplo Mixtral-8x7B) suele costar una fraccion del API y, segun benchmarks publicos, se acerca al judge grande en tareas simples de triage. Para legal/medico paga el modelo grande; para triage usa local y compara periodicamente contra tu gold set para saber cuanto se acerca en tu caso.</p>
 <p>Pilas con esto: el judge es un componente de tu sistema, no una caja negra. Lo calibras contra humano periodicamente. Si tu juez es GPT-4 y cambia de version (gpt-4-0613 → gpt-4-1106-preview) sin que te des cuenta, tu baseline cambia silenciosamente y tu regression gate deja de tener significado. Pega la version del judge en un archivo <code>eval.lock</code>.</p>
 <h2>5. Casos de Uso Reales</h2>
-<p><strong>Caso 1 — RAG para documentacion interna, evaluado con Ragas + LangSmith.</strong> Patron documentado por los maintainers de Ragas en su repo: golden set de 200 preguntas de la base de conocimiento, $F$ + $R$ + $CP@k$ como CI gates. Tiempos y costos operativos discutidos en issues de GitHub del repo: 200-500 ejemplos con GPT-4 judge tardan 30-45 minutos y cuestan <span class="usd">$</span>15-30 USD por corrida (dependiendo del tamaño de los contextos). El ROI no esta en el tiempo ahorrado — esta en las regresiones atrapadas antes de llegar a produccion, donde cada incidente de soporte cuesta 10-100x mas que una corrida de CI.</p>
-<p><strong>Caso 2 — Customer support tracing con Phoenix (Arize).</strong> Documentado en la docs oficial de Arize: OpenInference-compatible tracing sobre OpenTelemetry, drift detection via embedding distance (week-over-week), identificacion de retrieval regressions comparando distribuciones de embeddings entre deploys. Posts del blog de Arize reportan reducciones tipicas de 2-4 sprints de debugging al pasar de "logs diff" a trazabilidad estructurada, con la frase literal "shaved weeks of investigation time".</p>
-<p><strong>Caso 3 — LangFuse para cost attribution en startup multi-modelo.</strong> Documentado en langfuse.com: tagging por trace con <code>model</code>, <code>user_id</code>, <code>cost_center</code>; dashboards nativos por equipo. Posts en su blog describen el hallazgo tipico de "60% del costo vive en 8% de las queries" (long tail con queries caras) y ahorros de $5k-20k USD/mes con re-routing condicional (LLM pequeno primero, grande solo para casos ambiguos), dependiendo del volumen.</p>
-<p>Mira — ninguno de estos requiere una consultoria de 50 k USD. Es tooling, ingenieria y disciplina. El ROI aparece a los 2-3 meses si arrancas con golden set pequeno (50-100 ejemplos) y creces.</p>
+<p><strong>Caso 1 — RAG para documentacion interna, evaluado con Ragas + LangSmith (ejemplo ilustrativo).</strong> Patron tipico: golden set de unas 200 preguntas de la base de conocimiento, $F$ + $R$ + $CP@k$ como CI gates. Orden de magnitud esperado: una corrida de 200-500 ejemplos con GPT-4 como judge toma decenas de minutos y cuesta del orden de decenas de dolares (depende del tamano de los contextos); mide la tuya. El ROI no esta en el tiempo ahorrado — esta en las regresiones atrapadas antes de llegar a produccion, donde cada incidente de soporte cuesta mucho mas que una corrida de CI.</p>
+<p><strong>Caso 2 — Customer support tracing con Phoenix (Arize).</strong> Phoenix ofrece tracing compatible con OpenInference sobre OpenTelemetry, y herramientas de analisis de embeddings para detectar drift (semana contra semana) y regresiones de retrieval comparando distribuciones entre deploys. El salto tipico es pasar de "logs diff" a trazabilidad estructurada; cuanto debugging te ahorra depende de tu equipo, asi que mide el tiempo de root cause antes y despues.</p>
+<p><strong>Caso 3 — LangFuse para cost attribution en startup multi-modelo.</strong> LangFuse permite taggear cada trace con <code>model</code>, <code>user_id</code>, <code>cost_center</code> y tiene dashboards nativos por equipo. Hallazgo tipico (ilustrativo): una minoria de queries caras concentra la mayor parte del costo (por ejemplo, 60% del costo en 8% de las queries), y el re-routing condicional (LLM pequeno primero, grande solo para casos ambiguos) recorta la factura; cuanto, depende de tu volumen y de tu distribucion de queries.</p>
+<p>Mira — ninguno de estos requiere una consultoria de 50 k USD. Es tooling, ingenieria y disciplina. El ROI suele aparecer en pocos meses si arrancas con golden set pequeno (50-100 ejemplos) y creces.</p>
 <h2>6. Cuando NO Usarlo</h2>
 <ul>
   <li><strong>Exploracion temprana.</strong> Primer prototipo, sin usuarios, sin trafico. Tira codigo, mira que se rompe, pregunta a 3 personas. No montes un eval riguroso todavia — seria como instalar Euro NCAP antes de tener el primer prototipo de carro. Gasta 0 en tooling hasta que tengas algo que valga la pena medir.</li>
   <li><strong>Sistema no-LLM.</strong> Si es rule-based o un modelo de ML clasico (clasificacion tabular, regresion, recomendacion), unit tests y metricas tradicionales ($F_1$, RMSE, AUC) son suficientes. Anadir un LLM-judge encima no solo es overkill — es ruido tecnico que confunde a quien venga despues.</li>
-  <li><strong>Costo de judge > valor del modelo.</strong> Si tu LLM en produccion cuesta <span class="usd">$</span>5/dia y el judge cuesta <span class="usd">$</span>30/dia, aborta la mision. Mejor invierte en human-in-the-loop al 100% para esos volumenes bajos — son mas baratos y mas informativos.</li>
+  <li><strong>Costo de judge &gt; valor del modelo.</strong> Si tu LLM en produccion cuesta <span class="usd">$</span>5/dia y el judge cuesta <span class="usd">$</span>30/dia, aborta la mision. Mejor muestrea y revisa a mano una fraccion pequena (decenas de casos) en vez de correr el judge sobre todo el trafico.</li>
 </ul>
 <p>Pilas con esto: nada de esto aplica si no tienes a alguien que mire los resultados. Un eval sin nadie mirandolo es teatro — produce dashboards bonitos que nadie abre.</p>
 <h2>7. Stack Tipico en Produccion</h2>

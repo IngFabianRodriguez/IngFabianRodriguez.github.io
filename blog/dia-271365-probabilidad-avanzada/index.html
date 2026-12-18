@@ -147,7 +147,7 @@ $$\text{accept}(R) \iff F(R) \geq \tau \;\land\; \kappa(R) \geq \rho$$
 <p>Interpretación bayesiana: si suponemos independencia condicional entre afirmaciones dado el contexto, y tomamos $\log \phi$ para estabilidad numérica, tenemos un producto de expertos tipo:</p>
 $$\log P(\text{R.grounded} \mid E) \approx \sum_{i=1}^{n} \log \phi(c_i, E_i)$$
 <p>que es equivalente (módulo constante) a la fidelidad agregada cuando todas las $\phi$ son cercanas a 1. En zona de baja confianza, esta formulación penaliza más fuerte una afirmación imposible ($\phi \to 0$) que la versión promedio, lo cual es deseable en producción.</p>
-<p>$\tau$ y $\rho$ se calibrán contra un set dorado: arrancan en $0.80$ y $0.85$ respectivamente y se mueven según el perfil de riesgo del dominio.</p>
+<p>$\tau$ y $\rho$ se calibran contra un set dorado: arrancan en $0.80$ y $0.85$ respectivamente y se mueven según el perfil de riesgo del dominio.</p>
 <h2>2. Mecanismo interno y diagrama</h2>
 <p>La arquitectura es un pipeline secuencial con paralelización por afirmación:</p>
 <pre><code class="language-text">+----------------------+
@@ -185,7 +185,7 @@ v          v                      v     v     v
 <p>Tres decisiones de diseño que la gente se equivoca:</p>
 <p><strong>El verificador NO comparte pesos con el generador.</strong> Si usas el mismo modelo, el verificador hereda los mismos sesgos que el generador. En la práctica, usa GPT-4o-mini o Claude Haiku como verificador cuando tu generador es GPT-4o, o un cross-encoder NLI tipo <code>cross-encoder/nli-deberta-v3-base</code> si necesitas latencia sub-100ms.</p>
 <p><strong>La evidencia se recupera por afirmación, no por la respuesta completa.</strong> Recuperar una sola vez para toda $R$ pierde precisión: la afirmación 3 puede requerir contexto que no aparece en el top-k de $R$ completo.</p>
-<p><strong>El costo se controla en el decomposer, no en el verificador.</strong> El decomposer es lo que decide cuántas afirmaciones hay. Si te sale $n = 20$, el costo se cuadruplica. Limita $n$ con un prompt ("devuelve minimo 1, maximo 8 afirmaciones") y post-procesa.</p>
+<p><strong>El costo se controla en el decomposer, no en el verificador.</strong> El decomposer es lo que decide cuántas afirmaciones hay. El costo crece linealmente con $n$: pasar de $n = 5$ a $n = 20$ lo cuadruplica. Limita $n$ con un prompt ("devuelve minimo 1, maximo 8 afirmaciones") y post-procesa.</p>
 <h2>3. Uso directo</h2>
 <p>Mira, no necesitas mas que esto para empezar:</p>
 <pre><code class="language-python">from langchain_openai import ChatOpenAI
@@ -247,7 +247,7 @@ class AuditReport(BaseModel):
     accepted: bool
     verdicts: list[Verdict]</code></pre>
 <h3>4.2 Motor</h3>
-<p>De una, el codigo completo. Es un Runnable nativo de LangChain que se encadena al final de tu pipeline existente.</p>
+<p>De una, el codigo completo. Usa Runnables nativos de LangChain por dentro y se engancha al final de tu pipeline existente.</p>
 <pre><code class="language-python">import logging
 from typing import Protocol
 from langchain_core.prompts import ChatPromptTemplate
@@ -406,21 +406,21 @@ def aggregate_reports(reports: list[AuditReport]) -&gt; dict:
 <h2>5. Ejemplos con codigo</h2>
 <p>Tres casos donde se ve el sistema funcionando:</p>
 <pre><code class="language-python"># Caso 1: respuesta limpia -&gt; acepta
-r1 = "El metformina se excreta sin cambios por el riñon."
+r1 = "La metformina se excreta sin cambios por el riñon."
 report1 = guard.audit(r1)
 assert report1.accepted
 print(report1.faithfulness, report1.coverage)
-# -&gt; 0.91 1.0
+# -&gt; algo como 0.91 1.0 (valores ilustrativos; dependen del verificador)
 
 # Caso 2: alucinacion clasica -&gt; rechaza
-r2 = "El metformina no tiene ninguna contraindicacion en adultos mayores."
+r2 = "La metformina no tiene ninguna contraindicacion en adultos mayores."
 report2 = guard.audit(r2)
 assert not report2.accepted
-print(report2.failed_claims)
-# -&gt; ["El metformina no tiene ninguna contraindicacion en adultos mayores."]
+print([v.claim for v in report2.verdicts if not v.supported])
+# -&gt; ["La metformina no tiene ninguna contraindicacion en adultos mayores."]
 
 # Caso 3: respuesta mezclada (parte bien, parte mal) -&gt; rechaza por cobertura
-r3 = "El metformina se usa para diabetes tipo 2. No tiene ninguna contraindicacion conocida."
+r3 = "La metformina se usa para diabetes tipo 2. No tiene ninguna contraindicacion conocida."
 report3 = guard.audit(r3)
 assert not report3.accepted
 print(report3.coverage)
@@ -454,19 +454,19 @@ for r in [
     print(r, "-&gt;", "ACEPTADA" if rep.accepted else "RECHAZADA", rep.coverage)</code></pre>
 <h2>6. Debugging</h2>
 <p>Pilas con esto, son los tres bugs que mas veo:</p>
-<p><strong>El decomposer devuelve una sola "mega-afirmacion".</strong> Prompt flojo + temperatura alta = el modelo pega toda la respuesta en una sola string. Lo detectas porque <code>len(claims) == 1</code> y <code>len(claims[0]) > 200</code>. Solución: temperatura 0.0 en el decomposer y prompt con约束 explicito de longitud por afirmación.</p>
+<p><strong>El decomposer devuelve una sola "mega-afirmacion".</strong> Prompt flojo + temperatura alta = el modelo pega toda la respuesta en una sola string. Lo detectas porque <code>len(claims) == 1</code> y <code>len(claims[0]) > 200</code>. Solución: temperatura 0.0 en el decomposer y prompt con restricción explícita de longitud por afirmación.</p>
 <p><strong>El verificador aprueba todo.</strong> Suele pasar cuando el verificador es un modelo pequeño o el prompt no es estricto. Haz un test de humo: pasa una afirmación obviamente falsa y comprueba que <code>supported=False</code>. Si la aprueba, tu verificador esta descalibrado y no sirve.</p>
-<p><strong>El retriever devuelve la misma evidencia para todo.</strong> Si $\phi(c_i, E_i) \approx \phi(c_j, E_j)$ para $i \ne j$ con claims muy distintas, tu retriever no esta discriminando. Cambia a un retriever hibrido (BM25 + embeddings) o sube <code>top_k_evidence</code> para que entre contexto variedo.</p>
-<p><strong>Umbral demasiaod duro.</strong> Si <code>accept_rate < 10\%</code> tienes el sistema bloqueando casi todo. Baja $\tau$ a 0.70 y $\rho$ a 0.75, mide de nuevo. Si <code>accept_rate > 90\%</code> probablemente tu verificador es demasiado permisivo.</p>
+<p><strong>El retriever devuelve la misma evidencia para todo.</strong> Si $\phi(c_i, E_i) \approx \phi(c_j, E_j)$ para $i \ne j$ con claims muy distintas, tu retriever no esta discriminando. Cambia a un retriever hibrido (BM25 + embeddings) o sube <code>top_k_evidence</code> para que entre contexto variado.</p>
+<p><strong>Umbral demasiado duro.</strong> Si <code>accept_rate &lt; 10%</code> tienes el sistema bloqueando casi todo. Baja $\tau$ a 0.70 y $\rho$ a 0.75, mide de nuevo. Si <code>accept_rate &gt; 90%</code> probablemente tu verificador es demasiado permisivo.</p>
 <h2>7. Optimizaciones</h2>
 <p>Cuatro mejoras con ROI claro en producción:</p>
-<p><strong>Cache de verificaciones.</strong> Si una afirmación aparece identica dos veces (pregunta reformulada, FAQ), cachea el <code>Verdict</code> por hash SHA-256 del texto normalizado. Ahorra 30-50% de llamadas al verificador en sistemas con mucho solapamiento.</p>
-<p><strong>Verificacion parcial.</strong> En vez de auditar TODAS las afirmaciones, muestrea aleatoriamente $k$ de $n$ y audita solo esas. Aceptación conservadora: requiere que las $k$ pasen. Útil cuando el costo domina.</p>
-<p><strong>Modelo NLI chico para latencia.</strong> Si tu presupuesto de latencia es < 500ms total, reemplaza el verificador LLM por un cross-encoder tipo <code>cross-encoder/nli-deberta-v3-base</code> y déjalo correr en CPU. Latencia tipica: 30-80ms por par. Sacrificas algo de calibracion pero ganas 3-5x en throughput.</p>
+<p><strong>Cache de verificaciones.</strong> Si una afirmación aparece identica dos veces (pregunta reformulada, FAQ), cachea el <code>Verdict</code> por hash SHA-256 del texto normalizado. El ahorro de llamadas al verificador es igual al hit rate de esa cache, asi que depende de cuanto solapamiento tenga tu trafico.</p>
+<p><strong>Verificacion parcial.</strong> En vez de auditar TODAS las afirmaciones, muestrea aleatoriamente $k$ de $n$ y audita solo esas. Requiere que las $k$ pasen, pero ojo: con una sola afirmacion falsa entre las $n$, la dejas pasar con probabilidad $(n-k)/n$, asi que no la uses en dominios criticos. Útil cuando el costo domina.</p>
+<p><strong>Modelo NLI chico para latencia.</strong> Si tu presupuesto de latencia es &lt; 500 ms total, reemplaza el verificador LLM por un cross-encoder tipo <code>cross-encoder/nli-deberta-v3-base</code> y déjalo correr en CPU. Orden de magnitud esperado: decenas de ms por par (mide en tu hardware). Sacrificas algo de calibracion pero ganas bastante throughput.</p>
 <p><strong>Threshold por dominio.</strong> Mueve $\tau$ y $\rho$ según la criticidad. Para black-box warnings de farmacos $\tau = 0.95$, $\rho = 1.0$ (todas las afirmaciones tienen que estar soportadas). Para FAQs de tu web $\tau = 0.60$, $\rho = 0.70$. El mismo <code>HallucinationGuard</code> con distinta config, dos archivos de settings.</p>
 <h2>Conclusion</h2>
 <p>No existe en 2026 un LLM que se autocertifique sin mentir. Lo que existe es un pipeline donde el generador propone, el decomposer parte, el retriever trae evidencia fresca, y el verificador (un modelo distinto, con prompt estricto) firma o rechaza cada partida. La decisión final es una regla auditable: dos umbrales, una cobertura, una fidelidad. Cuando tu sistema cae bajo el umbral, devuelves abstención y registras para analisis posterior. Asi, en vez de rezar para que el modelo no alucine, tienes una cadena de custodia.</p>
-<p>Implementalo primero en tu caso más chiquito, calibra los umbrales contra 100 respuestas etiquetadas a mano, y luego escalalo. Lo que NO puedes hacer es saltar de "tenemos un chatbot" a "lo publicamos a pacientes sin auditor". Esa es la lección que casi le costó una multa al equipo que les conte al principio.</p>
+<p>Implementalo primero en tu caso más chiquito, calibra los umbrales contra 100 respuestas etiquetadas a mano, y luego escalalo. Lo que NO puedes hacer es saltar de "tenemos un chatbot" a "lo publicamos a pacientes sin auditor". Esa es la lección que casi le costó una demanda al equipo que les conte al principio.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-270365-apps-rl/">Anterior</a>

@@ -122,7 +122,7 @@ nav {
   </header>
 
   <article class="article-body">
-<h2>Introduccion: la factura que doyo</h2>
+<h2>Introduccion: la factura que duele</h2>
 <p>Hay un momento incomodo en toda operacion de inferencia LLM en produccion: el dia que el CFO te mira y pregunta "por que la factura de GPU se duplico?" y tu no tienes respuesta mejor que "es que el modelo es grande, parcero". Esa respuesta es tecnicamente cierta pero operacionalmente inutil. Cuando tienes al equipo de producto exigiendo latencia, al de finanzas exigiendo recortes y un SLA que cumplir, las tres palancas reales son caching, batching y cuantizacion. Las tres son matematica, no magia.</p>
 <p>La buena noticia: si entiendes por que la inferencia LLM es memory-bandwidth-bound, puedes predecir cuanto te va a ahorrar cada tecnica antes de gastar un peso. La mala: hay combinaciones que se cancelan entre si (prefix caching con prompts unicos no sirve) y hay optimizaciones que parecen geniales en un blog y destruyen calidad en produccion. Eso lo vamos a desarmar pieza por pieza.</p>
 <p>Este articulo asume que ya corriste un modelo open weights en GPU, que entiendes que es un token, y que no necesitas que te explique que es Redis. Lo que si vamos a hacer es poner numeros concretos sobre la mesa para que cuando llegues a la reunion de optimizacion de costos, vayas con ecuaciones y no con corazonadas.</p>
@@ -133,16 +133,16 @@ nav {
 <ol>
   <li><strong>Mostrador fragmentado</strong>: cada producto necesita un espacio contiguo en el mostrador. Si llega un pedido de 12 panes, el panadero no puede partir ese pedido en dos bandejas separadas. La mitad del mostrador queda inutilizable por culpa de un pedido grande. Eso es lo que pasa sin PagedAttention: cada request reserva <code>max_seq_len</code> tokens contiguos en GPU aunque solo use la mitad.</li>
 </ol>
-<ol>
+<ol start="2">
   <li><strong>Pedidos que se repiten</strong>: el 30% de los clientes pide lo mismo (calentado, panaderita, tinto). Si el panadero tiene ese pedido preempacado en una bolsa, lo entrega en 2 segundos sin tocar el horno. Eso es semantic caching con Redis.</li>
 </ol>
-<ol>
+<ol start="3">
   <li><strong>Horno medio vacio</strong>: cuando hay un solo cliente pidiendo un pedido grande, el horno esta al 5% de capacidad. Lo inteligente es juntar varios pedidos y hornearlos juntos. Eso es continuous batching.</li>
 </ol>
-<ol>
+<ol start="4">
   <li><strong>Receta simplificada en horas valle</strong>: a las 3 de la tarde, con tres clientes, el panadero usa una receta mas rapida (masa prehorneada) que sacrifica un poco de calidad pero gasta 60% menos gas. Eso es cuantizacion AWQ/GPTQ.</li>
 </ol>
-<ol>
+<ol start="5">
   <li><strong>Pedidos con preludio comun</strong>: tres clientes piden distinto pero todos empiezan con "panaderita, por favor". El panadero puede hornear las panaderitas juntas en una sola pasada, no tres veces. Eso es prefix caching en vLLM.</li>
 </ol>
 <p>Cuando entiendes esta panaderia, entiendes por que la inferencia LLM es un problema de gestion de recursos, no de "comprar mas GPUs".</p>
@@ -150,21 +150,21 @@ nav {
 <p>La inferencia autorregresiva esta limitada por <strong>ancho de banda de memoria</strong>, no por FLOPS. Para generar un solo token, la GPU tiene que leer todos los parametros del modelo mas la cache KV del request. El calculo:</p>
 $$T_{token} = \frac{N \cdot s_{param} + S_{KV}(s)}{B_{HBM}}$$
 <p>Donde $N$ es el numero de parametros (70B para Llama-3 70B), $s_{param}$ los bytes por parametro (2 para FP16, 1 para INT8, 0.5 para INT4), $S_{KV}(s)$ el tamano de la cache KV a longitud de secuencia $s$, y $B_{HBM}$ el ancho de banda efectivo (tipicamente 75-80% del peak).</p>
-<p>Para una H100 SXM5 con $B_{HBM} \approx 3.35$ TB/s y un Llama-3 70B en FP16:</p>
+<p>Para una H100 SXM5 con $B_{HBM} \approx 3.35$ TB/s y un Llama-3 70B en FP16 (hipotetico: 140 GB no caben en una sola H100, lo vemos mas abajo):</p>
 $$T_{token}^{min} = \frac{70 \cdot 10^{9} \cdot 2 \text{ bytes}}{3.35 \cdot 10^{12} \text{ B/s}} \approx 41.8 \text{ ms/token}$$
-<p>Eso te da un <strong>techo teorico de 24 tokens/s por GPU</strong>, sin batching. Con INT4 (35 GB), ese techo sube a ~83 tokens/s. Sin tocar el modelo, solo cambiando la representacion numerica, <strong>multiplicas el throughput por 3.5</strong>. Esa es la promesa de la cuantizacion.</p>
-<p>Ahora el tamano de la cache KV para una secuencia de $s$ tokens con $L$ capas, $h_{kv}$ cabezas KV (GQA en Llama-3: 8), dimension de cabeza $d_h$:</p>
-$$S_{KV}(s) = 2 \cdot L \cdot h_{kv} \cdot d_h \cdot s \cdot s_{param}$$
+<p>Eso te da un <strong>techo teorico de 24 tokens/s por GPU</strong>, sin batching. Con INT4 (35 GB), ese techo sube a ~96 tokens/s ($35 \cdot 10^9 / 3.35 \cdot 10^{12} \approx 10.4$ ms/token). Sin tocar el modelo, solo cambiando la representacion numerica, el techo teorico se <strong>multiplica por 4</strong>; en la practica ganas menos (overhead de dequantizacion, cache KV, kernels), por eso la tabla de abajo habla de 2.5-3.5x. Esa es la promesa de la cuantizacion.</p>
+<p>Ahora el tamano de la cache KV para una secuencia de $s$ tokens con $L$ capas, $h_{kv}$ cabezas KV (GQA en Llama-3: 8), dimension de cabeza $d_h$ y $s_{kv}$ bytes por elemento de la cache (2 en FP16, 1 en FP8):</p>
+$$S_{KV}(s) = 2 \cdot L \cdot h_{kv} \cdot d_h \cdot s \cdot s_{kv}$$
 <p>Para Llama-3 70B ($L=80$, $h_{kv}=8$, $d_h=128$, FP16) a $s=4096$:</p>
 $$S_{KV}(4096) = 2 \cdot 80 \cdot 8 \cdot 128 \cdot 4096 \cdot 2 = 1.34 \text{ GB por request}$$
 <p>En una H100 de 80 GB con el modelo en INT4 (35 GB), te quedan 45 GB para cache KV. A 4K de contexto:</p>
 $$N_{req}^{max} = \frac{45 \text{ GB}}{1.34 \text{ GB}} \approx 33 \text{ requests concurrentes}$$
-<p>Sin cuantizacion no puedes ni cargar el modelo completo de 70B (140 GB > 80 GB). <strong>La cuantizacion no es opcional, es el habilitador</strong>.</p>
+<p>Sin cuantizacion no cabe el modelo de 70B en una sola H100 (140 GB > 80 GB; con tensor parallel en 2 o mas GPUs si cabe, pero pagas otra GPU). <strong>Para correrlo en una sola GPU la cuantizacion no es opcional, es el habilitador</strong>.</p>
 <p>El costo por request se descompone asi:</p>
-$$C_{req} = (n_{in} + n_{out}) \cdot p_{token} + \mathbb{1}_{miss} \cdot C_{LLM}$$
+$$C_{req} = (n_{in} + n_{out}) \cdot p_{token}$$
 <p>Con cache semantico con hit-rate $h$:</p>
 $$C_{avg} = (1 - h) \cdot C_{req} + h \cdot C_{cache}$$
-<p>Si $p_{token} = \$0.002/1k$ (precio de GPT-4-class) y el hit del cache te ahorra la llamada completa, pasar de $h=0$ a $h=0.4$ recorta 40% del costo de inferencia sin tocar el modelo.</p>
+<p>Si $p_{token} = \$0.002/1k$ (valor ilustrativo: usa el precio real de tu proveedor o tu costo por token propio) y el hit del cache te ahorra la llamada completa con $C_{cache} \approx 0$, pasar de $h=0$ a $h=0.4$ recorta cerca de 40% del costo de inferencia sin tocar el modelo.</p>
 <h2>2. Mecanismo interno: PagedAttention y continuous batching</h2>
 <p>vLLM introduce dos ideas que cambiaron el juego en inferencia open source: <strong>PagedAttention</strong> (gestion de memoria no contigua para KV cache) y <strong>continuous batching</strong> (los requests entran y salen del batch dinamicamente).</p>
 <pre><code class="language-text">        Sin PagedAttention (estatico)
@@ -183,12 +183,13 @@ Req B:  [B7][B12][B9]                &lt;- comparte B7, B12 con A
 Block table por request:
 A -&gt; [7, 12, 3, 22, ..., 45]
 B -&gt; [7, 12, 9]</code></pre>
-<p>El <strong>prefix caching</strong> es la killer feature para casos como RAG con system prompts largos: si tu system prompt ocupa 800 tokens y todos los requests lo comparten, ese prefijo se calcula una sola vez por bloque. En produccion con system prompts de 2K tokens y 100 requests/min, puedes ver 35-50% de ahorro en TTFT (time-to-first-token).</p>
-<p>El <strong>continuous batching</strong> elimina el "padding wait": en static batching, un request de 50 tokens te obliga a esperar a que el de 2000 tokens termine antes de procesar el siguiente lote. En continuous batching, cuando un request termina, su slot se libera inmediatamente y entra el siguiente. La mejora de throughput en cargas reales suele ser 2-4x sobre static batching, sin costo extra.</p>
+<p>El <strong>prefix caching</strong> es la killer feature para casos como RAG con system prompts largos: si tu system prompt ocupa 800 tokens y todos los requests lo comparten, ese prefijo se calcula una sola vez por bloque. En produccion con system prompts de 2K tokens y mucho trafico, el ahorro en TTFT (time-to-first-token) es apreciable y crece con la fraccion de prompt compartido (medilo en tu carga).</p>
+<p>El <strong>continuous batching</strong> elimina el "padding wait": en static batching, un request de 50 tokens te obliga a esperar a que el de 2000 tokens termine antes de procesar el siguiente lote. En continuous batching, cuando un request termina, su slot se libera inmediatamente y entra el siguiente. La mejora de throughput suele ser de varias veces sobre static batching (el paper de vLLM reporta 2-4x frente a otros motores, sumando PagedAttention), sin costo extra.</p>
 <h2>3. Uso directo: levantar vLLM y probarlo</h2>
 <p>El path mas corto para validar todo esto en una sola GPU A100 o H100:</p>
-<pre><code class="language-bash">pip install vllm
-vllm serve meta-llama/Meta-Llama-3-8B-Instruct \
+<pre><code class="language-bash"># --quantization awq NO cuantiza al vuelo: necesita un checkpoint ya cuantizado a AWQ
+pip install vllm
+vllm serve casperhansen/llama-3-8b-instruct-awq \
     --quantization awq \
     --dtype float16 \
     --max-model-len 8192 \
@@ -200,7 +201,7 @@ vllm serve meta-llama/Meta-Llama-3-8B-Instruct \
 <pre><code class="language-bash">curl http://localhost:8000/v1/chat/completions \
     -H "Content-Type: application/json" \
     -d '{
-        "model": "meta-llama/Meta-Llama-3-8B-Instruct",
+        "model": "casperhansen/llama-3-8b-instruct-awq",
         "messages": [
             {"role": "system", "content": "Sos un asistente conciso."},
             {"role": "user", "content": "Explicame PagedAttention en 3 lineas"}
@@ -210,7 +211,7 @@ vllm serve meta-llama/Meta-Llama-3-8B-Instruct \
 <p>Eso te da un servidor OpenAI-compatible. Pero <strong>para produccion necesitas mas</strong>.</p>
 <h2>4. Setup production-ready</h2>
 <h3>4.1 Tipos de cuantizacion: cuando usar cada uno</h3>
-<p>No toda cuantizacion es igual. Esta es la matriz de decision real:</p>
+<p>No toda cuantizacion es igual. Esta es la matriz de decision (los rangos son orientativos, de orden de magnitud: cambian por modelo, GPU y carga; medilos con tu modelo):</p>
 <table>
 <thead>
 <tr>
@@ -261,19 +262,19 @@ vllm serve meta-llama/Meta-Llama-3-8B-Instruct \
   <td>BitsAndBytes</td>
   <td>4/8</td>
   <td>3-5%</td>
-  <td>1.8-2.2x</td>
+  <td>~1x (a veces menos)</td>
   <td>Solo prototipado, no produccion</td>
 </tr>
 </tbody>
 </table>
-<p><strong>Reglas duras</strong>: FP8 si tienes H100 y el modelo esta soportado en vLLM (Llama-3, Mistral, Qwen2); cero overhead de dequantizacion. AWQ si el modelo no tiene FP8 oficial o estas en A100/L40S. SmoothQuant para INT8 cuando necesitas preservar calidad cerca del baseline. BitsAndBytes solo para notebooks; en servidor te come 15-20% del throughput por la dequantizacion on-the-fly.</p>
+<p><strong>Reglas duras</strong>: FP8 si tienes H100 y el modelo esta soportado en vLLM (Llama-3, Mistral, Qwen2); overhead minimo de dequantizacion. AWQ si el modelo no tiene FP8 oficial o estas en A100/L40S. SmoothQuant para INT8 cuando necesitas preservar calidad cerca del baseline. BitsAndBytes solo para notebooks; en servidor te come 15-20% del throughput por la dequantizacion on-the-fly.</p>
 <h3>4.2 El motor: configurar vLLM con todos los switches prendidos</h3>
 <pre><code class="language-python"># config_vllm.py
-from vllm import LLM, SamplingParams
-from vllm.engine.arg_utils import EngineArgs
+from vllm import LLM
 
-engine_args = EngineArgs(
-    model="meta-llama/Meta-Llama-3-70B-Instruct",
+# Checkpoint ya cuantizado a AWQ; LLM(...) recibe los argumentos del motor directamente
+llm = LLM(
+    model="casperhansen/llama-3-70b-instruct-awq",
     quantization="awq",
     dtype="float16",
     kv_cache_dtype="fp8",
@@ -286,12 +287,10 @@ engine_args = EngineArgs(
     enforce_eager=False,
     swap_space=4,
     block_size=16,
-)
-
-llm = LLM(engine_args=engine_args)</code></pre>
+)</code></pre>
 <p>Pilas con esto: <code>max_num_seqs</code> limita requests concurrentes, <code>max_num_batched_tokens</code> limita tokens totales por iteracion. En cargas con prompts cortos y respuestas largas, sube <code>max_num_seqs</code>. En RAG con prompts de 4K tokens, bajalo y sube <code>max_num_batched_tokens</code>.</p>
 <h3>4.3 Utilidades: el cache semantico que si funciona</h3>
-<p>Un cache "tonto" por hash exacto del prompt te salva un 10-15%. Un <strong>cache semantico</strong> con embeddings te salva un 30-50% en chatbots de atencion al cliente donde la gente pregunta lo mismo con 50 variantes distintas.</p>
+<p>Un cache "tonto" por hash exacto del prompt solo atrapa los duplicados literales. Un <strong>cache semantico</strong> con embeddings atrapa tambien las parafrasis, y rinde mucho mas en chatbots de atencion al cliente donde la gente pregunta lo mismo con 50 variantes distintas (cuanto mas, depende de cuanto se repita tu trafico).</p>
 <pre><code class="language-python"># semantic_cache.py
 import hashlib
 import numpy as np
@@ -306,7 +305,7 @@ class SemanticCache:
     def __init__(
         self,
         redis_url: str = "redis://localhost:6379",
-        embedding_model: str = "BAAI/bge-small-en-v1.5",
+        embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",  # multilingue: tus queries estan en espanol
         threshold: float = 0.92,
         ttl_seconds: int = 3600,
     ) -&gt; None:
@@ -384,7 +383,7 @@ from semantic_cache import SemanticCache
 
 app = FastAPI()
 llm = LLM(
-    model="meta-llama/Meta-Llama-3-8B-Instruct",
+    model="casperhansen/llama-3-8b-instruct-awq",
     quantization="awq",
     gpu_memory_utilization=0.92,
     enable_prefix_caching=True,
@@ -416,23 +415,23 @@ def chat(req: ChatRequest) -&gt; dict:
         "cached": False,
         "tokens": len(outputs[0].outputs[0].token_ids),
     }</code></pre>
-<p>En cargas reales con distribucion mixta de trafico (30% duplicados exactos, 40% parafrasis, 30% unicos), el cache semantico captura tipicamente 40-50% de los requests, con reducciones de factura GPU de 35-45% sin sacrificar latencia p99. <strong>Esos son los numeros que el CFO entiende</strong>.</p>
+<p>Escenario ilustrativo (no es una medicion): con trafico mixto de 30% duplicados exactos, 40% parafrasis y 30% unicos, un hit rate de 40-50% recorta la factura de GPU en una proporcion parecida, porque un hit casi no consume GPU (el costo del embedding y de Redis es marginal). Tu hit rate real depende de cuanto se repita tu trafico: medilo. <strong>Esos son los numeros que el CFO entiende</strong>.</p>
 <h2>6. Debugging: las trampas que te van a doler</h2>
 <p><strong>Trap #1: prefix caching con system prompts dinamicos.</strong> Si tu system prompt incluye un timestamp (<code>"Hoy es {fecha}"</code>), el prefix cache nunca hit porque el prefijo cambia. Solucion: separa el prefijo estable del dinamico en la request.</p>
 <p><strong>Trap #2: cuantizacion 4-bit destruye JSON generation.</strong> INT4 AWQ es excelente para prosa, mediocre para outputs estructurados con schemas estrictos. Si tu caso es extraccion de entidades o tool calling con JSON exacto, prueba INT8 (SmoothQuant) o AWQ con calibration agresiva. Mide con <code>json_schema_valid_rate</code>, no solo con perplexity.</p>
 <p><strong>Trap #3: el cache semantico envenena respuestas.</strong> Si dos prompts similares pero semanticamente distintos (ej. "Como cancelo?" vs "Como no cancelo?") caen con <code>threshold=0.85</code>, respondes lo contrario. En dominios sensibles (medico, legal, financiero) necesitas thresholds mayores a 0.95 o un modelo de NLI encima que valide.</p>
-<p><strong>Trap #4: <code>max_num_seqs</code> muy alto mata la latencia p99.</strong> Subir concurrent requests mejora throughput agregado pero degrada p99. El sweet spot en H100 80GB con Llama-3 8B AWQ es 64-128 concurrent. Pasarte de 256 y ves TTFT subir de 80ms a 800ms.</p>
+<p><strong>Trap #4: <code>max_num_seqs</code> muy alto mata la latencia p99.</strong> Subir concurrent requests mejora throughput agregado pero degrada p99. El punto dulce depende de tu GPU, tu modelo y tu carga (con un 8B AWQ en una H100 80GB suele estar en el orden de cientos de secuencias concurrentes como maximo): busca el codo en tu curva de TTFT/p99 contra concurrencia en vez de copiar un numero.</p>
 <p><strong>Trap #5: <code>enable_prefix_caching=True</code> con prompts unicos por request.</strong> Si cada prompt es distinto (RAG con chunks variables), prefix caching te come memoria sin darte hits. Desactivalo en esos casos.</p>
 <h2>7. Optimizaciones adicionales que si valen la pena</h2>
-<p><strong>Speculative decoding</strong>: usar un modelo draft pequeno (1B) para proponer tokens que el modelo grande valida en paralelo. 2-3x speedup en generacion sin perdida de calidad. vLLM lo soporta nativamente con <code>--speculative-model</code>.</p>
-<p><strong>Prompt compression</strong>: LLMLingua-2 puede recortar 30-50% de tokens del prompt preservando 95% de la informacion. En RAG con 10K tokens de contexto, eso te baja la latencia de prompt processing dramaticamente.</p>
-<p><strong>Model cascading</strong>: enrutar requests simples a un modelo chico (Llama-3 8B) y solo mandar los difficiles al grande (70B). Un clasificador de "dificultad" al frente te puede ahorrar 60% del costo.</p>
-<p><strong>KV cache quantization (FP8)</strong>: en H100, comprimir la cache KV a FP8 te duplica la cantidad de concurrent requests sin perder calidad perceptible. Es literalmente gratis en performance, solo memoria.</p>
-<p><strong>Observabilidad minima viable</strong>: sin <code>vllm:gpu_cache_usage_perc</code>, <code>vllm:num_preemptions</code>, <code>vllm:request_success_total</code>, y alertas en <code>cache_hit_rate</code>, estas volando a ciegas.</p>
+<p><strong>Speculative decoding</strong>: usar un modelo draft pequeno (1B) para proponer tokens que el modelo grande valida en paralelo. Puede dar speedups del orden de 2-3x segun la tasa de aceptacion de tokens, sin cambiar la distribucion de salida. vLLM lo soporta nativamente (hoy via <code>--speculative-config</code>; versiones viejas usaban <code>--speculative-model</code>).</p>
+<p><strong>Prompt compression</strong>: LLMLingua-2 reporta compresion de 2x a 5x del prompt segun sus autores, con una perdida de calidad que tienes que medir en tu tarea. En RAG con 10K tokens de contexto, eso te baja la latencia de prompt processing dramaticamente.</p>
+<p><strong>Model cascading</strong>: enrutar requests simples a un modelo chico (Llama-3 8B) y solo mandar los difficiles al grande (70B). Un clasificador de "dificultad" al frente puede ahorrarte una parte grande del costo (depende de que fraccion de tu trafico es facil).</p>
+<p><strong>KV cache quantization (FP8)</strong>: en H100, comprimir la cache KV a FP8 te duplica en teoria la cantidad de concurrent requests (la cache pesa la mitad), con una perdida de calidad que suele ser pequena pero que debes validar en tu tarea.</p>
+<p><strong>Observabilidad minima viable</strong>: sin <code>vllm:gpu_cache_usage_perc</code>, <code>vllm:num_preemptions_total</code>, <code>vllm:request_success_total</code>, y alertas en <code>cache_hit_rate</code>, estas volando a ciegas.</p>
 <h2>Conclusion</h2>
-<p>Cost optimization LLM no es "comprar mas GPUs baratas". Es ingenieria de sistemas: tres palancas matematicas que se componen. <strong>Cuantizacion</strong> te da el habilitador (cabe el modelo). <strong>Continuous batching + PagedAttention</strong> te da el multiplicador de throughput (2-4x sin costo extra). <strong>Caching semantico</strong> te recorta la factura por hit rate (hasta 50%). Combinadas correctamente, en un 70B AWQ con cache hit rate de 40%, puedes ver <strong>5-7x reduccion de costo por token generado</strong> versus el baseline FP16 sin caching.</p>
+<p>Cost optimization LLM no es "comprar mas GPUs baratas". Es ingenieria de sistemas: tres palancas matematicas que se componen. <strong>Cuantizacion</strong> te da el habilitador (cabe el modelo). <strong>Continuous batching + PagedAttention</strong> te da el multiplicador de throughput (varias veces, sin costo extra). <strong>Caching semantico</strong> te recorta la factura por hit rate. Los factores se multiplican: como escenario ilustrativo, 3x por cuantizacion (el punto medio de la tabla) por $1/(1-0.4) \approx 1.67$ de un hit rate de 40% da cerca de <strong>5x de reduccion de costo por token generado</strong> versus el baseline FP16 sin caching, si los factores realmente se componen en tu carga (medilo).</p>
 <p>El orden importa: primero cuantizacion (sin esto no cargas el modelo), despues batching (gratis con vLLM), despues caching (cuando ya tienes trafico para justificar el embedding service). No al reves. Y siempre, siempre, mide con tus datos, no con benchmarks de Twitter.</p>
-<p>Manana seguimos con serving multi-region y failover entre proveedores. Ese tiene mas trampa de la que parece.</p>
+<p>Manana seguimos con Self-Hosted LLM vs API: cuando conviene tu propia imprenta y cuando la editorial grande. Ese tiene mas trampa de la que parece.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-279365-neural-odes/">Anterior</a>

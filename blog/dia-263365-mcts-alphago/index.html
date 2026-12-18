@@ -139,7 +139,7 @@ nav {
 <h3>1.2 La matematica formal</h3>
 <p>Sea $X$ la peticion del usuario en lenguaje natural, $T = \{t_1, t_2, \ldots, t_n\}$ el catalogo de herramientas disponibles, y $\theta$ los parametros del modelo. La probabilidad de que el modelo invoque la herramienta $t_i$ dado el input es la salida de un softmax sobre un scoring interno que el LLM produce sobre cada token de la decision:</p>
 $$P(t_i \mid x, \theta) = \frac{\exp\bigl(s_\theta(x, t_i)\bigr)}{\sum_{j=1}^{n} \exp\bigl(s_\theta(x, t_j)\bigr)}$$
-<p>Aqui $s_\theta(x, t_i)$ es el logit que el modelo asigna al token/decision correspondiente a invocar $t_i$. Como es un softmax, las probabilidades suman 1 sobre todas las herramientas y la opcion de "no invocar ninguna" (que en OpenAI se representa emitiendo contenido textual sin <code>tool_calls</code>).</p>
+<p>Aqui $s_\theta(x, t_i)$ es el logit que el modelo asigna al token/decision correspondiente a invocar $t_i$. Es un modelo simplificado (el LLM real decide generando tokens uno a uno): si incluyes en el softmax la opcion de "no invocar ninguna" (que en OpenAI se representa emitiendo contenido textual sin <code>tool_calls</code>), las probabilidades suman 1 sobre todas las opciones.</p>
 <p>La validacion posterior es un predicado booleano sobre los argumentos $a$ emitidos contra el schema $S$ de la herramienta elegida:</p>
 $$\text{valid}(a, S) \iff \forall c \in \text{constraints}(S) : c(a) = \text{true}$$
 <p>En la practica, $\text{constraints}(S)$ incluye chequeos de tipo (<code>a.amount</code> es <code>number</code>), de rango (<code>a.amount <= 100000</code>), de presencia (<code>a.symbol</code> obligatorio) y de formato (<code>a.email</code> matchea regex RFC 5322). Si el predicado falla, <strong>el orquestador no debe ejecutar</strong>: devuelve el error al modelo y le pide que reintente.</p>
@@ -147,10 +147,10 @@ $$\text{valid}(a, S) \iff \forall c \in \text{constraints}(S) : c(a) = \text{tru
 $$H_{\text{tool}} = \frac{\#\{\text{tool\_calls emitidos con name} \notin T\}}{\#\{\text{total tool\_calls emitidos}\}}$$
 <p>Y la <strong>tasa de validacion fallida</strong>:</p>
 $$V_{\text{fail}} = \frac{\#\{\text{args emitidos con } \lnot \text{valid}(a, S)\}}{\#\{\text{total tool\_calls emitidos}\}}$$
-<p>En sistemas sanos, $H_{\text{tool}}$ debe ser 0 (porque tu enrutador rechaza nombres que no conoce) y $V_{\text{fail}}$ debe estar por debajo del 5%. Si $V_{\text{fail}}$ esta por encima del 20%, tu esquema esta mal disenado: las descripciones son ambiguas o faltan restricciones.</p>
+<p>En sistemas sanos, $H_{\text{tool}}$ debe ser casi 0 (y cuando no lo es, tu enrutador rechaza esos nombres antes de ejecutar nada) y $V_{\text{fail}}$ debe estar por debajo del 5%. Si $V_{\text{fail}}$ esta por encima del 20%, tu esquema esta mal disenado: las descripciones son ambiguas o faltan restricciones.</p>
 <p>El <strong>costo esperado</strong> de una peticion con $k$ reintentos maximos y probabilidad de exito por intento $p$ es:</p>
-$$E[\text{cost}] = c_{\text{llm}} \sum_{i=1}^{k} (1 - p)^{i-1} \cdot \bigl(1 + (1-p)\bigr)$$
-<p>donde $c_{\text{llm}}$ es el costo del round-trip al LLM y el factor $(1-p)^{i-1}$ es la probabilidad de llegar al intento $i$. Esto te sirve para dimensionar budgets: si $p = 0.7$ y $k = 3$, estas pagando en promedio 2.3 llamadas por peticion. Si el costo del LLM es alto, <strong>subir $p$ mejora el sistema mas que bajar $k$</strong>.</p>
+$$E[\text{cost}] = c_{\text{llm}} \sum_{i=1}^{k} (1 - p)^{i-1} = c_{\text{llm}} \cdot \frac{1 - (1-p)^k}{p}$$
+<p>donde $c_{\text{llm}}$ es el costo del round-trip al LLM y el factor $(1-p)^{i-1}$ es la probabilidad de llegar al intento $i$. Esto te sirve para dimensionar budgets: si $p = 0.7$ y $k = 3$, estas pagando en promedio $1 + 0.3 + 0.09 = 1.39$ llamadas por peticion. Si el costo del LLM es alto, <strong>subir $p$ mejora el sistema mas que bajar $k$</strong>.</p>
 <h2>2. Como OpenAI Function Calling y Anthropic Tool Use resuelven esto</h2>
 <p>El flujo interno en ambos proveedores es identico en estructura, diferente en detalles de la API:</p>
 <ol>
@@ -183,7 +183,7 @@ $$E[\text{cost}] = c_{\text{llm}} \sum_{i=1}^{k} (1 - p)^{i-1} \cdot \bigl(1 + (
             "properties": {
                 "from_account": {"type": "string", "pattern": "^ACC-[0-9]{6}$"},
                 "to_account":   {"type": "string", "pattern": "^ACC-[0-9]{6}$"},
-                "amount_cents": {"type": "number", "minimum": 1, "maximum": 100000000}
+                "amount_cents": {"type": "integer", "minimum": 1, "maximum": 100000000}
             },
             "required": ["from_account", "to_account", "amount_cents"],
             "additionalProperties": False
@@ -228,7 +228,7 @@ async def openai_call(user_msg: str) -&gt; dict:
 
 async def anthropic_call(user_msg: str) -&gt; dict:
     resp = await ANTHROPIC.messages.create(
-        model="claude-3-5-sonnet-latest",
+        model="claude-sonnet-4-5",
         max_tokens=1024,
         tools=[{
             "name": "get_weather",
@@ -371,8 +371,9 @@ class ToolRouter:
 
     @staticmethod
     def _validate(args: dict, schema: dict) -&gt; bool:
-        """Validacion minima contra JSON Schema Draft 7.
-        En prod usa jsonschema o pydantic para cobertura completa."""
+        """Validacion minima: tipos, requeridos y additionalProperties.
+        NO evalua pattern, minimum ni maximum: en prod usa jsonschema o
+        pydantic para cobertura completa (ver seccion 7.2)."""
         if schema.get("type") != "object":
             return False
         required = schema.get("required", [])
@@ -387,10 +388,15 @@ class ToolRouter:
             if k not in props:
                 continue
             spec = props[k]
-            if spec.get("type") == "number" and not isinstance(v, (int, float)):
+            # bool es subclase de int en Python: hay que excluirlo a mano
+            if spec.get("type") == "number" and (
+                isinstance(v, bool) or not isinstance(v, (int, float))
+            ):
                 return False
-            if spec.get("type") == "integer" and isinstance(v, bool):
-                return False  # bool es subclase de int en Python
+            if spec.get("type") == "integer" and (
+                isinstance(v, bool) or not isinstance(v, int)
+            ):
+                return False
             if spec.get("type") == "string" and not isinstance(v, str):
                 return False
         return True
@@ -487,7 +493,7 @@ def safe_eval(expr: str) -&gt; float:
     return _eval(tree.body)
 
 def _eval(node):
-    if isinstance(node, ast.Num): return node.n
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool): return node.value
     if isinstance(node, ast.BinOp): return BIN_OPS[type(node.op)](_eval(node.left), _eval(node.right))
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub): return -_eval(node.operand)
     raise ValueError(f"nodo no permitido: {type(node).__name__}")
@@ -530,7 +536,7 @@ async def handle_tool_calls(model_response) -&gt; list:
 </ol>
 <h3>Problema 2: Argumentos mal tipados que revientan la funcion</h3>
 <p><strong>Sintoma</strong>: <code>query_db(table=123, limit="diez")</code> rompe tu <code>psycopg2</code> con <code>TypeError</code>.</p>
-<p><strong>Deteccion numerica</strong>: <code>validation_fail_rate > 0.05</code>. Ojo, <strong>un</strong> modelo bien afinado tiene ~2-5% de errores crudos; arriba de eso es problema del schema, no del modelo.</p>
+<p><strong>Deteccion numerica</strong>: <code>validation_fail_rate > 0.05</code>. Ojo: en un modelo bien afinado esperas pocos puntos porcentuales de errores crudos (mide el numero real en tus logs); muy por encima de eso es problema del schema, no del modelo.</p>
 <p><strong>Por que pasa</strong>: el modelo emite <code>arguments</code> como JSON string, y tu parser es laxo. O el schema permite <code>string</code> cuando deberia ser <code>number</code>.</p>
 <p><strong>Soluciones</strong>:</p>
 <ol>
@@ -549,7 +555,7 @@ tool_result_msg = {
         "hint": "Corrige los tipos y campos requeridos antes de reintentar."
     })
 }</code></pre>
-<p>El 80% de las veces el modelo corrige solo en el siguiente turno. Esto baja $V_{\text{fail}}$ acumulado y reduce la carga sobre tu backend.</p>
+<p>Con feedback claro, el modelo suele corregir solo en el siguiente turno (mide esa tasa en tus logs). Esto baja $V_{\text{fail}}$ acumulado y reduce la carga sobre tu backend.</p>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>7.1 Tool pruning contextual</h3>
 <p>Pasar 50 herramientas en <code>tools</code> cuesta tokens en el prompt y degrada la calidad de seleccion (mas softmax sobre mas logits = mas confusion). La optimizacion concreta es: dado el embedding de la consulta del usuario, pasar solo el top-$k$ por similitud coseno.</p>
@@ -564,18 +570,18 @@ class TransferSchema(BaseModel):
     to_account:   str = Field(pattern=r"^ACC-\d{6}$")
     amount_cents: int = Field(ge=1, le=100_000_000)
 
-async def transfer_funds_handler(**raw: dict) -&gt; dict:
+async def transfer_funds_handler(**raw) -&gt; dict:
     args = TransferSchema(**raw)  # levanta ValidationError si algo falla
     # ... ejecutar logica ...</code></pre>
-<p><strong>Trade-off</strong>: el doble parseo (Pydantic + JSON Schema) suma ~50us por llamada. En sistemas con miles de RPS eso suma. Pero el beneficio de consistencia es brutal: el dia que cambias el regex, lo cambias en un solo lado.</p>
+<p><strong>Trade-off</strong>: el doble parseo (Pydantic + JSON Schema) suma un costo del orden de microsegundos a decenas de microsegundos por llamada (midelo en tu entorno). En sistemas con miles de RPS eso suma. Pero el beneficio de consistencia es brutal: el dia que cambias el regex, lo cambias en un solo lado.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Resumen operativo, en bullets que puedas checkear el lunes en el standup:</p>
 <ul>
-  <li><strong>Whitelist dura de herramientas</strong>: nada se ejecuta sin pasar por <code>ToolRouter.dispatch</code>, que rechaza todo <code>name</code> no registrado. Esto cierra $H_{\text{tool}}$ a 0 por construccion.</li>
+  <li><strong>Whitelist dura de herramientas</strong>: nada se ejecuta sin pasar por <code>ToolRouter.dispatch</code>, que rechaza todo <code>name</code> no registrado. Esto garantiza por construccion que ninguna herramienta alucinada se ejecute (el modelo aun puede emitirla, y por eso mides $H_{\text{tool}}$).</li>
   <li><strong>Validacion explicita, no implicita</strong>: usa Pydantic o JSON Schema. El "ya lo valida Python cuando lo uso" es la frase que pronuncia alguien que va a perder un fin de semana.</li>
   <li><strong>Timeout por herramienta</strong>: cada handler tiene <code>timeout_s</code> corto (3-10s). Un LLM en produccion no puede esperar 60s mientras tu SQL query hace full table scan.</li>
   <li><strong>Retry con backoff exponencial</strong>: pero con limite duro (<code>max_retries</code>). El $E[\text{cost}]$ se te dispara si no pones tapa.</li>
-  <li><strong>Metricas: $H_{\text{tool}}$, $V_{\text{fail}}$, latencias p50/p95</strong>: estas tres senales te avisan 24 horas antes de que explote algo.</li>
+  <li><strong>Metricas: $H_{\text{tool}}$, $V_{\text{fail}}$, latencias p50/p95</strong>: estas tres senales te avisan antes de que explote algo.</li>
 </ul>
 <p>Mini-checklist de despliegue:</p>
 <pre><code class="language-text">[ ] Catalogo de herramientas revisado por humano senior
@@ -586,7 +592,7 @@ async def transfer_funds_handler(**raw: dict) -&gt; dict:
 [ ] Logs estructurados con tool_call_id trazable
 [ ] Metricas exportadas a Prometheus o equivalente
 [ ] Test de inyeccion: el usuario intenta ejecutar /path/o ; rm / via tool call</code></pre>
-<p>Ultimo: si tu sistema de Function Calling en produccion no tiene los nombres de herramientas en espanol concreto (<code>get_weather_bogota</code> mejor que <code>get_weather_at_location</code>), todavia estas en fase de prototipo. El "al toque" en que un LLM desambigua correcto depende brutalmente de cuanta senal semantica le diste en el nombre y la descripcion. Despegate de la docu generica y diseña tu catalogo como si fuera una API publica: porque lo es, solo que el consumidor es un loro estadistico en vez de otro desarrollador.</p>
+<p>Ultimo: si tu sistema de Function Calling en produccion no tiene nombres de herramientas concretos y sin ambiguedad (<code>get_weather_bogota</code> mejor que <code>get_weather_at_location</code>), todavia estas en fase de prototipo. El "al toque" en que un LLM desambigua correcto depende brutalmente de cuanta senal semantica le diste en el nombre y la descripcion. Despegate de la docu generica y diseña tu catalogo como si fuera una API publica: porque lo es, solo que el consumidor es un loro estadistico en vez de otro desarrollador.</p>
 <p>A arremangarse. ⚠️</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">

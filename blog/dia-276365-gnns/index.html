@@ -124,16 +124,16 @@ nav {
   <article class="article-body">
 <h2>Introduccion: La hemeroteca donde tu RAG se cae a pedazos</h2>
 <p>Si tu pipeline de retrieval devuelve los top-10 de una coleccion de 80 millones de vectores en menos de 100 ms, no es porque tu embedding sea magico. Es porque elegiste el indice correcto y lo configuraste con criterio. Si devolvio basura, tambien fue por el indice. Y si se cayo en produccion el viernes a las 6 pm cuando el trafico se triplico, casi siempre fue por el mismo motivo: alguien asume ANN = magia y nunca midio recall contra brute force.</p>
-<p>Parce, el problema con el vector search es que todo el mundo cree que el embedding model es el rey. Error. En produccion, el embedding model aporta tal vez el 20 % del rendimiento final. El otro 80 % lo gobiernan tres cosas: la eleccion del indice aproximado (ANN), el tipo de distancia, y como lo configuraste. Un HNSW mal tuneado puede ser 10x mas lento que uno bien tuneado. Un IVF con <code>nprobe</code> mal elegido devuelve recall del 60 % y tu LLM alucina en silencio. Un FAISS sin cuantizacion se te dispara el consumo de RAM apenas superas los 30 millones de vectores y no hay fiesta.</p>
+<p>Parce, el problema con el vector search es que todo el mundo cree que el embedding model es el rey. Error. En produccion, el embedding model aporta tal vez el 20 % del rendimiento final (cifra ilustrativa, no medida). El resto lo gobiernan tres cosas: la eleccion del indice aproximado (ANN), el tipo de distancia, y como lo configuraste. Un HNSW mal tuneado puede ser 10x mas lento que uno bien tuneado. Un IVF con <code>nprobe</code> mal elegido devuelve recall del 60 % y tu LLM alucina en silencio. Un FAISS sin cuantizacion se te dispara el consumo de RAM apenas superas los 30 millones de vectores y no hay fiesta.</p>
 <p>En este articulo te voy a mostrar la matematica real, los numeros de benchmark que importan, y como elegir entre FAISS, Pinecone y Qdrant sin venderte humo. Sin codigo pseudo, sin "depende", sin tutorial generico de Medium. Produccion real, con cicatrices incluidas.</p>
 <h2>1. Vector Search como problema formal</h2>
 <h3>1.1 La analogia cotidiana: la hemeroteca nacional</h3>
-<p>Imaginate que trabajas como investigador en la Hemeroteca Nacional. Hay 50 millones de paginas de periodicos archivadas entre 1900 y 2024. Un usuario te pide: "encontreme todos los articulos donde se mencione el terremoto del Quindeo de 1999".</p>
+<p>Imaginate que trabajas como investigador en la Hemeroteca Nacional. Hay 50 millones de paginas de periodicos archivadas entre 1900 y 2024. Un usuario te pide: "encontreme todos los articulos donde se mencione el terremoto del Quindio de 1999".</p>
 <p>Opcion 1, fuerza bruta: leer las 50 millones de paginas una por una. Imposible.</p>
 <p>Opcion 2, indice por fecha: vas directo a la seccion de 1999, reduces a 365 ediciones. Luego lees cada una. Ya es viable, pero lento.</p>
 <p>Opcion 3, indice por seccion y fecha: vas a la seccion "Sucesos / Desastres" del ano 1999. Encuentras en minutos.</p>
-<p>Opcion 4, indice por palabra clave con catalogos cruzados: el sistema ya sabe que "terremoto", "Quindeo", "1999", "sismo" co-ocurren en los mismos articulos. Vas directo al subconjunto correcto, en segundos.</p>
-<p>El vector search hace exactamente esto. La fuerza bruta es $O(N \cdot d)$ donde $N$ es el numero de vectores y $d$ la dimensionalidad. Con $N = 10^8$ y $d = 1536$ estas mirando operaciones del orden de $10^{11}$ comparaciones por query. A 1 TFLOPS con instrucciones SIMD te sale cerca de 100 ms solo en memoria si sos generoso. Por eso existen los indices ANN: HNSW te da algo cercano a $O(\log N)$ con grafos navegables, y IVF te da $O(N/k \cdot d)$ con particiones Voronoi donde $k$ es el numero de centroides.</p>
+<p>Opcion 4, indice por palabra clave con catalogos cruzados: el sistema ya sabe que "terremoto", "Quindio", "1999", "sismo" co-ocurren en los mismos articulos. Vas directo al subconjunto correcto, en segundos.</p>
+<p>El vector search hace exactamente esto. La fuerza bruta es $O(N \cdot d)$ donde $N$ es el numero de vectores y $d$ la dimensionalidad. Con $N = 10^8$ y $d = 1536$ estas mirando operaciones del orden de $10^{11}$ comparaciones por query. A 1 TFLOPS sostenido te salen cerca de 300 ms de puro computo (2 &middot; N &middot; d FLOPs), y eso sin contar que tendrias que leer unos 600 GB de vectores float32 de memoria por cada query. Por eso existen los indices ANN: HNSW te da algo cercano a $O(\log N)$ con grafos navegables, y IVF te da $O(N/k \cdot d)$ con particiones Voronoi donde $k$ es el numero de centroides.</p>
 <h3>1.2 Matematica formal del problema KNN exacto</h3>
 <p>El problema de los $k$ vecinos mas cercanos se define asi: dado un conjunto $S = \{v_1, v_2, \dots, v_N\}$ donde cada $v_i \in \mathbb{R}^d$, y un vector de consulta $q \in \mathbb{R}^d$, encontrar el subconjunto $T \subset S$ con $|T| = k$ tal que para todo $v_i \in T$ y $v_j \in S \setminus T$:</p>
 $$d(v_q, v_i) \leq d(v_q, v_j)$$
@@ -175,8 +175,8 @@ $$T_{\text{IVF}} \approx \frac{n_{\text{probe}}}{k} \cdot N \cdot d \cdot c_{\te
 <p>Parametros criticos:</p>
 <ul>
   <li><code>M</code>: numero maximo de conexiones por nodo. Default 16, sube a 32-64 para recall alto.</li>
-  <li><code>efConstruction</code>: tamano de la lista de candidatos al insertar. Default 200, sube a 400-800 para mejor calidad de grafo.</li>
-  <li><code>efSearch</code>: tamano de la lista de candidatos al buscar. Default 50. Mas alto = mas recall, mas latencia.</li>
+  <li><code>efConstruction</code>: tamano de la lista de candidatos al insertar. Valor de partida tipico 200 (el default varia por motor), sube a 400-800 para mejor calidad de grafo.</li>
+  <li><code>efSearch</code>: tamano de la lista de candidatos al buscar. Valor de partida tipico 50-64 (el default varia por motor). Mas alto = mas recall, mas latencia.</li>
 </ul>
 <pre><code class="language-text">Layer 2:   [1]─────[42]
             |        |
@@ -186,7 +186,7 @@ Layer 0:   [1][7][15][42][56][88][103][...]</code></pre>
 <p>Complejidad de busqueda promedio: $O(M \cdot \log N)$ con constantes pequenas. Por eso HNSW es el favorito cuando necesitas baja latencia estable.</p>
 <p>El recall@10 vs <code>efSearch</code> sigue esta forma aproximadamente:</p>
 $$\text{recall@10} \approx 1 - e^{-\alpha \cdot \text{efSearch}}$$
-<p>Donde $\alpha$ depende de <code>M</code> y la distribucion de datos. En OpenAI <code>text-embedding-3-small</code> con M=32 y efSearch=128, sacas recall@10 > 0.98 sobre 10M de vectores en Cohere BeIR. Con efSearch=64 te quedas en 0.92. Esa diferencia, en RAG, es la diferencia entre respuestas correctas y alucinaciones. Brutal.</p>
+<p>Donde $\alpha$ depende de <code>M</code> y la distribucion de datos. Como orden de magnitud ilustrativo (no es una medicion): con M=32 y efSearch=128 es habitual llegar a un recall@10 alto, y bajar efSearch a 64 lo reduce de forma visible. La cifra exacta depende de tu dataset, tu embedding y tu M: medila contra brute force. Esa diferencia, en RAG, es la diferencia entre respuestas correctas y alucinaciones. Brutal.</p>
 <h2>3. Uso directo: por que FAISS, Pinecone y Qdrant existen</h2>
 <table>
 <thead>
@@ -248,7 +248,7 @@ $$\text{recall@10} \approx 1 - e^{-\alpha \cdot \text{efSearch}}$$
 # Custom fine-tuned: depende del loss. Valida siempre.
 
 # Regla: si tu modelo devuelve vectores normalizados (||v|| = 1),
-# dot product == coseno == -L2 (con constante). Usa dot product: es mas rapido.</code></pre>
+# dot product == coseno, y L2^2 = 2 - 2*dot (mismo ranking). Usa dot product: es mas rapido.</code></pre>
 <p>Si el embedding no esta normalizado, primero normaliza:</p>
 <pre><code class="language-python">import numpy as np
 
@@ -271,7 +271,7 @@ def normalize(vectors: np.ndarray) -&gt; np.ndarray:
 # Subi efSearch hasta que recall plateau, despues subi M si hace falta.</code></pre>
 <h3>4.3 Utilidades: filtering, hybrid search, payloads</h3>
 <pre><code class="language-python"># Filtrado por metadata antes del ANN (prefilter) vs despues (postfilter).
-# Prefilter es mas rapido pero requiere filtro selectivo (&gt; 5 % del dataset).
+# Prefilter es mas rapido pero requiere filtro selectivo (&lt; 5 % del dataset).
 # Postfilter es mas flexible pero corre ANN sobre todo el dataset.
 
 # Hybrid search: combinar BM25 + vector con reciprocal rank fusion.
@@ -341,15 +341,15 @@ points = [
 client.upsert(collection_name="docs", points=points, wait=True)
 
 # Buscar con filtro
-hits = client.search(
+hits = client.query_points(
     collection_name="docs",
-    query_vector=queries[0].tolist(),
+    query=queries[0].tolist(),
     limit=10,
     query_filter=Filter(
         must=[FieldCondition(key="lang", match=MatchValue(value="es"))]
     ),
     search_params={"hnsw_ef": 128},
-)</code></pre>
+).points</code></pre>
 <h3>Pinecone serverless</h3>
 <pre><code class="language-python">from pinecone import Pinecone, ServerlessSpec
 
@@ -365,13 +365,13 @@ pc.create_index(
 
 index = pc.Index("rag-prod")
 
-# Upsert batched y asincrono
+# Upsert por lotes (batch_size no se combina con async_req=True)
 vectors = [
     {"id": str(i), "values": data[i].tolist(),
      "metadata": {"lang": "es"}}
     for i in range(1000)
 ]
-index.upsert(vectors=vectors, batch_size=100, async_req=True)
+index.upsert(vectors=vectors, batch_size=100)
 
 # Query con filtro de metadata
 results = index.query(
@@ -407,29 +407,29 @@ results = index.query(
 <p>Sintoma 5: consumo de memoria desbocado en FAISS.</p>
 <ul>
   <li>Causa: estas guardando vectores en float32 sin cuantizar. $N \cdot d \cdot 4$ bytes.</li>
-  <li>Diagnostico: <code>index.ntotal <em> d </em> 4</code> te da el tamano real.</li>
+  <li>Diagnostico: <code>index.ntotal * d * 4</code> te da el tamano real.</li>
   <li>Fix: pasa a IVF-PQ o SQ. 32x menos RAM por 2-5 % de recall perdido.</li>
 </ul>
 <h2>7. Optimizaciones que importan en produccion</h2>
-<p><strong>Cuantizacion de producto (PQ)</strong>: comprime cada vector de 768 floats (3072 bytes) a 96 bytes (12x menos RAM). FAISS <code>IndexIVFPQ</code> hace esto. Tradeoff: ~2-5 % de recall perdido. Para 50M+ vectores es casi obligatorio.</p>
+<p><strong>Cuantizacion de producto (PQ)</strong>: comprime cada vector de 768 floats (3072 bytes) a 96 bytes (32x menos RAM). FAISS <code>IndexIVFPQ</code> hace esto. Tradeoff: algunos puntos de recall perdidos (orden de magnitud ilustrativo, 2-5 %, depende del dataset). Para 50M+ vectores es casi obligatorio.</p>
 <pre><code class="language-python"># FAISS IVF + PQ para 50M+ vectores
 nlist = 4096  # numero de celdas Voronoi
-m = 16        # sub-quantizers
+m = 96        # sub-quantizers: 768/96 = 8 dims por subvector, 96 bytes por vector
 nbits = 8     # bits per sub-quantizer
 quantizer = faiss.IndexFlatIP(d)
-index = faiss.IndexIVFPQ(quantizer, d, nlist, m, nbits)
-index.train(data[:100_000])  # training con muestra representativa
+index = faiss.IndexIVFPQ(quantizer, d, nlist, m, nbits, faiss.METRIC_INNER_PRODUCT)
+index.train(data[:200_000])  # muestra representativa (FAISS pide ~39 puntos por celda: 39 * 4096 ~ 160k)
 index.add(data)
 index.nprobe = 16</code></pre>
-<p><strong>Matryoshka embeddings</strong>: modelos como <code>OpenAI text-embedding-3</code>, <code>nomic-embed-text-v1.5</code> y <code>bge-m3</code> se entrenan para que los primeros 256 dims sean utiles solos. Si indexas con 256 dims en vez de 1536, tu indice es 6x mas chico y tu query 6x mas rapida. La perdida de recall suele ser < 3 %.</p>
-<p><strong>Batching de queries</strong>: si tu sistema recibe 1 query cada 10 ms, no desperdicies capacidad. Bufferea 50 ms y manda batch de 5-10. GPU FAISS brilla aqui con <code>index.add_with_ids</code> + busquedas batched.</p>
+<p><strong>Matryoshka embeddings</strong>: modelos como <code>OpenAI text-embedding-3</code>, <code>nomic-embed-text-v1.5</code> y <code>mxbai-embed-large-v1</code> se entrenan para que los primeros 256 dims sean utiles solos. Si indexas con 256 dims en vez de 1536, tu indice es 6x mas chico y tu query 6x mas rapida. La perdida de recall suele ser < 3 %.</p>
+<p><strong>Batching de queries</strong>: si tu sistema recibe 1 query cada 10 ms, no desperdicies capacidad. Bufferea 50 ms y manda batch de 5-10. GPU FAISS brilla aqui: una sola llamada a <code>index.search</code> con varias queries a la vez.</p>
 <p><strong>Pre-filtering con metadata selectiva</strong>: si tu filtro reduce el espacio a < 5 % del total, deja que el motor aplique el filtro antes del ANN. Qdrant y Pinecone lo hacen nativo. FAISS no: ahi necesitas indices separados o post-filter.</p>
 <p><strong>Re-rank selectivo</strong>: top-1000 por ANN, re-rank top-50 con cross-encoder (<code>cross-encoder/ms-marco-MiniLM-L-6-v2</code>), devuelve top-10. Mejora calidad de manera notable sin matar latencia. Es la combinacion que mas he visto en produccion para RAG de alta precision.</p>
 <p><strong>Sharding por tenant</strong>: si tenes clientes multi-tenant con distinto tamano, shard por tenant_id con replicas dedicadas para los grandes. Evita que el tenant gordo aplaste a los chicos en latencia.</p>
 <h2>Conclusion</h2>
-<p>Vector search performance no es un arte. Es matematica + configuracion + benchmark continuo contra brute force. Si tu retrieval falla, el 80 % de las veces es porque no mediste recall vs ground truth o porque elegiste el indice equivocado para tu escala.</p>
+<p>Vector search performance no es un arte. Es matematica + configuracion + benchmark continuo contra brute force. Si tu retrieval falla, la mayoria de las veces es porque no mediste recall vs ground truth o porque elegiste el indice equivocado para tu escala.</p>
 <p>Memoriza esto: menos de 1M vectores HNSW plano, 1-50M HNSW con payload, 50M+ IVF-PQ o Pinecone serverless. Mide siempre con un ground truth de brute force. Tunea <code>efSearch</code> antes de cambiar de indice. Y si alguien te dice "el embedding es lo que importa", pidele el numero de recall@10 de su sistema en produccion. Probablemente no lo tiene.</p>
-<p>Mañana seguimos con sharding de indices vectoriales para cuando los 50M te quedan chicos y tenes que repartir carga entre varios nodos sin matar latencia. Nos vemos.</p>
+<p>Mañana seguimos con hybrid search: como combinar BM25 con busqueda vectorial para que no se te escape el termino exacto que el embedding no ve. Nos vemos.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-275365-grafos-teoria/">Anterior</a>

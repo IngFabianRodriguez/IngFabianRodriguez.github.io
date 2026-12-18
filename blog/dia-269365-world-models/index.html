@@ -123,7 +123,7 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: cuando el silencio mata la UX</h2>
-<p>Hay tres escenas que se repiten en cada empresa que pone un LLM en produccion por primera vez. La primera: el equipo de frontend llega con una pantalla donde el usuario escribe, espera 20 segundos en blanco, y de pronto aparece el bloque completo de respuesta. Una queja, dos quejas, gerencia preguntando que pasa. La segunda: el equipo de infraestructura descubre que para 50 usuarios concurrentes necesitas 8 GPUs H100, porque cada request monopoliza el hardware durante su generacion. La tercera: alguien sube una anecdota a Slack diciendo "el modelo se demora mas cuando hay varios usuarios a la vez", y todo el equipo confirma con la cabeza sin entender bien por que.</p>
+<p>Hay tres escenas que se repiten en cada empresa que pone un LLM en produccion por primera vez. La primera: el equipo de frontend llega con una pantalla donde el usuario escribe, espera 20 segundos en blanco, y de pronto aparece el bloque completo de respuesta. Una queja, dos quejas, gerencia preguntando que pasa. La segunda: el equipo de infraestructura descubre que para 50 usuarios concurrentes necesitas una pila de GPUs (digamos 8 H100, cifra ilustrativa), porque cada request monopoliza el hardware durante su generacion. La tercera: alguien sube una anecdota a Slack diciendo "el modelo se demora mas cuando hay varios usuarios a la vez", y todo el equipo confirma con la cabeza sin entender bien por que.</p>
 <p>Las tres escenas tienen la misma raiz: estas haciendo inferencia en modo request-response clasico, no streaming. Y no, no es solo "agregar <code>Server-Sent Events</code> y listo". Streaming inference es un conjunto de decisiones tecnicas que tocan el modelo, el servidor, el cliente y el protocolo de transporte. Si las tomas mal, tienes el silencio o el caos.</p>
 <p>En este articulo vamos a desarmar las matematicas detras, ver por que SSE o WebSocket no resuelven solos el problema, e implementar un motor de streaming production-grade con batching dinamico al estilo de vLLM, TGI y TensorRT-LLM.</p>
 <h2>1. Que es Streaming Inference? (Y por que deberia importarte)</h2>
@@ -160,15 +160,15 @@ $$T = \frac{\sum_{r=1}^{R} m_r}{t_{\text{wall}}}$$
 <p>El <strong>inter-token latency</strong> (ITL), que define la fluidez de la respuesta, es:</p>
 $$\text{ITL} = \frac{1}{m-1} \sum_{i=2}^{m} (t_{\text{emit}}(y_i) - t_{\text{emit}}(y_{i-1}))$$
 <p>Un humano lee a ~250 palabras por minuto, eso son ~4 palabras por segundo. Si tu ITL supera 200 ms sostenido, el usuario empieza a percibir el silencio.</p>
-<p>Para una conversacion de 200 tokens de salida, sin batching:</p>
+<p>Para una conversacion de 200 tokens de salida, sin batching (tiempos ilustrativos, no medidos):</p>
 $$t_{\text{total}} \approx 50\text{ ms} + 200 \cdot 30\text{ ms} = 6.05\text{ s}$$
 <p>mientras que con batching continuo (ITL promedio de 35 ms por la contention):</p>
 $$t_{\text{total}} \approx 80\text{ ms} + 200 \cdot 35\text{ ms} = 7.08\text{ s}$$
-<p>Un poco mas lento por request individual, pero sirves 4x mas requests en paralelo con la misma GPU. Ahi esta el trade-off que nadie te cuenta gratis.</p>
+<p>Un poco mas lento por request individual, pero sirves varias veces mas requests en paralelo con la misma GPU (la cifra exacta depende de tu carga). Ahi esta el trade-off que nadie te cuenta gratis.</p>
 <h2>2. Como SSE, WebSockets y batching dinamico resuelven esto por vos</h2>
 <p>Ninguna de las tres piezas resuelve sola el problema. Necesitas las tres trabajando juntas, y entender que hace cada una:</p>
 <ul>
-  <li><strong>Server-Sent Events (SSE)</strong>: transporte unidireccional servidor -> cliente sobre HTTP. Usa <code>Content-Type: text/event-stream</code>. Cada evento es una linea <code>data: &lt;payload>\n\n</code>. El cliente usa <code>EventSource</code> nativo en navegador o cualquier cliente HTTP que respete chunked transfer. Ventaja: pasa por proxies, CDN, autenticacion basada en cookies, multiplexa con HTTP/2. Desventaja: solo servidor a cliente, reconexion manual si se corta el stream.</li>
+  <li><strong>Server-Sent Events (SSE)</strong>: transporte unidireccional servidor -> cliente sobre HTTP. Usa <code>Content-Type: text/event-stream</code>. Cada evento es una linea <code>data: &lt;payload>\n\n</code>. El cliente usa <code>EventSource</code> nativo en navegador o cualquier cliente HTTP que respete chunked transfer. Ventaja: pasa por proxies, CDN, autenticacion basada en cookies, multiplexa con HTTP/2. Desventaja: solo servidor a cliente; <code>EventSource</code> reconecta solo, pero el servidor no recuerda que token iba (hay que reanudar con <code>Last-Event-ID</code> o reiniciar la generacion).</li>
   <li><strong>WebSockets</strong>: transporte bidireccional full-duplex sobre una conexion upgradeada de HTTP. Frames binarios o texto. Ventaja: bidireccionalidad real, baja latencia de ida y vuelta. Desventaja: requiere sticky sessions en el balanceador, no multiplexa con HTTP/2 por defecto, mas complejo de debuggear con <code>curl</code>.</li>
   <li><strong>Batching dinamico continuo</strong>: el truco algoritmico. En lugar de esperar a que un batch este lleno antes de procesarlo (request-level batching) o de generar toda la secuencia de un request antes de meter el siguiente (static batching), se insertan y remueven requests del batch en cada paso de decode (iteration-level scheduling). Asi trabaja vLLM, TGI, TensorRT-LLM y SGLang.</li>
 </ul>
@@ -179,10 +179,10 @@ Request :                                     [-1-][-2-][----3----]
 #1 slots: 1 bloque prefill + 8 pasos de decode = 8 tokens emitidos
 #2 slots: 1 bloque prefill + 12 pasos de decode
 #3 slots: 1 bloque prefill + 6 pasos de decode</code></pre>
-<p>Fijate como el request #1 termina pronto y libera su slot, que se reusa para #3 inmediatamente en la siguiente iteracion. En static batching ese slot quedaria vacio hasta el siguiente batch completo, quemando GPU a la espera.</p>
+<p>Fijate como #3 entra al batch en plena corrida, sin esperar a que #1 y #2 terminen, y como cada request libera su slot apenas termina para que se reuse en la siguiente iteracion. En static batching ese slot quedaria vacio hasta el siguiente batch completo, quemando GPU a la espera.</p>
 <p>Matematicamente, el beneficio de continuous batching es el factor de utilizacion:</p>
 $$U_{\text{cb}} = \frac{\sum_{i=1}^{N_{\text{iter}}} B_i}{N_{\text{iter}} \cdot B_{\max}} \in [0.6, 0.95]$$
-<p>donde $B_i$ es el tamano del batch en la iteracion $i$. En static batching $U < 0.3$ tipicamente para cargas variables. Eso explica por que con dos GPUs del mismo modelo una sirve 4x mas requests.</p>
+<p>donde $B_i$ es el tamano del batch en la iteracion $i$. En static batching $U &lt; 0.3$ tipicamente para cargas variables (rangos ilustrativos, no medidos aqui). Eso explica por que, con la misma GPU, continuous batching puede servir varias veces mas requests.</p>
 <h2>3. SSE y WebSockets: Uso Directo y Casos de Control Fino</h2>
 <table>
 <thead>
@@ -372,7 +372,8 @@ class ContinuousBatchingEngine:
     async def _form_batch(self) -&gt; list[Request]:
         """Mezcla requests activos con nuevos hasta max_batch_size."""
         batch = list(self.active)
-        deadline = time.monotonic() + self.max_wait_ms / 1000.0
+        # Solo se espera si no hay nada en vuelo: con requests activos, cada paso sigue sin demora
+        deadline = time.monotonic() + (0.0 if batch else self.max_wait_ms / 1000.0)
         while len(batch) &lt; self.max_batch_size:
             timeout = max(0.0, deadline - time.monotonic())
             try:
@@ -440,7 +441,7 @@ class ContinuousBatchingEngine:
             "avg_utilization": (statistics.mean(self.metrics["gpu_utilization"])
                                 if self.metrics["gpu_utilization"] else 0),
         }</code></pre>
-<p>Fijate en el detalle clave: <code>_form_batch</code> mezcla los requests activos (que ya estan siendo generados) con los nuevos en cola cada iteracion. Asi, cuando un request termina, libera su slot inmediatamente para el siguiente. No hay barrera de sincronizacion: cada iteracion es independiente. Esto es lo que hace que vLLM sirva 20-30x mas requests que HuggingFace Transformers tradicionales.</p>
+<p>Fijate en el detalle clave: <code>_form_batch</code> mezcla los requests activos (que ya estan siendo generados) con los nuevos en cola cada iteracion. Asi, cuando un request termina, libera su slot inmediatamente para el siguiente. No hay barrera de sincronizacion: cada iteracion es independiente. Esto, junto con PagedAttention, es lo que le permite a vLLM reportar hasta ~24x el throughput de HuggingFace Transformers tradicional (cifra del propio blog de vLLM; depende de la carga).</p>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
 <pre><code class="language-python"># streaming_metrics.py
 import statistics
@@ -507,7 +508,7 @@ async def chat_request(engine, metrics, prompt: str) -&gt; None:
     await engine.submit(req)
     while True:
         chunk: StreamChunk = await req.emitter.get()
-        if chunk.ttft_ms is not None:
+        if chunk.ttft_ms is not None and chunk.token_id == 0:  # una muestra por request
             metrics.ttft_samples.append(chunk.ttft_ms)
         if chunk.itl_ms is not None:
             metrics.itl_samples.append(chunk.itl_ms)
@@ -526,13 +527,17 @@ async def main():
     await asyncio.gather(*[chat_request(engine, metrics, f"prompt {i}") for i in range(10)])
     runner.cancel()
     print(metrics.snapshot())
-    # Verificacion: con max_batch_size=4 y 10 requests secuenciales,
-    # p50_ttft_ms deberia estar entre 40-100 ms y avg_utilization &gt; 0.7.
-    # Si p99_ttft_ms &gt; 500 ms, tu max_wait_ms esta muy alto.
+    # Verificacion: con max_batch_size=4 y 10 requests concurrentes, ttft_ms.samples == 10
+    # (una muestra por request). Con este mock, sin GPU, el TTFT sale de pocos a decenas de ms
+    # segun tu maquina. throughput_tokens_per_sec da 0.0 aca porque este ejemplo no alimenta
+    # batch_sizes ni chunk_times; la utilizacion esta en engine.stats()["avg_utilization"].
+    # En un motor real, si p99_ttft_ms &gt; 500 ms revisa max_wait_ms y la cola.
 
 asyncio.run(main())</code></pre>
 <p><strong>Caso 2: Deteccion de fraude en stream transaccional</strong></p>
-<pre><code class="language-python">from streaming_types import Request, StreamChunk
+<pre><code class="language-python">import asyncio
+import time
+from streaming_types import Request, StreamChunk
 
 async def fraud_scoring_loop(engine, kafka_consumer, alert_queue):
     """Cada transaccion entra al engine, score se emite en streaming."""
@@ -546,9 +551,11 @@ async def fraud_scoring_loop(engine, kafka_consumer, alert_queue):
             emitter=asyncio.Queue(),
         )
         await engine.submit(req)
+        text = ""
         async for chunk in _drain(req):
             if chunk.is_finished:
-                return float(chunk.text.strip() or "0.0")
+                return float(text.strip() or "0.0")
+            text += chunk.text  # el score llega token a token; el chunk final viene vacio
         return 0.0
 
     async def _drain(req: Request):
@@ -562,7 +569,7 @@ async def fraud_scoring_loop(engine, kafka_consumer, alert_queue):
         score = await score_tx(tx)
         if score &gt; 0.85:
             await alert_queue.put({**tx, "fraud_score": score})</code></pre>
-<p>Aca el truco: cada score se emite cuando el batch GPU se llena de transacciones similares en una sola pasada. No es 1 transaccion = 1 llamada a GPU. Es continuo, agrupado por longitud de secuencia similar.</p>
+<p>Aca el truco: cada score sale del batch continuo, que agrupa varias transacciones en una sola pasada de GPU. No es 1 transaccion = 1 llamada a GPU.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <p><strong>Problema 1: TTFT de 8 segundos en P99</strong></p>
 <p>Sintoma: el percentil 99 del time-to-first-token supera los 5 segundos, aunque la mediana este en 200 ms. Causa tipica: la cola de espera explota cuando llega un burst.</p>
@@ -572,9 +579,9 @@ if engine.pending.qsize() &gt; 100:
     logger.warning("backlog_explosion", size=engine.pending.qsize())
 
 # Alerta Grafana: P99 TTFT &gt; 2000 ms durante 5 min</code></pre>
-<p>Soluciones: (a) aumentar <code>max_batch_size</code> hasta saturar la GPU sin pasar ITL umbral; (b) admission control con leaky bucket a nivel de API Gateway; (c) sharding del modelo en multiples replicas y ruteo por hash del <code>user_id</code>; (d) habilita prefix caching para system prompts recurrentes (ahorra 30-50% del prefill).</p>
+<p>Soluciones: (a) aumentar <code>max_batch_size</code> hasta saturar la GPU sin pasar ITL umbral; (b) admission control con leaky bucket a nivel de API Gateway; (c) sharding del modelo en multiples replicas y ruteo por hash del <code>user_id</code>; (d) habilita prefix caching para system prompts recurrentes (ahorra la parte del prefill que es prefijo comun).</p>
 <p><strong>Problema 2: Chunks llegando fuera de orden</strong></p>
-<p>Sintoma: en WebSocket, los tokens llegan desordenados o duplicados. Causa: proxies intermedios que paralelizan o buffers TCP que segregan paquetes.</p>
+<p>Sintoma: en WebSocket, los tokens llegan desordenados o duplicados. Causa: TCP y WebSocket garantizan el orden dentro de una conexion, asi que casi siempre es la aplicacion: varias tareas escribiendo al mismo socket, o reconexiones y reintentos que reenvian tokens por otra conexion.</p>
 <p>Deteccion: agregar un <code>sequence_number</code> al <code>StreamChunk</code> y validar monotonocidad en el cliente.</p>
 <pre><code class="language-python"># Cliente de validacion
 expected = 0
@@ -583,32 +590,32 @@ async for chunk in stream:
         logger.error("out_of_order", expected=expected, got=chunk.sequence_number)
         metrics["reorder_events"].inc()
     expected += 1</code></pre>
-<p>Soluciones: configurar sticky session en el balanceador, usar SSE en vez de WebSocket si no necesitas bidireccionalidad, deshabilitar HTTP/2 multiplexing para el endpoint SSE si vas por WebSocket.</p>
+<p>Soluciones: una sola tarea escribe por conexion, sticky session en el balanceador para que una reconexion caiga en la misma replica, y SSE en vez de WebSocket si no necesitas bidireccionalidad.</p>
 <p><strong>Problema 3: Backpressure no manejado</strong></p>
-<p>Sintoma: emites tokens mas rapido de lo que el cliente puede consumir, <code>asyncio.Queue</code> crece sin limite y eventualmente el evento loop se cuelga.</p>
+<p>Sintoma: emites tokens mas rapido de lo que el cliente puede consumir, <code>asyncio.Queue</code> crece sin limite y eventualmente el proceso se queda sin memoria.</p>
 <p>Deteccion: monitor <code>queue.qsize()</code> por request.</p>
 <pre><code class="language-python"># Senal de alarma
 if req.emitter.qsize() &gt; 1000:
     logger.warning("client_slow", request_id=req.request_id, queue=req.emitter.qsize())
     req.finish_reason = "client_slow"
     await req.emitter.put(StreamChunk(..., is_finished=True))</code></pre>
-<p>Soluciones: poner <code>maxsize=1024</code> en <code>asyncio.Queue</code> y bloquear emision cuando este lleno, o usar <code>put_nowait</code> con <code>qsize()</code> check + drop policy: si el cliente no alcanza, descarta el token N+1 y emite cierre con <code>finish_reason: "client_slow"</code>.</p>
+<p>Soluciones: poner <code>maxsize=1024</code> en <code>asyncio.Queue</code> y bloquear emision cuando este lleno, (ojo: en el motor de arriba un <code>put</code> bloqueante frena a todo el batch, por eso en el loop compartido conviene la segunda opcion), o usar <code>put_nowait</code> con <code>qsize()</code> check + drop policy: si el cliente no alcanza, descarta el token N+1 y emite cierre con <code>finish_reason: "client_slow"</code>.</p>
 <h2>7. Optimizaciones de Produccion</h2>
-<p><strong>Continuous batching con iteration-level scheduling</strong>: ya lo cubrimos. Mejora 2-4x el throughput. Trade-off: codigo mas complejo, manejo de KV cache por slot, race conditions en paralelismo, requiere sincronizacion fina.</p>
+<p><strong>Continuous batching con iteration-level scheduling</strong>: ya lo cubrimos. Mejora varias veces el throughput (2-4x es un orden de magnitud esperado, depende de cuanto varian las longitudes de salida). Trade-off: codigo mas complejo, manejo de KV cache por slot, race conditions en paralelismo, requiere sincronizacion fina.</p>
 <p><strong>Speculative decoding</strong>: el modelo chico propone K tokens candidatos, el modelo grande los verifica en una sola pasada GPU. Si el pequeno acierta, emite K tokens en tiempo de 1.</p>
-$$E[\text{latency saving}] = K \cdot \alpha \cdot t_{\text{verifier}} - K \cdot \beta \cdot t_{\text{drafter}}$$
-<p>donde $\alpha$ es la tasa de aceptacion y $\beta < 1$ porque el drafter es mas pequeno. Con $K=4, \alpha=0.7$ y drafter 10x mas rapido, ahorras ~50% del ITL. Trade-off: 2 modelos cargados en VRAM, complejidad de orquestacion, no funciona bien con todos los modelos pequenos.</p>
-<p><strong>Prefix caching (KV cache reuse)</strong>: si el system prompt es el mismo para todos los usuarios (90% de las apps de chat empresarial), el prefill se hace una vez y se reusa el KV cache entre requests. Memory por slot:</p>
+$$E[\text{tokens por iteracion}] = \frac{1-\alpha^{K+1}}{1-\alpha} \qquad\text{a un costo de}\qquad K \cdot t_{\text{drafter}} + t_{\text{verifier}}$$
+<p>donde $\alpha$ es la tasa de aceptacion por token (supuesta independiente) y $t_{\text{drafter}} \ll t_{\text{verifier}}$ porque el drafter es mas pequeno. Con $K=4$, $\alpha=0.7$ y drafter 10x mas rapido ($t_{\text{drafter}} = 0.1\,t_{\text{verifier}}$): salen $\approx 2.77$ tokens por iteracion que cuesta $1.4\,t_{\text{verifier}}$, o sea $\approx 0.5\,t_{\text{verifier}}$ por token, y ahorras ~50% del ITL. Trade-off: 2 modelos cargados en VRAM, complejidad de orquestacion, no funciona bien con todos los modelos pequenos.</p>
+<p><strong>Prefix caching (KV cache reuse)</strong>: si el system prompt es el mismo para todos los usuarios (lo comun en apps de chat empresarial), el prefill se hace una vez y se reusa el KV cache entre requests. Memory por slot:</p>
 $$M_{\text{kv}} = 2 \cdot n_{\text{layers}} \cdot n_{\text{kv\_heads}} \cdot d_{\text{head}} \cdot s_{\text{seq}} \cdot b_{\text{bytes}}$$
 <p>Para un 70B con 80 capas, 8 KV heads, $d_{\text{head}}=128$, 1024 tokens de prefix y fp16 (2 bytes):</p>
-$$M_{\text{kv}} = 2 \cdot 80 \cdot 8 \cdot 128 \cdot 1024 \cdot 2 \approx 320\text{ MB}$$
-<p>Multiplicado por 1000 concurrentes son 320 GB. Por eso prefixes recurrentes se vuelven enormes en memoria y el sharding de contexto o eviction LRU es obligatorio en escala.</p>
+$$M_{\text{kv}} = 2 \cdot 80 \cdot 8 \cdot 128 \cdot 1024 \cdot 2 = 335{,}544{,}320\text{ bytes} \approx 335\text{ MB } (320\text{ MiB})$$
+<p>Si cada request guardara su propia copia, 1000 concurrentes serian ~335 GB. Por eso el prefix caching guarda una sola copia del prefijo y la comparte entre requests; aun asi el KV propio de cada secuencia sigue creciendo, y el sharding de contexto o la eviction LRU es obligatorio en escala.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Resumen ejecutivo, parce:</p>
 <ul>
   <li><strong>TTFT menor a 500 ms</strong> y <strong>ITL P99 menor a 150 ms</strong> son los numeros que tu PM te va a pedir en la primera demo. Si no los tienes en streaming, no hay fiesta.</li>
   <li>SSE si solo emites, WebSocket si necesitas bidireccionalidad. No los mezcles sin necesidad clara ni justificada.</li>
-  <li>Batching continuo supera a batching estatico en 2-4x throughput. Si estas sirviendo LLMs sin el, regalas GPU y dinero.</li>
+  <li>Batching continuo puede superar a batching estatico en varias veces el throughput (2-4x como orden de magnitud esperado). Si estas sirviendo LLMs sin el, regalas GPU y dinero.</li>
   <li>Metricas TTFT, ITL, batch utilization y queue depth son obligatorias desde el dia uno. Sin esto, debufgeas a ciegas.</li>
   <li>Backpressure, sticky sessions y bypass de buffering nginx son los tres gotchas que te botan a produccion a las 3am del viernes.</li>
 </ul>

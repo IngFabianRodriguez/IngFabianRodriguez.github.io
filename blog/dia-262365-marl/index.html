@@ -141,8 +141,8 @@ nav {
 <p>Formalmente, sea $M_t = \{m_1, m_2, \ldots, m_t\}$ el historial de mensajes en el turno $t$, donde cada $m_i$ pertenece a uno de los tipos <code>SystemMessage</code>, <code>HumanMessage</code>, <code>AIMessage</code> o <code>ToolMessage</code>. Sea $W$ el tamano maximo del context window en tokens. Sea $T: \mathcal{M} \to \mathbb{Z}_{\geq 0}$ una funcion de conteo de tokens.</p>
 <p>El problema de Context Engineering se formula como encontrar la politica de trimming optima:</p>
 $$M_t' = \pi^*(M_t)$$
-<p>donde $\pi^*: \mathcal{M}^* \to \mathcal{M}^*$ minimiza la perdida util esperada:</p>
-$$\pi^* = \arg\min_{\pi \in \Pi} \sum_{t=1}^{T} \mathcal{L}_{\text{util}}\bigl(\pi(M_t),\, m_{t+1}\bigr)$$
+<p>donde $\pi^*: \mathcal{M}^* \to \mathcal{M}^*$ minimiza la perdida util esperada, sumando sobre los $N$ turnos de la sesion:</p>
+$$\pi^* = \arg\min_{\pi \in \Pi} \sum_{t=1}^{N} \mathcal{L}_{\text{util}}\bigl(\pi(M_t),\, m_{t+1}\bigr)$$
 <p>sujeta a la restriccion dura del window:</p>
 $$T\bigl(\pi(M_t)\bigr) \leq W \quad \forall t$$
 <p>$\mathcal{L}_{\text{util}}$ mide cuanta informacion util se preserva para predecir (o responder a) el siguiente mensaje $m_{t+1}$. En la practica no es diferenciable porque depende del LLM congelado, asi que lo que hacemos es aproximar $\pi^*$ con heuristicas: mantener el system prompt, mantener los $k$ ultimos mensajes, resumir el bloque intermedio.</p>
@@ -151,7 +151,7 @@ $$c_t = p_{\text{in}} \cdot T_{\text{in}}(t) + p_{\text{out}} \cdot T_{\text{out
 <p>donde $p_{\text{in}}$ y $p_{\text{out}}$ son los precios por token de input y output. Si tu contexto crece con el tiempo de sesion y $T_{\text{in}}(t) = O(t)$, el costo crece igual, lineal con la duracion de la conversacion.</p>
 <p>Y por si fuera poco, el mecanismo de attention tiene complejidad cuadratica en la longitud de la secuencia:</p>
 $$\text{FLOPs}_{\text{attn}} = O(n^2 \cdot d)$$
-<p>donde $n$ es el numero de tokens de entrada y $d$ la dimension del head. Duplicar el contexto multiplica por cuatro el costo de attention. Esto no es teoria: es exactamente por que las APIs de los proveedores penalizan los context windows grandes. Una entrada de 200k tokens cuesta mas, no solo porque son mas tokens, sino porque attention internamente escupe cuatro veces mas FLOPs.</p>
+<p>donde $n$ es el numero de tokens de entrada y $d$ la dimension del head. Duplicar el contexto multiplica por cuatro el costo de attention. Esto no es teoria: es una de las razones por las que la latencia se dispara con contextos largos. El precio base por token de entrada es lineal, pero una entrada de 200k tokens tarda bastante mas, y algunos proveedores cobran tarifa superior por encima de cierto umbral de contexto.</p>
 <h2>2. Como LangChain resuelve esto por vos (mecanismo interno)</h2>
 <p>mira, esto es lo que hace internamente <code>trim_messages</code> de <code>langchain_core</code>. La firma canonical es:</p>
 <pre><code class="language-python">from langchain_core.messages import trim_messages
@@ -204,7 +204,7 @@ compact = trim_messages(
     include_system=True,
 )
 respuesta = llm.invoke(compact)</code></pre>
-<p>Control fino — counter rapido con tiktoken (sin pasar por el LLM, ~50x mas rapido):</p>
+<p>Control fino — counter propio con tiktoken (sin depender del modelo y con el conteo bajo tu control):</p>
 <pre><code class="language-python">import tiktoken
 
 _encoder = tiktoken.encoding_for_model("gpt-4o-mini")
@@ -212,7 +212,7 @@ _encoder = tiktoken.encoding_for_model("gpt-4o-mini")
 def fast_counter(msgs):
     return sum(len(_encoder.encode(m.content)) for m in msgs if isinstance(m.content, str))
 
-trim_messages(messages, max_tokens=1500, strategy="last", token_counter=fast_counter)</code></pre>
+trim_messages(messages, max_tokens=1500, strategy="last", token_counter=fast_counter, include_system=True)</code></pre>
 <p>Control fino — siempre conservar el primer mensaje no-sistema (punto de inicio del hilo):</p>
 <pre><code class="language-python">def keep_first_and_last(msgs, max_tokens, token_counter):
     if not msgs:
@@ -347,6 +347,7 @@ class DefaultMessageBudgetEnforcer:
     def enforce(
         self, messages: Sequence[BaseMessage], config: BudgetConfig
     ) -&gt; tuple[Sequence[BaseMessage], TrimmingStats]:
+        started = time.perf_counter()
         if not messages:
             return [], TrimmingStats(0, 0, 0, config.strategy)
 
@@ -374,7 +375,6 @@ class DefaultMessageBudgetEnforcer:
         final = (systems if config.include_system else []) + kept
         input_tokens = self._count(final)
         output_tokens = 256  # estimacion de longitud de respuesta
-        started = time.perf_counter()
 
         stats = TrimmingStats(
             input_tokens=input_tokens,
@@ -416,15 +416,12 @@ class DefaultMessageBudgetEnforcer:
             return [], 0
         if self._summarize is None:
             return self._keep_recent(msgs, budget)
-        head_budget = int(budget * 0.3)
-        head_kept, dropped_head = self._keep_recent(msgs, head_budget)
-        dropped_msgs = msgs[: len(msgs) - len(head_kept)]
-        if not dropped_msgs:
-            return head_kept, dropped_head
-        summary = self._summarize(dropped_msgs)
-        tail_budget = budget - self._count([summary])
-        tail_kept, dropped_tail = self._keep_recent(head_kept, tail_budget)
-        return [summary] + tail_kept, dropped_head + dropped_tail</code></pre>
+        # 70% del budget para la cola reciente; el 30% restante es para el resumen
+        tail_kept, dropped = self._keep_recent(msgs, int(budget * 0.7))
+        if dropped == 0:
+            return tail_kept, 0
+        summary = self._summarize(msgs[:dropped])
+        return [summary] + tail_kept, dropped</code></pre>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
 <pre><code class="language-python"># context_engineering/analyzer.py
 from __future__ import annotations
@@ -473,12 +470,11 @@ config = BudgetConfig(
 
 long_history = build_session_history()  # ~30k tokens crudos
 trimmed, stats = enforcer.enforce(long_history, config)
-# Verificacion numerica:
-#   entrada original: 30_417 tokens (estimados por tiktoken)
-#   entrada trimmeada: 7_488 tokens
-#   dropped: 87 mensajes no-sistema
-#   costo por turno: 0.001123 USD vs 0.004562 USD sin trim
-#   ahorro: ~75% en input tokens
+# Salida ilustrativa (depende de tu historial, no es una medicion):
+#   entrada original: ~30_400 tokens
+#   entrada trimmeada: <= 7_488 tokens (8000 - 512 reservados para la respuesta)
+#   costo por turno (256 tokens de salida): ~0.00128 USD vs ~0.00471 USD sin trim
+#   ahorro: ~75% en input tokens, ~73% en costo total por turno
 print(f"Tokens despues: {stats.input_tokens}")
 print(f"Costo por turno: USD {stats.estimated_cost_usd:.6f}")
 print(f"Mensajes descartados: {stats.dropped_messages}")</code></pre>
@@ -529,8 +525,8 @@ config = BudgetConfig(
   <li>Anadir guardrail que rechace tools que retornen mas de $X$ tokens configurado por tool.</li>
 </ol>
 <h3>Problema 2 — "El modelo alucinaba datos de turnos anteriores y nadie sabia por que"</h3>
-<p><strong>Reproduccion</strong>: el <code>SystemMessage</code> de "solo normas vigentes" se descarto porque alguien paso <code>include_system=False</code> en el trim por "optimizacion".</p>
-<pre><code class="language-python">trim_messages(messages, max_tokens=1024, strategy="last", include_system=False)
+<p><strong>Reproduccion</strong>: el <code>SystemMessage</code> de "solo normas vigentes" se descarto porque alguien no paso <code>include_system=True</code> (el default de <code>trim_messages</code> es <code>False</code>) o lo dejo en <code>False</code> por "optimizacion".</p>
+<pre><code class="language-python">trim_messages(messages, max_tokens=1024, strategy="last", token_counter=llm, include_system=False)
 # ^ El system prompt se fue a la basura en el turno 1</code></pre>
 <p><strong>Deteccion</strong>: contar cuantos <code>SystemMessage</code> hay antes y despues del trim. Si antes=1, despues=0, bug garantizado.</p>
 <pre><code class="language-python">def detect_missing_system(before, after):
@@ -539,7 +535,7 @@ config = BudgetConfig(
     return systems_after &lt; systems_before</code></pre>
 <p><strong>Soluciones</strong>:</p>
 <ol>
-  <li>Default <code>include_system=True</code> (LangChain ya lo hace asi, pero si lo cambiaste, revierte).</li>
+  <li>Pasa <code>include_system=True</code> de forma explicita en cada llamada: el default de <code>trim_messages</code> es <code>False</code>, asi que no puedes confiar en que el system prompt sobreviva solo.</li>
   <li>Si tu system prompt es enorme (>2k tokens), considera moverlo a prompt template externo fuera del trim.</li>
   <li>Anadir assertion en CI: <code>assert any(isinstance(m, SystemMessage) for m in trimmed)</code>.</li>
 </ol>
@@ -558,7 +554,7 @@ config = BudgetConfig(
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>Optimizacion 1 — Trim asincrono fuera del critical path</h3>
-<p>En sistemas con RAG + chat, el trim no debe ejecutarse en el critical path. Moverlo a un Runnable paralelo que reciba el historial, devuelva los mensajes compactos y se inyecte via <code>RunnablePassthrough.assign(...)</code>. Beneficio: el counter corre una sola vez por sesion (si lo cacheas), no por turno, y no bloquea el streaming.</p>
+<p>En sistemas con RAG + chat, el trim no debe ejecutarse en el critical path. Moverlo a un Runnable paralelo que reciba el historial, devuelva los mensajes compactos y se inyecte via <code>RunnablePassthrough.assign(...)</code>. Beneficio esperado: puedes cachear el conteo de tokens de los mensajes ya vistos en vez de recontar todo el historial en cada turno.</p>
 <pre><code class="language-python">from langchain_core.runnables import RunnablePassthrough, RunnableLambda
 
 trim_runnable = RunnableLambda(
@@ -574,9 +570,9 @@ chain = (
     | prompt
     | llm
 )</code></pre>
-<p><strong>Tradeoff</strong>: introduce una hop de 5-15ms en el critical path, pero permite aislar el counter, meterlo en cache y reducir la latencia P99 de inference hasta en 30% en sesiones largas.</p>
+<p><strong>Tradeoff</strong>: introduce un hop extra (del orden de milisegundos, midelo en tu entorno), pero permite aislar el counter y meterlo en cache; la mejora real de latencia P99 en sesiones largas depende de tu historial y de tu counter.</p>
 <h3>Optimizacion 2 — Reservation por tipo de mensaje</h3>
-<p>Los tool messages pesan 5-10x mas que los chat messages en promedio. Reservar presupuesto por tipo evita que un tool result de 15k tokens aplaste todo el chat history.</p>
+<p>Los tool messages suelen pesar varias veces mas que los chat messages, segun la tool. Reservar presupuesto por tipo evita que un tool result de 15k tokens aplaste todo el chat history.</p>
 <pre><code class="language-python">config = BudgetConfig(
     max_tokens=8000,
     strategy=TrimStrategy.KEEP_RECENT,
@@ -591,7 +587,7 @@ chain = (
   <li><strong>Por cada release</strong>, validas que <code>trim_messages</code> respete <code>include_system=True</code> con un assertion en CI: <code>assert any(isinstance(m, SystemMessage) for m in trimmed)</code>.</li>
   <li><strong>Por cada sesion</strong>, registras <code>TrimmingStats</code> y lo mandas a tu observability stack (LangSmith, Datadog, o el que uses). Sin metricas, estas volando a ciegas.</li>
   <li><strong>Por cada modelo nuevo</strong>, recalibras el <code>token_counter</code> y los precios en <code>estimate_cost_usd</code>. Si cambiaste de <code>gpt-4o-mini</code> a <code>claude-sonnet-4</code>, los precios no son los mismos y tu forecast de costo se va al carajo.</li>
-  <li><strong>Por cada tool pesada</strong>, tenes un cap explicito en el output del tool antes de que toque el context. El 80% de los "context explosions" en produccion vienen de tools sin cap.</li>
+  <li><strong>Por cada tool pesada</strong>, tenes un cap explicito en el output del tool antes de que toque el context. Una causa muy comun de los "context explosions" en produccion son las tools sin cap.</li>
 </ul>
 <p>Mini-checklist production-ready:</p>
 <pre><code class="language-python">def is_production_ready(enforcer, config, sample_session):

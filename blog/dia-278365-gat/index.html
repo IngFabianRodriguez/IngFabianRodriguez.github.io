@@ -123,13 +123,13 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: el mapa que no te sirve para tu pueblo</h2>
-<p>Mira, te lo voy a decir crudo: el 80% de los sistemas RAG en produccion que he visto fallar en retrieval semantico, no fallan por el LLM, fallan porque los embeddings no distinguen el vocabulario de tu dominio. El modelo base de sentence-transformers viene entrenado con pares de texto generales (SNLI, Quora, NLI), entonces para tu corpus de 80 mil contratos legales, "demanda" te queda en el mismo vecindario que "demanda economica" o "demanda laboral". Cosine de 0.92 entre clausulas que son semanticamente opuestas. Tu retriever devuelve el documento equivocado, tu LLM alucina con contexto basura y tu usuario cierra la pestaña.</p>
+<p>Mira, te lo voy a decir crudo: la mayoria de los sistemas RAG en produccion que he visto fallar en retrieval semantico no fallan por el LLM, fallan porque los embeddings no distinguen el vocabulario de tu dominio. El modelo base de sentence-transformers viene entrenado con pares de texto generales (SNLI, Quora, NLI), entonces para tu corpus de 80 mil contratos legales, "demanda" te queda en el mismo vecindario que "demanda economica" o "demanda laboral". Cosines altos (del orden de 0.9, cifra ilustrativa) entre clausulas que son semanticamente opuestas. Tu retriever devuelve el documento equivocado, tu LLM alucina con contexto basura y tu usuario cierra la pestaña.</p>
 <p>No es un problema de "prompt engineering", no es un problema de "probar con otro chunk size". Es un problema de <strong>geometria del espacio vectorial</strong>: tu dominio necesita que el modelo reorganice las distancias entre conceptos que el pre-training vio casi como sinonimos. Fine-tuning contrastivo es exactamente eso: tomas un mapa mundial a escala 1:50.000.000 y lo reescribes para tu pueblo a escala 1:5.000, con cada calle nombrada.</p>
 <p>Lo que sigue es lo que yo corrieria hoy si me pagan por montar esto en produccion: la matematica minima que necesitas entender para no estar calibrando a ciegas, el codigo ejecutable tal cual, y los hoyos donde se te va a ir el tiempo si no los anticipas.</p>
 <h2>1. Que esta pasando realmente cuando fine-tuneas embeddings</h2>
 <h3>1.1 La analogia cotidiana: el afinador de pianos</h3>
 <p>Un piano de cola viene de fabrica afinado a A440 en una camara acustica estandar. Si lo metes a una sala de concierto con humedad relativa del 60%, madera de roble en el escenario y butacas tapizadas, las cuerdas se desafinan 4-6 centesimas en una semana. Un afinador de pianos profesional no toca las cuerdas al azar: escucha la sala, mide con un diapasón electronico, y ajusta cada cuerda para que la octava completa vibre en armonia con ESA sala especifica.</p>
-<p>El modelo base de sentence-transformers es ese piano "afinadado en fabrica". Funciona razonablemente bien en un promedio de dominios. Pero tu corpus juridico, tu catalogo medico o tu base de tickets de soporte tiene su propia "acustica": terminos que el modelo base confunde, sinonimos que no detecta, contextos donde la similitud coseno se rompe. Fine-tuning contrastivo es el afinador escuchando tu sala especifica y recalibrando las 384 o 768 dimensiones del espacio latente para que la "geografia semantica" refleje tu realidad.</p>
+<p>El modelo base de sentence-transformers es ese piano "afinado en fabrica". Funciona razonablemente bien en un promedio de dominios. Pero tu corpus juridico, tu catalogo medico o tu base de tickets de soporte tiene su propia "acustica": terminos que el modelo base confunde, sinonimos que no detecta, contextos donde la similitud coseno se rompe. Fine-tuning contrastivo es el afinador escuchando tu sala especifica y recalibrando las 384 o 768 dimensiones del espacio latente para que la "geografia semantica" refleje tu realidad.</p>
 <h3>1.2 La matematica: InfoNCE y la perdida que deforma el espacio</h3>
 <p>La funcion de perdida mas usada en sentence-transformers para fine-tuning es <code>MultipleNegativesRankingLoss</code>, que es esencialmente InfoNCE con negativos in-batch. Dados $N$ pares (anchor, positive), en un batch de tamano $N$ el modelo tiene que identificar cual de los $N$ positivos es el companero real de cada anchor.</p>
 <p>Sea $\mathbf{a}_i$ el embedding del anchor $i$ y $\mathbf{p}_j$ el embedding del positive $j$, normalizados L2. La similitud coseno es:</p>
@@ -143,11 +143,11 @@ $$\mathcal{L} = -\frac{1}{N} \sum_{i=1}^{N} \log P_{ii}$$
 <p>Como $P_{ii} = \dfrac{\exp(S_{ii}/\tau)}{\sum_{k=1}^{N} \exp(S_{ik}/\tau)}$, reescribimos:</p>
 $$\mathcal{L} = -\frac{1}{N} \sum_{i=1}^{N} \left[ \frac{\text{sim}(\mathbf{a}_i, \mathbf{p}_i)}{\tau} - \log \sum_{k=1}^{N} \exp\left(\frac{\text{sim}(\mathbf{a}_i, \mathbf{p}_k)}{\tau}\right) \right]$$
 <p>Esto obliga al optimizador a <strong>maximizar</strong> $\text{sim}(\mathbf{a}_i, \mathbf{p}_i)$ y simultaneamente <strong>minimizar</strong> $\text{sim}(\mathbf{a}_i, \mathbf{p}_k)$ para todo $k \neq i$. La temperatura $\tau$ es hiperparametro critico: $\tau$ pequeno ($\sim 0.05$) hace el entrenamiento agresivo y separa clases duras; $\tau$ grande ($\sim 0.5$) suaviza la distribucion y es mejor cuando los pares son ruidosos. Si no tienes un set de validacion solido, empieza con $\tau = 0.05$.</p>
-<p>La otra opcion comun es <code>ContrastiveLoss</code> clasica con margen, que opera a nivel de tripletas:</p>
+<p>La otra familia comun son las perdidas con margen. <code>TripletLoss</code> opera sobre tripletas (<code>ContrastiveLoss</code>, en cambio, trabaja con pares etiquetados 1/0), y en version coseno se ve asi:</p>
 $$\mathcal{L} = \frac{1}{N} \sum_{i=1}^{N} \max\!\left(0,\; m - \cos(\mathbf{a}_i, \mathbf{p}_i) + \cos(\mathbf{a}_i, \mathbf{n}_i)\right)$$
 <p>donde $m$ es el margen (tipicamente 0.5) y $\mathbf{n}_i$ es un negativo explicito. Esta opcion es mas facil de razonar pero pierde los negativos in-batch, que son los que mas senal gratis dan cuando tu corpus pequeno no permite minar hard negatives todavia.</p>
 <h2>2. Mecanismo interno: que hace sentence-transformers por debajo</h2>
-<p>El stack de un modelo sentence-transformers tiene cuatro bloques modulares:</p>
+<p>El stack de un modelo sentence-transformers se arma con bloques modulares (Dense y Normalize son opcionales):</p>
 <pre><code class="language-text">Input text
    |
    v
@@ -163,12 +163,12 @@ $$\mathcal{L} = \frac{1}{N} \sum_{i=1}^{N} \max\!\left(0,\; m - \cos(\mathbf{a}_
 [ Dense ]       -- capa lineal opcional (e.g. 768 -&gt; 384)
    |
    v
-[ L2 normalize ]
+[ L2 normalize ] -- opcional (modulo Normalize, no todos los modelos lo traen)
    |
    v
 Embedding vector d-dimensional</code></pre>
 <p>Lo que el fine-tuning hace <strong>realmente</strong> es propagar gradientes hasta la salida del pooling y desde alli hacia atras por todo el Transformer. No estas entrenando un modelo desde cero: estas deformando un espacio latente que ya estaba razonablemente estructurado. Por eso con 5K-50K pares y 2-4 epocas suele bastar; no necesitas un cluster de GPUs.</p>
-<p>Un detalle que pilla a gente: sentence-transformers normaliza L2 los embeddings antes de calcular similitud coseno durante el fit. Esto convierte el producto punto en coseno de forma numericamente estable. Si despues inferis con el modelo serializado, el <code>encode()</code> ya devuelve vectores normalizados (por defecto <code>normalize_embeddings=True</code>), asi que podes usar dot product como sinonimo de cosine sin preocuparte por la norma.</p>
+<p>Un detalle que pilla a gente: <code>MultipleNegativesRankingLoss</code> usa similitud coseno por defecto, o sea que la normalizacion ocurre dentro del calculo de la similitud, no porque el modelo emita vectores normalizados. En inferencia, <code>encode()</code> NO normaliza por defecto (<code>normalize_embeddings=False</code>), salvo que el modelo traiga un modulo Normalize. Si quieres usar dot product como sinonimo de coseno, pasa <code>normalize_embeddings=True</code> o verifica la norma de tus vectores.</p>
 <h2>3. Cuando NO fine-tunear: la decision que te ahorra semanas</h2>
 <p>Antes de tocar una sola linea, validá esto:</p>
 <ol>
@@ -177,15 +177,15 @@ Embedding vector d-dimensional</code></pre>
   <li><strong>Tienes un set de evaluacion hold-out.</strong> Sin esto, estas tirando dados.</li>
   <li><strong>El cuello de botella es retrieval, no generacion.</strong> Si tu LLM ignora el contexto, fine-tune de embeddings no lo arregla.</li>
 </ol>
-<p>Si alguna falla, alternativas en orden: mejor prompting del LLM, BM25 hibrido, query expansion, re-ranker (cross-encoder) sobre el modelo base. El re-ranker solo es a menudo 5x mas impacto que fine-tuning de bi-encoder por el mismo esfuerzo.</p>
+<p>Si alguna falla, alternativas en orden: mejor prompting del LLM, BM25 hibrido, query expansion, re-ranker (cross-encoder) sobre el modelo base. El re-ranker solo suele dar mas impacto por unidad de esfuerzo que fine-tunear el bi-encoder, aunque depende de tu caso: mide.</p>
 <h2>4. Implementacion production-ready</h2>
 <h3>4.1 Tipos de datos que necesitas</h3>
 <p>Cuatro formatos canonicos:</p>
 <ul>
   <li><strong>Par positivo</strong>: <code>(query, relevant_doc)</code> — el caso minimo viable. Funciona con <code>MultipleNegativesRankingLoss</code> y degradacion elegante con <code>CosineSimilarityLoss</code>.</li>
-  <li><strong>Tripletas</strong>: <code>(anchor, positive, negative)</code> — para <code>ContrastiveLoss</code> o <code>TripletLoss</code>. Mas senal por par pero mas caro de construir.</li>
+  <li><strong>Tripletas</strong>: <code>(anchor, positive, negative)</code> — para <code>TripletLoss</code> (o <code>MultipleNegativesRankingLoss</code>, que tambien acepta el negativo explicito). Mas senal por par pero mas caro de construir.</li>
   <li><strong>Hard negatives minados</strong>: <code>(query, relevant_doc, hard_neg_1, hard_neg_2, ...)</code> — donde el negativo es plausible pero incorrecto (cosine 0.7-0.9 con la query en el modelo base).</li>
-  <li><strong>Etiquetas escalares</strong>: <code>(sentence_a, sentence_b, score)</code> — para <code>CoSENTLoss</code> o <code>CosineSimilarityLoss</code>. Util cuando tu ground truth viene de anotadores humanos con escala 0-5.</li>
+  <li><strong>Etiquetas escalares</strong>: <code>(sentence_a, sentence_b, score)</code> — para <code>CoSENTLoss</code> o <code>CosineSimilarityLoss</code>. Util cuando tu ground truth viene de anotadores humanos con escala 0-5 (normalizala a 0-1 para <code>CosineSimilarityLoss</code>).</li>
 </ul>
 <h3>4.2 Motor de entrenamiento: que loss elegir</h3>
 <table>
@@ -206,7 +206,7 @@ Embedding vector d-dimensional</code></pre>
 </tr>
 <tr>
   <td><code>ContrastiveLoss</code></td>
-  <td>Tripletas</td>
+  <td>Pares etiquetados (1/0)</td>
   <td>Baja (margen explicito)</td>
   <td>Corpus pequeno (<5K pares).</td>
 </tr>
@@ -228,27 +228,32 @@ Embedding vector d-dimensional</code></pre>
 <h3>4.3 Utilidades de minado y evaluacion</h3>
 <p>Dos piezas criticas que casi nadie usa y deberia:</p>
 <ul>
-  <li><strong><code>mine_hard_negatives</code></strong>: encuentra los top-k documentos mas similares a cada query pero que <strong>no</strong> son relevantes. Esto convierte tu modelo base de un Retrieval@10 mediocre a un Retrieval@10 brutal en una sola pasada.</li>
+  <li><strong><code>mine_hard_negatives</code></strong>: encuentra los top-k documentos mas similares a cada query pero que <strong>no</strong> son relevantes. Esto no cambia el modelo: te arma los datos de entrenamiento que mas senal aportan (negativos dificiles), y entrenar con ellos suele mejorar Retrieval@10 de forma notable.</li>
   <li><strong><code>InformationRetrievalEvaluator</code></strong>: calcula nDCG@10, MRR@10, Recall@10, MAP@100 sobre un set (queries, corpus, qrels). <strong>Es la unica forma seria de comparar dos modelos de embeddings.</strong></li>
 </ul>
 <h2>5. Codigo ejecutable de punta a punta</h2>
 <p>Instalacion primero, pinneada para reproducibilidad:</p>
-<pre><code class="language-bash">uv add "sentence-transformers&gt;=3.0" "datasets&gt;=2.20" "torch&gt;=2.1"</code></pre>
+<pre><code class="language-bash">uv add "sentence-transformers[train]&gt;=3.3" "datasets&gt;=2.20" "torch&gt;=2.1" faiss-cpu</code></pre>
 <p>Pipeline completo con hard negative mining y evaluacion:</p>
 <pre><code class="language-python">import logging
+
 import torch
 from datasets import load_dataset
-from sentence_transformers import SentenceTransformer
-from sentence_transformers.util import mine_hard_negatives
+from sentence_transformers import (
+    SentenceTransformer,
+    SentenceTransformerTrainer,
+    SentenceTransformerTrainingArguments,
+)
 from sentence_transformers.evaluation import InformationRetrievalEvaluator
-from sentence_transformers.losses import MultipleNegativesRankingLoss, ContrastiveLoss
-from torch.utils.data import DataLoader
+from sentence_transformers.losses import MultipleNegativesRankingLoss
+from sentence_transformers.training_args import BatchSamplers
+from sentence_transformers.util import mine_hard_negatives
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("finetune-embeddings")
 
-# 1) Modelo base: bge-base-es (multilingual, 768d, 100M params)
-BASE_MODEL = "BAAI/bge-base-es-v1.5"
+# 1) Modelo base: multilingue (incluye espanol), 768d, ~278M params
+BASE_MODEL = "sentence-transformers/paraphrase-multilingual-mpnet-base-v2"
 OUTPUT_DIR = "./models/legal-es-embeddings-v1"
 
 # 2) Cargar dataset de pares positivos desde Hub o local
@@ -257,54 +262,37 @@ raw = load_dataset("json", data_files="pares_legales.jsonl", split="train")
 assert "anchor" in raw.column_names and "positive" in raw.column_names
 logger.info("Pares cargados: %d", len(raw))
 
-# 3) Modelo en fp16 si hay GPU, fp32 si no
+# 3) Modelo en fp32; la mixed precision (fp16) se activa en los training args
 device = "cuda" if torch.cuda.is_available() else "cpu"
 model = SentenceTransformer(BASE_MODEL, device=device)
-if device == "cuda":
-    model = model.half()
 
-# 4) Hard negative mining con el modelo base
-# Requisito: ~50 negativos por par para que la senal sea robusta
-corpus_unique = list(set(raw["positive"]))
-hard_negs_dataset = mine_hard_negatives(
+# 4) Hard negative mining con el modelo base (sentence-transformers &gt;= 3.3)
+# Devuelve filas (anchor, positive, negative_1, ..., negative_3)
+train_dataset = mine_hard_negatives(
+    dataset=raw,
     model=model,
-    corpus=corpus_unique,
-    queries=raw["anchor"],
-    num_negatives=50,
+    anchor_column_name="anchor",
+    positive_column_name="positive",
+    num_negatives=3,
+    range_min=10,             # salta los primeros puestos: suelen ser falsos negativos
+    max_score=0.85,           # descarta candidatos casi identicos al positivo
+    relative_margin=0.05,     # el negativo debe puntuar claramente menos que el positivo
+    sampling_strategy="top",
     batch_size=128,
-    use_faiss=True,           # requiere faiss-cpu; sino se cae a torch
-    faiss_top_k=200,
-    margin=0.15,              # filtra negativos triviales (cosine &lt; margin)
-    return_miner=True,
+    use_faiss=True,           # requiere faiss-cpu o faiss-gpu
+    output_format="n-tuple",
 )
+logger.info("Total ejemplos de entrenamiento: %d", len(train_dataset))
 
-# 5) Construir InputExamples con multiples negativos por anchor
-# Formato: InputExample(texts=[anchor, positive, neg1, neg2, ..., negN])
-train_examples = []
-for row in hard_negs_dataset:
-    texts = [row["anchor"], row["positive"]] + row["negative"]
-    train_examples.append(InputExample(texts=texts))
-
-logger.info("Total ejemplos de entrenamiento: %d", len(train_examples))
-
-# 6) Dataloader y loss
-BATCH_SIZE = 64  # mas alto = mas negativos in-batch = mas senal
-train_loader = DataLoader(
-    train_examples,
-    shuffle=True,
-    batch_size=BATCH_SIZE,
-    collate_fn=model.smart_batching_collate,
-    num_workers=2,
-    pin_memory=(device == "cuda"),
-)
+# 5) Loss: usa los positivos y los negativos explicitos de todo el batch
 train_loss = MultipleNegativesRankingLoss(model, scale=20.0)  # tau=0.05
 
-# 7) Evaluador: nDCG@10 y Recall@10 sobre hold-out
-# Formato esperado: queries {id: text}, corpus {id: text}, relevant_docs {qid: [doc_ids]}
+# 6) Evaluador: nDCG@10 y Recall@10 sobre hold-out
+# Formato esperado: queries {id: text}, corpus {id: text}, relevant_docs {qid: {doc_ids}}
 eval_dataset = load_dataset("json", data_files="eval_legal.jsonl", split="train")
 queries = {str(i): row["anchor"] for i, row in enumerate(eval_dataset)}
 corpus = {str(i): row["positive"] for i, row in enumerate(eval_dataset)}
-relevant_docs = {str(i): [str(i)] for i in range(len(eval_dataset))}
+relevant_docs = {str(i): {str(i)} for i in range(len(eval_dataset))}
 
 evaluator = InformationRetrievalEvaluator(
     queries=queries,
@@ -313,38 +301,47 @@ evaluator = InformationRetrievalEvaluator(
     name="legal-eval",
     ndcg_at_k=[10],
     mrr_at_k=[10],
-    recall_at_k=[10, 100],
+    precision_recall_at_k=[10, 100],
     show_progress_bar=True,
 )
 
-# 8) Warmup al 10% de los pasos, lr bajo para no destruir el pre-training
-EPOCHS = 3
-total_steps = len(train_loader) * EPOCHS
-warmup_steps = int(total_steps * 0.1)
+# 7) Warmup al 10% de los pasos, lr bajo para no destruir el pre-training
+BATCH_SIZE = 64  # mas alto = mas negativos in-batch = mas senal
+args = SentenceTransformerTrainingArguments(
+    output_dir=OUTPUT_DIR,
+    num_train_epochs=3,
+    per_device_train_batch_size=BATCH_SIZE,
+    learning_rate=2e-5,
+    warmup_ratio=0.1,
+    lr_scheduler_type="cosine",
+    fp16=(device == "cuda"),                  # mixed precision solo con GPU
+    batch_sampler=BatchSamplers.NO_DUPLICATES,  # evita falsos negativos in-batch
+    eval_strategy="steps",
+    eval_steps=500,
+    save_strategy="steps",
+    save_steps=500,
+    logging_steps=100,
+)
 
-# 9) Fit
-model.fit(
-    train_objectives=[(train_loader, train_loss)],
-    epochs=EPOCHS,
-    warmup_steps=warmup_steps,
-    optimizer_params={"lr": 2e-5},
-    scheduler="warmupcosine",
+# 8) Entrenar y guardar
+trainer = SentenceTransformerTrainer(
+    model=model,
+    args=args,
+    train_dataset=train_dataset,
+    loss=train_loss,
     evaluator=evaluator,
-    evaluation_steps=500,
-    output_path=OUTPUT_DIR,
-    save_best_model=True,
-    show_progress_bar=True,
-    log_steps=100,
 )
+trainer.train()
+model.save_pretrained(OUTPUT_DIR)
 
-# 10) Verificacion final
-final_score = evaluator(model, output_path=OUTPUT_DIR)
-logger.info("nDCG@10 final: %.4f", final_score)</code></pre>
+# 9) Verificacion final
+metrics = evaluator(model)
+logger.info("nDCG@10 final: %.4f", metrics[evaluator.primary_metric])</code></pre>
 <p>Tres cosas que pican si no las configuras:</p>
 <ul>
   <li><code>BATCH_SIZE</code> es tu hiperparametro mas importante para <code>MultipleNegativesRankingLoss</code>. Con batch_size=8 tenes 7 negativos in-batch; con batch_size=128 tenes 127. Mas alto = mas senal gratis.</li>
-  <li><code>pin_memory=True</code> solo si tenes CUDA. En CPU explota memoria.</li>
-  <li><code>fp16</code> reduce VRAM a la mitad pero <code>MultipleNegativesRankingLoss</code> con fp16 puede divergir en loss. Si pasa, volve a fp32 y bajá batch size.</li>
+  <li><code>BatchSamplers.NO_DUPLICATES</code>: si el mismo texto aparece dos veces en un batch, el duplicado cuenta como negativo in-batch y es un falso negativo que te empuja el loss al lado equivocado.</li>
+  <li><code>fp16</code> (mixed precision) ahorra VRAM y acelera, pero si ves el loss inestable o NaN, prueba <code>bf16</code> o vuelve a fp32 y baja el learning rate.</li>
 </ul>
 <p>Inferencia post-fine-tuning:</p>
 <pre><code class="language-python">from sentence_transformers import SentenceTransformer
@@ -354,12 +351,12 @@ model = SentenceTransformer("./models/legal-es-embeddings-v1", device="cuda")
 # Embeddings normalizados L2 listos para cosine o dot product
 emb = model.encode(
     ["clausula de indemnizacion por incumplimiento"],
-    normalize_embeddings=True,   # default True, pero se explicito
+    normalize_embeddings=True,   # default False: pidelo explicito
     convert_to_tensor=True,
     show_progress_bar=False,
 )
 
-# Busqueda con sentence-transformers (usa faiss si esta instalado)
+# Busqueda exacta con sentence-transformers (torch, sin indice ANN)
 from sentence_transformers.util import semantic_search
 
 corpus_emb = model.encode(corpus_texts, batch_size=128, normalize_embeddings=True, convert_to_tensor=True)
@@ -367,19 +364,19 @@ hits = semantic_search(emb, corpus_emb, top_k=10)</code></pre>
 <h2>6. Debugging: cuando algo sale mal</h2>
 <p><strong>Loss no baja o se va a NaN en las primeras 200 steps.</strong> LR demasiado alto o fp16 inestable. Bajar a 1e-5, volver a fp32, y revisar que no haya duplicados entre anchor y positive (corrompe el softmax).</p>
 <p><strong>nDCG@10 mejora en train pero cae en eval.</strong> Overfitting por muchas epocas o pares muy parecidos entre train y eval. Soluciones: cortar a 2 epocas, agregar dropout, asegurar split estratificado por dominio de documento.</p>
-<p><strong>Hard negative mining devuelve negativos triviales.</strong> Tu <code>margin</code> es muy bajo. Subir a 0.2-0.3. Tambien validar que el corpus de minado este limpio (sin duplicados).</p>
+<p><strong>Hard negative mining devuelve negativos triviales.</strong> Los filtros de <code>mine_hard_negatives</code> (<code>range_min</code>, <code>max_score</code>, <code>relative_margin</code>) estan muy sueltos: ajustalos. Cuidado con el extremo contrario: un negativo casi identico al positivo es un falso negativo y rompe el entrenamiento. Tambien validar que el corpus de minado este limpio (sin duplicados).</p>
 <p><strong>El modelo fine-tuneado es PEOR que el base.</strong> Casi siempre es data leakage o labels invertidos. Imprimir 10 pares (anchor, positive) y leerlos a ojo. Despues verificar con un test simple:</p>
 <pre><code class="language-python">from sentence_transformers import SentenceTransformer
 
 m = SentenceTransformer("./models/legal-es-embeddings-v1")
 emb = m.encode(["termino A correcto", "termino B sinonimo", "termino C opuesto"])
-print(m.similarity(emb, emb))  # diagonal debe ser alta, fuera de diagonal baja</code></pre>
+print(m.similarity(emb, emb))  # la diagonal siempre es 1; mira A-B (debe ser alta) y A-C (debe ser baja)</code></pre>
 <p><strong>Loss baje pero retrieval@k igual.</strong> Tu evaluador esta mal armado. Asegurate de que el corpus del evaluator sea distinto del corpus de training, y que las <code>relevant_docs</code> reflejen ground truth real, no la identidad.</p>
 <h2>7. Optimizaciones que importan en produccion</h2>
 <ol>
-  <li><strong>Mixed precision + gradient accumulation.</strong> Si tu GPU no aguanta batch=128, simularlo con 4 steps de accumulation a batch=32. La senal es equivalente.</li>
+  <li><strong>Mixed precision + batch grande sin VRAM.</strong> Gradient accumulation NO sirve para esto con <code>MultipleNegativesRankingLoss</code>: cada micro-batch solo ve sus propios negativos in-batch, asi que 4 pasos de batch=32 no equivalen a batch=128. Para batch grande real usa <code>CachedMultipleNegativesRankingLoss</code> (GradCache), que si calcula el loss sobre todo el batch.</li>
 </ol>
-<ol>
+<ol start="2">
   <li><strong>MatryoshkaLoss para embeddings multi-resolucion.</strong> Si necesitas 768d para unas queries y 128d para otras (latencia), <code>MatryoshkaLoss</code> entrena el modelo para que los primeros $k$ dims ya sirvan. Compatible con <code>MultipleNegativesRankingLoss</code> y un cambio de 3 lineas:</li>
 </ol>
 <pre><code class="language-python">from sentence_transformers.losses import MatryoshkaLoss
@@ -387,25 +384,25 @@ print(m.similarity(emb, emb))  # diagonal debe ser alta, fuera de diagonal baja<
 inner = MultipleNegativesRankingLoss(model, scale=20.0)
 train_loss = MatryoshkaLoss(
     model,
-    inner_loss=inner,
+    loss=inner,
     matryoshka_dims=[768, 512, 256, 128, 64],
     matryoshka_weights=[1.0, 1.0, 1.0, 1.0, 1.0],
 )</code></pre>
-<ol>
-  <li><strong>Caching de embeddings del corpus.</strong> El corpus no cambia en cada inferencia. Computalo una vez, guardalo en disco o FAISS, y solo re-embebe las queries. Te lleva el retrieval de 200ms a 5ms para un corpus de 100K docs.</li>
+<ol start="3">
+  <li><strong>Caching de embeddings del corpus.</strong> El corpus no cambia en cada inferencia. Computalo una vez, guardalo en disco o FAISS, y solo re-embebe las queries. Pasas de re-embeber todo el corpus en cada consulta (inviable) a embeber una query y hacer una busqueda vectorial de pocos milisegundos.</li>
 </ol>
-<ol>
-  <li><strong>Quantizacion para inferencia.</strong> <code>model = model.quantize(...)</code> con bitsandbytes 4-bit reduce VRAM 4x. Cosine similarity se degrada <0.5% en la mayoria de los casos, suficiente para retrieval.</li>
+<ol start="4">
+  <li><strong>Quantizacion para inferencia.</strong> Son dos cosas distintas: cuantizar los embeddings de salida (<code>sentence_transformers.quantization.quantize_embeddings</code>, int8 o binario) para achicar el indice, y cuantizar el modelo (por ejemplo ONNX int8 con <code>backend="onnx"</code>) para inferir mas rapido. En ambos casos mide recall contra fp32: la perdida depende del modelo y de tus datos.</li>
 </ol>
-<ol>
+<ol start="5">
   <li><strong>Re-ranker en cascada.</strong> Bi-encoder (tu modelo fine-tuneado) para top-100, luego cross-encoder (<code>cross-encoder/ms-marco-MiniLM-L-6-v2</code> o fine-tuneado en tu dominio) sobre top-100 para top-10 final. Aplica el re-ranker solo a los candidatos que pasan el corte.</li>
 </ol>
-<ol>
-  <li><strong>Frontera GPU vs CPU.</strong> Si el corpus es chico (<50K docs) y la latencia importa, fine-tunea un modelo chico (all-MiniLM-L6-v2 con 22M params) y servilo en CPU con ONNX. Sale 4x mas barato que mantener una GPU prendida.</li>
+<ol start="6">
+  <li><strong>Frontera GPU vs CPU.</strong> Si el corpus es chico (<50K docs) y la latencia importa, fine-tunea un modelo chico (all-MiniLM-L6-v2 con 22M params) y servilo en CPU con ONNX. Suele salir bastante mas barato que mantener una GPU prendida (haz la cuenta con tus precios y tu trafico).</li>
 </ol>
 <h2>Conclusion</h2>
 <p>Fine-tuning de embeddings con sentence-transformers y contrastive learning no es magia ni tampoco rocket science: es geometria. Estas deformando un espacio latente para que la distancia coseno entre conceptos refleje la semantica de TU dominio, no la de Wikipedia. La pieza central es la funcion de perdida (InfoNCE bajo el disfraz de <code>MultipleNegativesRankingLoss</code>), el hiperparametro que mas mueve la aguja es el batch size efectivo, y la pieza que la mayoria se salta es la evaluacion con <code>InformationRetrievalEvaluator</code>. Sin evaluacion hold-out estas fine-tuneando a ciegas, y el sobreajuste te va a morder.</p>
-<p>Si tuvieras que priorizar tres cosas: armar un set de validacion serio antes de tocar el modelo, minar hard negatives con el modelo base antes de entrenar, y cortar a 2-3 epocas con lr bajo (2e-5). Eso solo te pone 80% del camino. El resto es iterar con los datos y leer los fallos del evaluador.</p>
+<p>Si tuvieras que priorizar tres cosas: armar un set de validacion serio antes de tocar el modelo, minar hard negatives con el modelo base antes de entrenar, y cortar a 2-3 epocas con lr bajo (2e-5). Eso solo te pone la mayor parte del camino. El resto es iterar con los datos y leer los fallos del evaluador.</p>
 <p>Si llegaste hasta aca con el codigo corriendo, ya estas en el percentil que no improvisa embeddings en produccion. Ahora si, pilas con el set de validacion: ahi es donde se gana o se pierde todo.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">

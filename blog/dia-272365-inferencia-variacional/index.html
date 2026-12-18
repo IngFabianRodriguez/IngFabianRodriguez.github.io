@@ -133,11 +133,11 @@ nav {
 <p>OpenTelemetry hace exactamente eso con tu pipeline: pone "electrodos" en cada hop (retriever, embedder, reranker, LLM, tool_call), captura el trazado como una jerarquia de spans, y te entrega la senal para que tu (el SRE / ML engineer) la lea despues. LangSmith es el cardiologo especialista: entiende el sistema cardiovascular especifico de los LLMs (tokens, prompts, modelos, evaluaciones) y te dice no solo "hay algo raro" sino "el reranker devolvio top-1 con score 0.31 y le metiste 4000 tokens al contexto, mi rey". Los custom spans son los electrodos extra que el Holter generico no trae: cuando necesitas medir algo que OTel no sabe que existe (el tamano exacto del contexto despues del rerank, o el score de similitud coseno entre query y chunk seleccionado).</p>
 <p>La diferencia clave: las herramientas clasicas (Datadog APM, New Relic) te dicen cuanto tardo la llamada. La observabilidad de LLM te dice cuanto costo, con que modelo, en que prompt, contra que contexto, y si la respuesta habria cambiado con un modelo mas barato. Esa diferencia es la que paga la nomina. Y mira, no hay fiesta: la mayoria de empresas que conozco descubren esto el dia que les toca explicar una factura de cuatro cifras.</p>
 <h3>1.2 La matematica formal: entropia de eventos y cota de muestreo</h3>
-<p>Una traza no es una secuencia arbitraria de eventos: es una realization de un proceso estocastico. Si modelamos cada traza como una secuencia $E = (e_1, e_2, \ldots, e_n)$ donde cada $e_i$ pertenece a un alfabeto finito de tipos de span (retriever, embedder, llm, tool_call, guardrail), entonces la distribucion empirica del alfabeto en una ventana de tiempo te da una primera estadistica de salud del sistema.</p>
+<p>Una traza no es una secuencia arbitraria de eventos: es una realizacion de un proceso estocastico. Si modelamos cada traza como una secuencia $E = (e_1, e_2, \ldots, e_n)$ donde cada $e_i$ pertenece a un alfabeto finito de tipos de span (retriever, embedder, llm, tool_call, guardrail), entonces la distribucion empirica del alfabeto en una ventana de tiempo te da una primera estadistica de salud del sistema.</p>
 <p>La entropia de Shannon de esa distribucion es:</p>
 $$H(E) = -\sum_{i=1}^{k} p_i \log_2 p_i$$
 <p>donde $p_i$ es la frecuencia relativa del tipo de evento $i$ en la ventana y $k$ es el tamano del alfabeto. Si tu pipeline siempre hace lo mismo (retrieve -> embed -> rerank -> llm), la entropia tiende a un maximo estable cercano a $\log_2 k$. Una caida brusca de $H$ indica que algun hop dejo de ejecutarse (el retriever fallo y el guardrail corto el flujo). Un aumento indica que entraron caminos no contemplados (un tool_call nuevo, un fallback que no estaba en el diseno). Es tu latido: ritmo estable es salud, arritmia requiere cardiologo.</p>
-<p>Para muestreo (sampling), la cota clasica de poblacion finita aplica. Si queremos estimar la proporcion de trazas "anomalas" (latencia > p99 o costo > umbral) con margen de error $e$ y nivel de confianza $(1-\alpha)$:</p>
+<p>Para muestreo (sampling), la cota clasica para estimar una proporcion (poblacion grande) aplica. Si queremos estimar la proporcion de trazas "anomalas" (latencia > p95 o costo > umbral) con margen de error $e$ y nivel de confianza $(1-\alpha)$:</p>
 $$n \geq \frac{z_{\alpha/2}^2 \, p (1-p)}{e^2}$$
 <p>con $z_{\alpha/2} = 1.96$ para 95% de confianza. Para $p = 0.05$ (5% de trazas anomalas esperadas) y $e = 0.01$ necesitas $n \geq 1825$ muestras. Ese es el tamano minimo para que tu head sampling sea estadisticamente valido. Pero a esa escala LLM en volumen normal deja de cerrar el presupuesto: mejor tail-based sampling, que es lo que detallamos en la seccion 7.</p>
 <h2>2. Mecanismo interno — como OpenTelemetry muerde la tuberia</h2>
@@ -160,7 +160,7 @@ $$n \geq \frac{z_{\alpha/2}^2 \, p (1-p)}{e^2}$$
   <li><strong>El backend</strong> almacena y sirve queries. Aqui LangSmith entra como backend especializado: entiende conceptos GenAI (tokens, modelos, prompts) que un backend generico ignora, y permite reproducir runs en su playground.</li>
 </ol>
 <p>La pieza clave es el <strong>W3C Trace Context</strong>: cada span lleva un <code>trace_id</code> (128 bits, identifica la traza completa), un <code>span_id</code> (64 bits, identifica al span especifico), un <code>parent_span_id</code> (de quien depende) y un <code>trace_flags</code> (1 byte, bit <code>sampled</code>). Esto se serializa como dos headers HTTP: <code>traceparent</code> y <code>tracestate</code>. Cuando LangSmith recibe un span, busca el <code>traceparent</code> y se engancha al mismo <code>trace_id</code>, asi tu UI tiene correlacion perfecta entre las trazas OTel y los runs de LangSmith.</p>
-$$`\text{traceparent} = \text{version} \mid\mid \text{trace\_id} \mid\mid \text{span\_id} \mid\mid \text{flags}`$$
+$$\text{traceparent} = \text{version} \text{-} \text{trace\_id} \text{-} \text{span\_id} \text{-} \text{flags}$$
 <p>Un error clasico que te roba horas: olvidarse de propagar <code>traceparent</code> cuando el request cruza un message queue (Kafka, SQS, RabbitMQ). El span queda huerfano, el arbol de trazas se rompe, y aparecen esos huecos de 15 segundos que eran el origen exacto del incidente del martes a las 2:47am. Pilas con esto en cada hop async.</p>
 <h2>3. Uso directo — los 5 minutos que te salvan la noche</h2>
 <p>Si nunca has usado OpenTelemetry, lo minimo viable es esto. Copialo, pegalo, ejecutalo:</p>
@@ -196,15 +196,15 @@ with tracer.start_as_current_span("rag.query") as span:
 <h3>4.1 Tipos: Span, Event, Link, Attribute, Status</h3>
 <p>En OTel todo es un <code>Span</code>. Un span tiene:</p>
 <ul>
-  <li><strong>name</strong>: <code>openai.chat</code> (convenio recomendado: <code>&lt;vendor>.&lt;api></code>)</li>
+  <li><strong>name</strong>: <code>openai.chat</code> (la convencion GenAI de OTel sugiere <code>{operacion} {modelo}</code>, por ejemplo <code>chat gpt-4o-mini</code>; aqui usamos <code>&lt;vendor>.&lt;api></code> por legibilidad)</li>
   <li><strong>kind</strong>: <code>INTERNAL</code>, <code>CLIENT</code>, <code>SERVER</code>, <code>PRODUCER</code>, <code>CONSUMER</code></li>
   <li><strong>start_time / end_time</strong>: timestamps en nanosegundos (int64)</li>
-  <li><strong>attributes</strong>: pares clave-valor (deben ser low cardinality o revientas el storage)</li>
+  <li><strong>attributes</strong>: pares clave-valor (ojo con la cardinalidad de los que uses como dimension de metricas o como indice del backend)</li>
   <li><strong>events</strong>: eventos con timestamp dentro del span (ej. "primer chunk recibido")</li>
   <li><strong>links</strong>: referencias a otros spans causalmente relacionados pero no como padre (ej. el span de un cache hit apunta al span original del miss)</li>
   <li><strong>status</strong>: <code>OK</code>, <code>ERROR</code> (con descripcion), <code>UNSET</code></li>
 </ul>
-<p>La convencion semantica para GenAI (estabilizada en el Semantic Conventions de OTel en 2024) define atributos canon:</p>
+<p>La convencion semantica para GenAI de OTel (todavia en estado experimental, con nombres <code>gen_ai.*</code>; verifica la version vigente) define atributos canon. Aqui los simplificamos (en la spec, <code>gen_ai.response.finish_reasons</code> es un arreglo) y los de costo y <code>retrieval.documents</code> son extensiones propias de este articulo, no parte del estandar:</p>
 <table>
 <thead>
 <tr>
@@ -215,48 +215,48 @@ with tracer.start_as_current_span("rag.query") as span:
 </thead>
 <tbody>
 <tr>
-  <td><code>genai.system</code></td>
+  <td><code>gen_ai.system</code></td>
   <td>str (enum)</td>
   <td><code>openai</code>, <code>anthropic</code>, <code>bedrock</code></td>
 </tr>
 <tr>
-  <td><code>genai.request.model</code></td>
+  <td><code>gen_ai.request.model</code></td>
   <td>str (enum)</td>
   <td><code>gpt-4o-mini</code>, <code>claude-3-5-sonnet</code></td>
 </tr>
 <tr>
-  <td><code>genai.request.max_tokens</code></td>
+  <td><code>gen_ai.request.max_tokens</code></td>
   <td>int</td>
   <td><code>1024</code></td>
 </tr>
 <tr>
-  <td><code>genai.usage.input_tokens</code></td>
+  <td><code>gen_ai.usage.input_tokens</code></td>
   <td>int</td>
   <td><code>847</code></td>
 </tr>
 <tr>
-  <td><code>genai.usage.output_tokens</code></td>
+  <td><code>gen_ai.usage.output_tokens</code></td>
   <td>int</td>
   <td><code>213</code></td>
 </tr>
 <tr>
-  <td><code>genai.usage.cost</code></td>
+  <td><code>gen_ai.usage.cost</code></td>
   <td>float (USD)</td>
-  <td><code>0.000127</code></td>
+  <td><code>0.000255</code></td>
 </tr>
 <tr>
-  <td><code>genai.response.finish_reason</code></td>
+  <td><code>gen_ai.response.finish_reason</code></td>
   <td>enum</td>
   <td><code>stop</code>, <code>length</code>, <code>tool_calls</code></td>
 </tr>
 <tr>
-  <td><code>genai.retrieval.documents</code></td>
+  <td><code>gen_ai.retrieval.documents</code></td>
   <td>int</td>
   <td><code>8</code></td>
 </tr>
 </tbody>
 </table>
-<p>Regla de oro de cardinality: <code>system</code>, <code>model</code>, <code>finish_reason</code> son enumerados finitos, OK como atributos. Pero <code>usage.input_tokens</code> es un int de rango amplio: si lo mandas como attribute de cada span te revientas el index del backend en horas. Para series temporales (p99, p95, promedio por minuto) usa <strong>metrics</strong> de OTel, no attributes. Atributo para "este span uso 847 tokens", metric para "p99 de tokens en ventana 5min".</p>
+<p>Regla de oro de cardinality: <code>system</code>, <code>model</code>, <code>finish_reason</code> son enumerados finitos, OK como dimension de metricas. <code>usage.input_tokens</code> es un int de rango amplio: va como attribute del span (asi lo define la convencion), pero nunca como label de una metrica, porque cada valor distinto crea una serie nueva y te revienta el backend de metricas. Para series temporales (p99, p95, promedio por minuto) usa <strong>metrics</strong> de OTel (histogramas), no attributes. Atributo para "este span uso 847 tokens", metric para "p99 de tokens en ventana 5min".</p>
 <h3>4.2 Motor: TracerProvider, BatchSpanProcessor, OTLP</h3>
 <p>El motor que recomendaria en produccion, agnóstico de vendor:</p>
 <pre><code class="language-python">from opentelemetry.sdk.trace.export import BatchSpanProcessor
@@ -301,17 +301,19 @@ def traced(span_name: str, **attrs):
         return wrapper
     return decorator
 
-@traced("retriever.search", retriever.kind="hybrid")
+@traced("retriever.search", **{"retriever.kind": "hybrid"})
 def hybrid_search(query: str, top_k: int = 8):
-    # tu logica aqui, atributos dinamicos van dentro del span
-    with tracer.get_current_span().get_span_context():
-        ...</code></pre>
-<p>Atributos estaticos (el <code>kind="hybrid"</code>) en el decorador. Atributos dinamicos (argumentos variables, ids, conteos) en el <code>with</code> explicito dentro de la funcion. Mezclar los dos te lleva a spans ilegibles.</p>
+    # tu logica aqui, atributos dinamicos van en el span activo
+    trace.get_current_span().set_attribute("retriever.top_k", top_k)
+    ...</code></pre>
+<p>Atributos estaticos (el <code>kind="hybrid"</code>) en el decorador. Atributos dinamicos (argumentos variables, ids, conteos) en el span activo (<code>trace.get_current_span()</code>) o en un <code>with</code> explicito dentro de la funcion. Mezclar los dos te lleva a spans ilegibles.</p>
 <h2>5. Ejemplos con codigo ejecutable</h2>
 <h3>Ejemplo 1 — Custom span sobre OpenAI con calculo de costo</h3>
 <pre><code class="language-python">import openai
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
+
+tracer = trace.get_tracer(__name__)
 
 # Pricing vigente al momento del articulo (verifica siempre; cambia seguido)
 PRICING = {
@@ -329,22 +331,22 @@ def chat_traced(client: openai.OpenAI, messages: list, model: str = "gpt-4o-mini
         "openai.chat",
         kind=trace.SpanKind.CLIENT,
         attributes={
-            "genai.system": "openai",
-            "genai.request.model": model,
-            "genai.request.message_count": len(messages),
-            "genai.request.max_tokens": kw.get("max_tokens", -1),
+            "gen_ai.system": "openai",
+            "gen_ai.request.model": model,
+            "gen_ai.request.message_count": len(messages),
+            "gen_ai.request.max_tokens": kw.get("max_tokens", -1),
         },
     ) as span:
         try:
             resp = client.chat.completions.create(model=model, messages=messages, **kw)
             u = resp.usage
-            span.set_attribute("genai.usage.input_tokens", u.prompt_tokens)
-            span.set_attribute("genai.usage.output_tokens", u.completion_tokens)
-            span.set_attribute("genai.usage.total_tokens", u.total_tokens)
-            span.set_attribute("genai.response.finish_reason", resp.choices[0].finish_reason)
-            span.set_attribute("genai.response.id", resp.id)
+            span.set_attribute("gen_ai.usage.input_tokens", u.prompt_tokens)
+            span.set_attribute("gen_ai.usage.output_tokens", u.completion_tokens)
+            span.set_attribute("gen_ai.usage.total_tokens", u.total_tokens)
+            span.set_attribute("gen_ai.response.finish_reason", resp.choices[0].finish_reason)
+            span.set_attribute("gen_ai.response.id", resp.id)
             span.set_attribute(
-                "genai.usage.estimated_cost_usd",
+                "gen_ai.usage.estimated_cost_usd",
                 estimate_cost_usd(model, u.prompt_tokens, u.completion_tokens),
             )
             return resp
@@ -352,7 +354,7 @@ def chat_traced(client: openai.OpenAI, messages: list, model: str = "gpt-4o-mini
             span.record_exception(exc)
             span.set_status(Status(StatusCode.ERROR, str(exc)))
             raise</code></pre>
-<p>Copia, pega, corre. Cambia <code>model</code> y <code>client</code> por los tuyos. Lo que ganas: cada llamada queda con tokens, costo, modelo y <code>finish_reason</code>. Si el cliente te dice "el mes se fue de presupuesto", abres LangSmith, filtras por <code>genai.usage.estimated_cost_usd > 0.05</code> y encuentras al usuario problematico en treinta segundos, de un solo golpe. Sin esto, ese filtro es imposible.</p>
+<p>Copia, pega, corre. Cambia <code>model</code> y <code>client</code> por los tuyos. Lo que ganas: cada llamada queda con tokens, costo, modelo y <code>finish_reason</code>. Si el cliente te dice "el mes se fue de presupuesto", abres LangSmith, filtras por <code>gen_ai.usage.estimated_cost_usd > 0.05</code> y encuentras al usuario problematico en treinta segundos, de un solo golpe. Sin esto, ese filtro es imposible.</p>
 <h3>Ejemplo 2 — LangSmith como backend OTel para debugging de prompts</h3>
 <pre><code class="language-python">import os
 os.environ["LANGCHAIN_TRACING_V2"] = "true"
@@ -384,7 +386,7 @@ result = chain.invoke(
     {"question": "que dice el articulo 47?", "context": ["art 47: ..."]},
     config={"metadata": {"tenant_id": "u_123"}},
 )</code></pre>
-<p>LangSmith intercepta cada llamada de LangChain y la envia como trace, manteniendo el <code>trace_id</code> compatible con W3C. El exporter OTel por separado cubre las llamadas que LangChain no toca (ej. una query a Postgres o una llamada a Redis). El resultado: un solo <code>trace_id</code> correlaciona LangSmith runs, OTel spans, y logs estructurados.</p>
+<p>LangSmith intercepta cada llamada de LangChain y la envia como run (con su propio id). Para que esos runs y tus spans OTel compartan el mismo <code>trace_id</code>, activa la integracion OpenTelemetry del SDK de LangSmith (<code>LANGSMITH_OTEL_ENABLED=true</code>; revisa la documentacion de tu version). El exporter OTel por separado cubre las llamadas que LangChain no toca (ej. una query a Postgres o una llamada a Redis). El resultado, con esa integracion activa: un solo <code>trace_id</code> correlaciona LangSmith runs, OTel spans, y logs estructurados.</p>
 <h3>Ejemplo 3 — Tail-based sampling para controlar volumen sin perder lo que duele</h3>
 <pre><code class="language-yaml"># otel-collector-config.yaml
 processors:
@@ -400,14 +402,14 @@ processors:
         type: latency
         latency: { threshold_ms: 2000 }
       - name: keep-expensive
-        type: string_attribute
-        string_attribute:
-          key: genai.usage.estimated_cost_usd
-          values: ["&gt;0.05"]
+        type: numeric_attribute
+        numeric_attribute:
+          key: gen_ai.usage.estimated_cost_usd
+          min_value: 0.05
       - name: probabilistic-baseline
         type: probabilistic
         probabilistic: { sampling_percentage: 5 }</code></pre>
-<p>Las tres primeras politicas son deterministicas: errores, lentos (>2s) y caros (>$0.05) siempre pasan. La cuarta es probabilistica para el ruido de fondo al toque. Asi dejas de tragar el 100% del trafico y conservas el 100% de lo que te despierta a las 3am. Storage cost baja entre 5x y 20x sin perder poder diagnostico.</p>
+<p>Las tres primeras politicas son deterministicas: errores, lentos (>2s) y caros (&gt;<span class="usd">$</span>0.05) siempre pasan. Las politicas se combinan con OR: basta que una coincida para conservar la traza. La cuarta es probabilistica para el ruido de fondo al toque. Asi dejas de tragar el 100% del trafico y conservas el 100% de lo que te despierta a las 3am. El storage baja en un orden de magnitud aproximado (depende de que tan pocas sean tus trazas anomalas; cifra ilustrativa) sin perder poder diagnostico.</p>
 <h2>6. Debugging — cuando el cost dashboard se vuelve rojo a las 3am</h2>
 <p>Caso tipico: lunes 7am, ticket de "el sistema esta lento". Abres tu UI de trazas. Sin OTel lo que tienes es <code>GET /api/chat 200 OK 12.4s</code>. Con OTel tienes esto:</p>
 <pre><code class="language-text">rag.query                                       12.4s  [OK]
@@ -419,27 +421,27 @@ processors:
 |  |- cross_encoder.inference                    1.15s  [OK]
 |- llm.generate                                  10.8s  [OK]
 |  |- openai.chat                                10.7s  [OK]
-|     - genai.usage.estimated_cost_usd = 0.42
+|     - gen_ai.usage.estimated_cost_usd = 0.42
 - guardrail.check                                0.05s  [OK]</code></pre>
 <p>Tres pistas saltan a la vista: <code>reranker</code> (1.2s) esta 10x por encima de su baseline historico, <code>llm.generate</code> (10.8s) esta 5x, y el costo explota. Hipotesis: el reranker esta mandando 50 chunks al LLM en vez de 8. Abres el span del reranker, lees <code>retriever.input.top_k=50</code> cuando deberia ser 8. Alguien cambio la config el viernes, no se acordo, y el lunes explota. Ese es el workflow real: span tree -> leaf span -> attributes -> causa raiz en minutos. Sin spans jerarquicos te toca hacer arqueologia de logs y rezar.</p>
 <p>Variante del mismo problema: el LLM devuelve <code>finish_reason=length</code> en el 20% de las llamadas. Eso indica que <code>max_tokens</code> esta corto o que el prompt crece sin control. Filtras <code>finish_reason=length</code> en la UI, encuentras al usuario que mete transcripciones de reunion enteras como contexto, le pones un <code>truncate_strategy</code>, caso cerrado.</p>
 <h2>7. Optimizaciones — lo que nadie te cuenta hasta que te explota</h2>
-<p><strong>Sampling inteligente.</strong> Head sampling (muestrear al inicio del span) es idiota para LLM: el span barato que filtras puede contener el unico caso donde el costo exploto. Tail sampling mira el span completo ya cerrado y decide. Configuralo como en el ejemplo 3 y duerme tranquilo.</p>
-<p><strong>Cardinality control.</strong> Si metes <code>user_id</code> (UUID) como attribute, te revientas los indices del backend en un dia y el storage se cuadruplica. En su lugar usa un counter metric (<code>rag.user.tokens</code>) con <code>user_id</code> como label solo si tienes menos de 10k usuarios activos. Para millones de usuarios hashea y trunca a 32 bits, o usa bucketing por tenant/cohort.</p>
+<p><strong>Sampling inteligente.</strong> Head sampling (decidir al abrir la traza) es idiota para LLM: la traza barata que descartas puede contener el unico caso donde el costo exploto. Tail sampling espera a que la traza este completa y decide. Configuralo como en el ejemplo 3 y duerme tranquilo.</p>
+<p><strong>Cardinality control.</strong> Si metes <code>user_id</code> (UUID) como label de una metrica, cada usuario es una serie nueva y te revientas el backend de metricas. En trazas va como attribute sin drama. En metricas (por ejemplo un counter <code>rag.user.tokens</code>) usa <code>user_id</code> como label solo si tienes menos de unos 10k usuarios activos; para millones, agrupa por tenant/cohort o por un bucket acotado (por ejemplo <code>hash(user_id) % 1024</code>).</p>
 <p><strong>Payloads grandes no van en spans.</strong> Los prompts reales pesan 50KB. Enviar eso en cada span es suicidio. OTel lo permite pero no gratis: hashea el payload (<code>sha256</code>), guarda el hash como attribute (<code>prompt.hash=sha256:9f...</code>), y manda el contenido completo a un store aparte (S3, GCS) linkeado por el hash. Cuando necesites el contenido real lo pides al store. Storage barato, trazabilidad intacta.</p>
-<p><strong>Drop noisy spans.</strong> El <code>httpx</code> interno de los SDK de OpenAI/Anthropic emite un span por cada conexion HTTP. Eso es ruido puro. Usa un custom sampler que descarte spans con <code>name=httpx.request</code> y <code>duration < 50ms</code>. Te ahorras 30% del trafico sin perder una sola traza que sirva.</p>
-<p><strong>Propagacion asincrona correcta.</strong> Cuando un span cruza un <code>await</code> y luego se reactiva en otro task (asyncio cancelado, thread pool, child process), el contexto se pierde si no serializas manualmente. Usa <code>contextvars</code> correctamente y, en operaciones multi-task, serializa con <code>trace.get_current_span().get_span_context()</code>. Sin esto, tu traza queda huerfana en el collector y parece que "se corto sola". Brutal para encontrar el origen horas despues.</p>
+<p><strong>Drop noisy spans.</strong> El <code>httpx</code> interno de los SDK de OpenAI/Anthropic emite un span por cada request HTTP cuando activas la instrumentacion de httpx. Eso es ruido puro. Usa un processor de filtrado en el collector (o una politica de tail sampling) que descarte spans con <code>name=httpx.request</code> y <code>duration &lt; 50ms</code>; un sampler dentro del SDK no sirve para esto porque decide al abrir el span, cuando todavia no existe la duracion. El ahorro depende de tu trafico, pero puede ser una fraccion importante del volumen sin perder una sola traza que sirva.</p>
+<p><strong>Propagacion asincrona correcta.</strong> Dentro de asyncio el contexto viaja en <code>contextvars</code> (cada task copia el contexto al crearse), asi que un <code>await</code> normal no lo pierde. Se pierde al saltar a un thread pool sin copiar el contexto (<code>run_in_executor</code>), a un child process o a una cola: ahi hay que serializarlo a mano con <code>opentelemetry.propagate.inject(carrier)</code> en el productor y <code>extract(carrier)</code> en el consumidor. Sin esto, tu traza queda huerfana en el collector y parece que "se corto sola". Brutal para encontrar el origen horas despues.</p>
 <p><strong>Evaluaciones inline.</strong> LangSmith permite correr evaluadores (otro LLM, regla, regex) sobre cada run. Para evitar costo doble hashea <code>input + output</code> y usa el cache del evaluador. Almacena el score del eval como attribute OTel (<code>eval.factual.score=0.87</code>). Asi tienes quality guard por traza y puedes correlacionar "los runs con score < 0.5 cuestan 3x mas" al instante.</p>
-<p><strong>Alertas utiles, no solo de latencia.</strong> Una alerta "p99 > 5s" es inutil cuando tu modelo es caro por diseno. Alerta por <code>cost_per_minute_window</code>, derivado del sumatorio de <code>genai.usage.estimated_cost_usd</code> en una ventana movil. Esa alerta es la que te salva el presupuesto y la que justifica el articulo de hoy. Configurala con dos umbrales: warn a 2x del promedio historico, critico a 5x. De una activan el on-call.</p>
+<p><strong>Alertas utiles, no solo de latencia.</strong> Una alerta "p99 > 5s" es inutil cuando tu modelo es caro por diseno. Alerta por <code>cost_per_minute_window</code>, derivado del sumatorio de <code>gen_ai.usage.estimated_cost_usd</code> en una ventana movil. Esa alerta es la que te salva el presupuesto y la que justifica el articulo de hoy. Configurala con dos umbrales: warn a 2x del promedio historico, critico a 5x. De una activan el on-call.</p>
 <h2>Conclusion</h2>
-<p>LLM Observability no es observabilidad clasica mas un dashboard bonito. Es la diferencia entre tener un cardiologo leyendo tu EKG con nomenclatura canonica o estar escuchando con un vaso de cristal pegado a la puerta del cuarto. OpenTelemetry te da la columna vertebral (vendor-neutral, estandar W3C-compatible, propagacion correta entre servicios). LangSmith te da el especialista (entiende tokens, prompts, modelos, y tiene el playground para reproducir cualquier run problematico). Los custom spans te dan lo que ninguno de los dos sabe por defecto: tu logica de negocio, que es donde viven las trampas reales (reranker desconfigurado, context overflow, tool_call recursivo).</p>
+<p>LLM Observability no es observabilidad clasica mas un dashboard bonito. Es la diferencia entre tener un cardiologo leyendo tu EKG con nomenclatura canonica o estar escuchando con un vaso de cristal pegado a la puerta del cuarto. OpenTelemetry te da la columna vertebral (vendor-neutral, estandar W3C-compatible, propagacion correcta entre servicios). LangSmith te da el especialista (entiende tokens, prompts, modelos, y tiene el playground para reproducir cualquier run problematico). Los custom spans te dan lo que ninguno de los dos sabe por defecto: tu logica de negocio, que es donde viven las trampas reales (reranker desconfigurado, context overflow, tool_call recursivo).</p>
 <p>Si te quedas con tres ideas del articulo, que sean estas:</p>
 <ol>
-  <li><strong>W3C Trace Context es el bus.</strong> Si no propagas <code>traceparent</code> en cada hop (HTTP, queue, async task, thread pool), todo lo demas se rompe. Pilas con los <code>await</code> y los child processes: la mitad de los "spans huerfanos" que veras en produccion vienen de ahi.</li>
-  <li><strong>Costo por traza, no solo latencia.</strong> Atributo <code>genai.usage.estimated_cost_usd</code> obligatorio en cada span de inferencia. Es tu senal mas valiosa en produccion, la que responde la pregunta que el CFO te va a hacer el viernes: "donde se fue la plata?".</li>
+  <li><strong>W3C Trace Context es el bus.</strong> Si no propagas <code>traceparent</code> en cada hop (HTTP, queue, async task, thread pool), todo lo demas se rompe. Pilas con los thread pools y los child processes: la mitad de los "spans huerfanos" que veras en produccion vienen de ahi.</li>
+  <li><strong>Costo por traza, no solo latencia.</strong> Atributo <code>gen_ai.usage.estimated_cost_usd</code> obligatorio en cada span de inferencia. Es tu senal mas valiosa en produccion, la que responde la pregunta que el CFO te va a hacer el viernes: "donde se fue la plata?".</li>
   <li><strong>Tail-based sampling sobre head-based.</strong> Las trazas que duelen (lentas, caras, con error, con alucinacion) siempre pasan. El ruido de fondo se muestrea al 5%. Asi no pagas storage por el 95% que no te importa y conservas el 100% de lo que te despierta a las 3am.</li>
 </ol>
-<p>Manana seguimos con el dia 273. Si tienes un pipeline donde el context window se desborda cada lunes sin falta, escribeme: hay un truco con <code>tiktoken</code> + un sliding window en el reanker que aun no he contado en el reto y que baja el costo promedio un 40% en casos reales. De nada.</p>
+<p>Manana seguimos con el dia 273. Si tienes un pipeline donde el context window se desborda cada lunes sin falta, escribeme: hay un truco con <code>tiktoken</code> + un sliding window en el reanker que aun no he contado en el reto y que baja el costo promedio de forma notable en los casos donde lo he probado. De nada.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-271365-probabilidad-avanzada/">Anterior</a>
