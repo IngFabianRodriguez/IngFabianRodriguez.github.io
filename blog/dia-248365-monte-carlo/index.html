@@ -131,7 +131,7 @@ nav {
 <ul>
 <li><strong>Es complejo</strong>: tres fases de entrenamiento (SFT, reward model, PPO)</li>
 <li><strong>Es inestable</strong>: PPO es sensible a hyperparámetros</li>
-<li><strong>Es costoso</strong>: necesita guardar dos modelos en memoria (policy y reference)</li>
+<li><strong>Es costoso</strong>: necesita guardar varios modelos en memoria (policy, reference, reward y value)</li>
 <li><strong>El reward model puede hacer gaming</strong>: encuentra shortcuts que maximizan el reward sin genuina mejora en calidad</li>
 </ul>
 
@@ -174,11 +174,13 @@ nav {
 
 <pre><code class="language-python">from transformers import AutoModelForCausalLM, AutoTokenizer
 from peft import LoraConfig, get_peft_model
-from trl import DPOTrainer
+from trl import DPOTrainer, DPOConfig
+from datasets import Dataset
 import torch
 
 # 1. Cargar modelo base y referencia
 model_name = "meta-llama/Llama-2-7b-hf"
+tokenizer = AutoTokenizer.from_pretrained(model_name)
 model = AutoModelForCausalLM.from_pretrained(
     model_name,
     torch_dtype=torch.bfloat16,
@@ -222,15 +224,14 @@ dpo_dataset = [
 ]
 
 # 4. Configurar y entrenar con DPO
+# beta es el hiperparámetro que controla la fuerza del KL penalty
+dpo_config = DPOConfig(output_dir="./dpo_model", beta=0.1, max_length=512)
 dpo_trainer = DPOTrainer(
     model=model,
-    model_ref=model_ref,
+    ref_model=model_ref,
     args=dpo_config,
-    beta=0.1,  # Hiperparámetro que controla fuerza del KL penalty
-    train_dataset=dpo_dataset,
-    tokenizer=tokenizer,
-    max_length=512,
-    max_target_length=256,
+    train_dataset=Dataset.from_list(dpo_dataset),
+    processing_class=tokenizer,
 )
 
 dpo_trainer.train()</code></pre>
@@ -249,7 +250,7 @@ dpo_trainer.train()</code></pre>
 <li><strong>Resultados más reproducibles</strong></li>
 </ul>
 
-<p>La fórmula de estabilidad de DPO vs PPO:</p>
+<p>Como regla de dedo (heurística cualitativa, no una fórmula medible):</p>
 
 <p>$$\text{Stability}_{DPO} > \text{Stability}_{PPO} \quad \text{cuando} \quad \text{params}_{DPO} < \text{params}_{PPO}$$</p>
 
@@ -282,7 +283,7 @@ dpo_trainer.train()</code></pre>
 
 <h3>Sample Efficiency</h3>
 
-<p>DPO usa los datos de preferencia de manera más directa. Cada training step usa directamente el preference signal, mientras que PPO primero actualiza el reward model y luego usa ese reward model para actualizar la policy — dos pasos de filtrado que pueden diluir el señal.</p>
+<p>DPO usa los datos de preferencia de manera más directa. Cada training step usa directamente el preference signal, mientras que RLHF primero entrena el reward model y luego usa ese reward model para actualizar la policy — dos pasos de filtrado que pueden diluir el señal.</p>
 
 <hr>
 
@@ -315,23 +316,26 @@ dpo_trainer.train()</code></pre>
 
 <h3>IPO (Identity Preference Optimization)</h3>
 
-<p>IPO añade un término de regularización que evita el collpso de modo:</p>
+<p>IPO reemplaza la sigmoide por una pérdida cuadrática con un margen objetivo, que evita que el modelo sobreajuste las preferencias y colapse:</p>
 
-<p>$$\mathcal{L}_{IPO}(\theta) = -\mathbb{E}_{(x, y_w, y_l)}[\log \sigma(r_\theta(x, y_w) - r_\theta(x, y_l) - \frac{1}{2\beta})]$$</p>
+<p>$$\mathcal{L}_{IPO}(\theta) = \mathbb{E}_{(x, y_w, y_l)}\left[\left(\log \frac{\pi_\theta(y_w|x)\,\pi_{ref}(y_l|x)}{\pi_\theta(y_l|x)\,\pi_{ref}(y_w|x)} - \frac{1}{2\beta}\right)^2\right]$$</p>
 
-<p>El término $\frac{1}{2\beta}$ asegura que incluso cuando las preferencias son claras, el modelo no colapse a una distribución delta.</p>
+<p>El margen objetivo $\frac{1}{2\beta}$ asegura que, incluso cuando las preferencias son claras, el modelo no empuje la diferencia de log-ratios hacia infinito ni colapse a una distribución delta.</p>
 
 <h3>KTO (Kahneman-Tversky Optimization)</h3>
 
 <p>KTO usa la teoría prospectual de Kahneman-Tversky para handle loss aversion — las personas perciben pérdidas más fuertemente que ganancias equivalentes:</p>
 
 <pre><code class="language-python"># KTO loss
+import torch.nn.functional as F
+
 def kto_loss(policy_logits, ref_logits, labels, beta=0.1):
     """
     Kahneman-Tversky Optimization loss.
     
     Introduce asymmetric loss donde decisiones
     sub-óptimas tienen mayor penalty.
+    Versión simplificada: el KTO original usa además un punto de referencia estimado con KL.
     """
     # Calcular ventajas
     chosen_adv = policy_logits[labels == 1] - ref_logits[labels == 1]
@@ -341,12 +345,12 @@ def kto_loss(policy_logits, ref_logits, labels, beta=0.1):
     # γ > 1 para loss aversion (típicamente 1.5-3)
     gamma = 2.0
     
-    loss = -log_sigmoid(chosen_adv) - gamma * log_sigmoid(-rejected_adv)
-    return loss.mean()</code></pre>
+    loss = -F.logsigmoid(beta * chosen_adv).mean() - gamma * F.logsigmoid(-beta * rejected_adv).mean()
+    return loss</code></pre>
 
-<h3>RDPO (Recursive DPO)</h3>
+<h3>DPO Iterativo</h3>
 
-<p>RDPO aplica DPO recursivamente, donde después de cada ronda de DPO, se generan nuevos ejemplos de preferencia usando el modelo actualizado, estos se anotan, y se vuelve a entrenar con DPO. Esto es útil para iterated self-improvement.</p>
+<p>El DPO iterativo aplica DPO por rondas, donde después de cada ronda de DPO, se generan nuevos ejemplos de preferencia usando el modelo actualizado, estos se anotan, y se vuelve a entrenar con DPO. Esto es útil para iterated self-improvement.</p>
 
 <hr>
 
@@ -356,10 +360,9 @@ def kto_loss(policy_logits, ref_logits, labels, beta=0.1):
 from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
-    TrainingArguments,
-    DataCollatorForPreference,
 )
 from peft import LoraConfig, get_peft_model, TaskType
+from trl import DPOConfig, DPOTrainer
 import torch
 
 def prepare_dpo_dataset(tokenizer, data_path):
@@ -410,7 +413,7 @@ def train_with_dpo(
     dataset = prepare_dpo_dataset(tokenizer, train_data_path)
     
     # 4. Training arguments optimizados para DPO
-    training_args = TrainingArguments(
+    training_args = DPOConfig(
         output_dir=output_dir,
         num_train_epochs=3,
         per_device_train_batch_size=4,
@@ -425,27 +428,16 @@ def train_with_dpo(
         # DPO-specific
         beta=0.1,
         max_length=1024,
-        max_target_length=256,
         remove_unused_columns=False,
     )
     
-    # 5. Data collator
-    data_collator = DataCollatorForPreference(
-        tokenizer=tokenizer,
-        max_length=training_args.max_length,
-    )
-    
-    # 6. Train
-    from trl import DPOTrainer
+    # 5. Train
     dpo_trainer = DPOTrainer(
         model=model,
         ref_model=None,  # Usará modelo original como ref
         args=training_args,
         train_dataset=dataset,
-        tokenizer=tokenizer,
-        data_collator=data_collator,
-        max_length=training_args.max_length,
-        max_target_length=training_args.max_target_length,
+        processing_class=tokenizer,
     )
     
     dpo_trainer.train()
@@ -470,8 +462,10 @@ if __name__ == "__main__":
 <ul>
 <li><strong>SFT simple</strong>: Cuando tiene datos de demonstrations de alta calidad y quiere que el modelo aprenda un comportamiento específico</li>
 <li><strong>DPO</strong>: Cuando tiene datos de preferencias (A vs B) y quiere alinear el modelo sin la complejidad de RLHF</li>
-<li><strong>RLHF completo</strong>: Cuando necesita un reward model separrable por razones de análisis o cuando tiene feedback muy sparse</li>
+<li><strong>RLHF completo</strong>: Cuando necesita un reward model separable por razones de análisis o cuando tiene feedback muy sparse</li>
 </ul>
+
+<p>Regla de dedo (heurística cualitativa, no una fórmula medible):</p>
 
 <p>$$U(DPO) > U(RLHF) \quad \text{cuando} \quad \text{complejidad}_{\text{setup}} > \text{complejidad}_{\text{task}}$$</p>
 

@@ -183,7 +183,7 @@ $$\mathcal{L}_{\text{tool}} = -\mathbb{E}_{(x, \tau^*) \sim \mathcal{D}} \left[ 
 |                                                                |
 |  5. Else: return text content to user                          |
 +----------------------------------------------------------------+</code></pre>
-<p>La pieza critica es el <strong>schema</strong>. OpenAI usa un subset de JSON Schema; Anthropic usa el mismo subset pero con campo <code>input_schema</code> en lugar de <code>parameters</code>. El modelo esta entrenado para emitir JSON que cumple ese schema. Si el modelo emite algo malformado, el SDK lo rechaza (Anthropic) o lo intenta recuperar (OpenAI en modo <code>strict: true</code>).</p>
+<p>La pieza critica es el <strong>schema</strong>. OpenAI usa un subset de JSON Schema; Anthropic usa el mismo subset pero con campo <code>input_schema</code> en lugar de <code>parameters</code>. El modelo esta entrenado para emitir JSON que cumple ese schema. Con <code>strict: true</code> OpenAI garantiza (decodificacion restringida) que los argumentos cumplan el schema; sin eso, y con Anthropic, validalos tu antes de ejecutar.</p>
 <p>Lo que el provider NO hace por vos:</p>
 <ul>
   <li>Ejecutar la funcion (corre en tu codigo)</li>
@@ -193,7 +193,7 @@ $$\mathcal{L}_{\text{tool}} = -\mathbb{E}_{(x, \tau^*) \sim \mathcal{D}} \left[ 
   <li>Caching de resultados de herramientas</li>
 </ul>
 <h2>3. OpenAI function calling y Anthropic tools: Uso Directo y Casos de Control Fino</h2>
-<p>Cuando NO usar frameworks como LangChain o LlamaIndex: cuando necesitas control fino sobre el loop, latencia minima, o logging granular por tool call. En produccion, el 60% del overhead de latencia viene de abstracciones que no necesitabas.</p>
+<p>Cuando NO usar frameworks como LangChain o LlamaIndex: cuando necesitas control fino sobre el loop, latencia minima, o logging granular por tool call. En produccion, una parte del overhead de latencia puede venir de abstracciones que no necesitabas (mide el tuyo).</p>
 <p>Cuando SI usarlos: cuando tenes 5+ herramientas con dependencias entre si, necesitas composicion, y tu equipo no tiene bandwidth para mantener un orchestrator custom.</p>
 <p>El SDK directo es donde vive el control real. Ejemplo minimo de ambos proveedores:</p>
 <pre><code class="language-python"># OpenAI - ejemplo directo
@@ -395,7 +395,9 @@ class EmergencyDispatch:
                     "name": t.name,
                     "description": t.description,
                     "parameters": t.input_schema.model_json_schema(),
-                    "strict": True,
+                    # strict=True exige additionalProperties: false y todos los campos required:
+                    # con Pydantic usa extra="forbid" y campos sin default antes de activarlo.
+                    "strict": False,
                 },
             }
             for t in self.registry.values()
@@ -685,7 +687,7 @@ sql_tool = ToolDefinition(
     input_schema=QueryArgs,
     handler=execute_sql,
 )</code></pre>
-<p>El schema restringe semanticamente que solo SELECT es valido. El handler refuerza esa politica en runtime. Doble validacion: si el modelo emite <code>DROP TABLE</code>, falla en el handler; si emite <code>SELECT DROP_TABLE</code>, falla en la verificacion textual.</p>
+<p>La descripcion del schema le dice al modelo que solo use SELECT, pero no lo impone: el schema solo dice que es un string. El que refuerza la politica es el handler, en runtime, con dos verificaciones textuales: si el modelo emite <code>DROP TABLE</code>, falla porque no empieza con SELECT; si emite <code>SELECT ... ; DROP</code>, falla en la lista de palabras prohibidas. Una lista de palabras no es una garantia: la garantia real es una conexion con un rol de base de datos de solo lectura.</p>
 <h3>Caso 2: Calculadora con AST whitelist y verificacion numerica</h3>
 <pre><code class="language-python">import ast
 
@@ -703,10 +705,11 @@ async def safe_calc(args: CalcArgs) -&gt; dict:
     for node in ast.walk(tree):
         if not isinstance(node, allowed):
             raise ValueError(f"Nodo no permitido: {type(node).__name__}")
-    # Verificacion numerica: 237 * 89 = 21113 (calculado aparte)
+    # Verificacion numerica: 237 * 89 = 21093 (calculado aparte)
+    # Ojo: ast.Pow permite 9**9**9**9 (DoS); quita Pow o limita los exponentes.
     result = eval(compile(tree, "&lt;calc&gt;", "eval"))  # noqa: S307
     return {"result": result, "expression": args.expression}</code></pre>
-<p>Si el modelo responde "237 * 89 = 21093" en texto, el handler calcula 21113, devuelve el resultado correcto y el modelo se autocorrige en el siguiente turno cuando ve la evidencia.</p>
+<p>Si el modelo responde "237 * 89 = 21113" en texto, el handler calcula 21093, devuelve el resultado correcto y el modelo se autocorrige en el siguiente turno cuando ve la evidencia.</p>
 <h3>Caso 3: Time/Date agent</h3>
 <pre><code class="language-python">from datetime import datetime, timezone
 
@@ -774,7 +777,7 @@ if ratio &gt; 0.3:
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>7.1 Tool pruning: no le pases 50 herramientas si solo usara 3</h3>
-<p>Los modelos degradan su precision de tool selection cuando hay demasiadas opciones en el mismo prompt. La regla empirica (validada en benchmarks publicos de Berkeley y OpenAI) es que por encima de ~15-20 herramientas simultaneas, la precision de elegir la correcta cae de >90% a <70%.</p>
+<p>Los modelos degradan su precision de tool selection cuando hay demasiadas opciones en el mismo prompt. En la practica la precision de elegir la herramienta correcta tiende a bajar a medida que crece el catalogo; el umbral depende del modelo y de la calidad de las descripciones, asi que mide con tu propio eval.</p>
 <p>Implementacion: usa un router LLM previo con modelo pequeno (<code>gpt-4o-mini</code>, <code>claude-haiku-4-5</code>) que selecciona top-5 herramientas relevantes para el query, y solo esas se pasan al modelo principal. Esto agrega ~150-250ms pero baja el costo total y sube la precision cuando tienes catalogo grande.</p>
 <h3>7.2 Parallel tool calls: ejecuta independientes en simultaneo</h3>
 <p>OpenAI y Anthropic soportan emitir multiples tool calls en un solo turno. Si son independientes (no dependen entre si), ejecutalos en paralelo:</p>
@@ -804,7 +807,7 @@ if ratio &gt; 0.3:
     "trace_observability_on":   True,
     "circuit_breaker_tested":   True,
 }</code></pre>
-<p>Pilas con esto antes de mandar a produccion. Tool use mal implementado es responsable de mas incidentes graves que cualquier alucinacion de texto, porque amplifica el problema: el modelo no solo dice bobadas, las ejecuta. Manana seguimos con orquestacion multi-agente sobre esta base. Hasta entonces.</p>
+<p>Pilas con esto antes de mandar a produccion. Tool use mal implementado es responsable de mas incidentes graves que cualquier alucinacion de texto, porque amplifica el problema: el modelo no solo dice bobadas, las ejecuta. Manana seguimos con ReAct sobre esta base. Hasta entonces.</p>
 <p>🚀</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">

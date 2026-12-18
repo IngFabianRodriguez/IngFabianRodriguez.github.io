@@ -150,7 +150,7 @@ $$a_t^* = \arg\max_{a \in \mathcal{A}} \, p_\theta(a \mid h_t)$$
 $$\text{stop}(t) = \mathbb{1}\big[\text{has\_final}(s_t)\big] \vee \mathbb{1}\big[t \geq T_{\max}\big]$$
 <p>La función de pérdida durante fine-tuning (cuando lo hacés) típicamente combina la verosimilitud de los thoughts y de las acciones:</p>
 $$\mathcal{L}(\theta) = -\sum_{t=0}^{T} \log p_\theta(a_t \mid h_t) - \lambda \sum_{t=0}^{T} \log p_\theta(s_t \mid h_{t-1})$$
-<p>El $\lambda$ balancea qué tanto penalizamos errores de razonamiento vs errores de selección de tool. En la práctica, $\lambda \approx 0.5$ da buen peso a ambas dimensiones.</p>
+<p>El $\lambda$ balancea qué tanto penalizamos errores de razonamiento vs errores de selección de tool. Un punto de partida razonable es $\lambda \approx 0.5$, que hay que tunear según tu tarea.</p>
 <h2>2. Cómo ReAct + tools + LLM resuelve esto por vos</h2>
 <p>El flujo real es este:</p>
 <pre><code class="language-text">┌──────────────────────────────────────────────────────┐
@@ -323,12 +323,12 @@ class ReActEngine:
         tool_input: dict[str, Any],
     ) -&gt; bool:
         """Detecta bucles del tipo 'misma tool, mismos args' en el historial."""
-        key = json.dumps({"a": tool_name, "i": tool_input}, sort_keys=True)
-        signatures = [
-            m["content"] for m in reversed(messages[-self.repeat_window * 2:])
-            if m["role"] == "assistant" and key in m["content"]
+        sig = f"Observation (tool={tool_name}, input={json.dumps(tool_input)})"
+        hits = [
+            m for m in messages[-self.repeat_window * 2:]
+            if m["role"] == "user" and m["content"].startswith(sig)
         ]
-        return len(signatures) &gt;= self.repeat_threshold
+        return len(hits) &gt;= self.repeat_threshold
 
     def run(self, question: str) -&gt; AgentTrace:
         trace = AgentTrace(trace_id=str(uuid.uuid4()), question=question)
@@ -358,6 +358,7 @@ class ReActEngine:
                 # Tool desconocida: devolvemos observacion de error para que
                 # el LLM re-piense en vez de inventar resultados.
                 observation = {"error": f"unknown_tool:{tool_name}"}
+                messages.append({"role": "assistant", "content": raw})
                 messages.append(self._tool_msg(tool_name, tool_input, observation))
                 continue
 
@@ -545,36 +546,59 @@ def replay_trace(trace: AgentTrace) -&gt; str:
             "metric": kwargs["metric"],
             "p50": 142,
             "p99": 891,
+            "p99_prev_window": 320,
             "samples": 4320,
+        }
+
+
+class GetRecentDeploysTool:
+    name = "get_recent_deploys"
+    description = "Lista los despliegues recientes de un servicio."
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "service": {"type": "string"},
+            "hours": {"type": "integer", "default": 6},
+        },
+        "required": ["service"],
+    }
+
+    def run(self, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "service": kwargs["service"],
+            "deploys": [{"id": "7a3f", "at": "14:02 UTC"}],
         }
 
 
 # LLM mockeado para que veas la traza completa, sin depender de la API real.
 def fake_llm(messages: list[dict[str, str]]) -&gt; str:
-    last = messages[-1]["content"]
-    if "Observation (tool=query_metrics" not in last:
+    seen = str(messages[1:])  # historial sin el system prompt
+    if "Observation (tool=get_recent_deploys" in seen:
         return (
-            "Thought: Necesito ver la metrica p99 de checkout.\n"
-            "Action: query_metrics\n"
-            'Action Input: {"service": "checkout", '
-            '"metric": "latency_p99_ms", "window_minutes": 30}'
+            "Thought: Deploy identificado coincide con el alza. Resumo la causa raiz.\n"
+            "Final Answer: El p99 de checkout subio de 320ms a 891ms "
+            "tras el deploy 7a3f a las 14:02 UTC. Sospechoso: nueva query DB sin indice."
         )
-    if "get_recent_deploys" not in str(messages):
+    if "Observation (tool=query_metrics" in seen:
         return (
             "Thought: p99 alto. Voy a chequear despliegues recientes.\n"
             "Action: get_recent_deploys\n"
             'Action Input: {"service": "checkout", "hours": 6}'
         )
     return (
-        "Thought: Deploy identificado coincide con el alza. Resumo la causa raiz.\n"
-        "Final Answer: El p99 de checkout subio de 320ms a 891ms "
-        "tras el deploy 7a3f a las 14:02 UTC. Sospechoso: nueva query DB sin indice."
+        "Thought: Necesito ver la metrica p99 de checkout.\n"
+        "Action: query_metrics\n"
+        'Action Input: {"service": "checkout", '
+        '"metric": "latency_p99_ms", "window_minutes": 30}'
     )
 
 
 engine = ReActEngine(
     llm_call=fake_llm,
-    tools={"query_metrics": QueryMetricsTool()},
+    tools={
+        "query_metrics": QueryMetricsTool(),
+        "get_recent_deploys": GetRecentDeploysTool(),
+    },
     system_prompt="Sos un SRE investigando incidentes.",
     max_steps=6,
 )
@@ -595,7 +619,7 @@ print(replay_trace(trace))
     }
 
     FORBIDDEN = re.compile(
-        r"\b(insert|update|delete|drop|alter|truncate|grant|revoke)\b",
+        r"\b(insert|update|delete|drop|alter|truncate|grant|revoke|create|merge|copy|call|exec)\b",
         re.IGNORECASE,
     )
 
@@ -605,7 +629,7 @@ print(replay_trace(trace))
             return {"error": "policy_violation: solo se permiten SELECT"}
         # Aca tu cliente real de Postgres / BigQuery con timeout duro.
         return {"rows": [{"ok": 1}], "query": q}</code></pre>
-<p>La política vive en código, no en prompt. Patches futuros del modelo no rompen la garantía de solo-lectura, y un cambio de LLM mañana sigue respetando la regex.</p>
+<p>La política vive en código, no en prompt: un cambio de LLM mañana sigue pasando por la misma regex. Pero una regex es una primera barrera, no una garantía. La garantía real de solo-lectura es una conexión con un rol de base de datos que solo tenga <code>SELECT</code>, más un timeout duro.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: el agente entra en loop infinito</h3>
 <p>Síntoma: el <code>trace.steps</code> tiene 8 acciones, todas llamadas a la misma tool con inputs casi idénticos. El LLM sigue "re-formulando" sin progresar.</p>
@@ -640,7 +664,7 @@ engine = ReActEngine(..., max_steps=4)</code></pre>
 <p>Solución: ya lo tenés cubierto con el <code>continue</code> de la sección 4.2, que devuelve error y le da otra oportunidad al LLM. Si después de 2 errores consecutivos con tool desconocida, marcás <code>StopReason.POLICY_BLOCK</code> y cortás.</p>
 <h2>7. Optimizaciones de Producción</h2>
 <h3>7.1 Tool caching con TTL</h3>
-<p>Para tools deterministas y de baja cardinalidad (<code>get_user_by_id</code>, <code>list_recent_deploys</code>), un cache LRU te baja 40-60% del spend:</p>
+<p>Para tools deterministas y de baja cardinalidad (<code>get_user_by_id</code>, <code>list_recent_deploys</code>), un cache con TTL puede bajar buena parte del spend (el ahorro depende del hit rate; 40-60% es un orden de magnitud ilustrativo):</p>
 <pre><code class="language-python">import functools
 import time
 from collections import OrderedDict

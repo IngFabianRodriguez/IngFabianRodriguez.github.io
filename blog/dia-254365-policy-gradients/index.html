@@ -166,7 +166,7 @@ $$C_{decode}(t_{out}) = \frac{t_{out} \cdot (N \cdot b_{param} + n_{kv})}{BW_{me
   <li>$n_{kv}$: tamano del KV cache activo por step (proporcional a batch y context length).</li>
   <li>$BW_{mem}$: bandwidth efectivo de HBM (H100 SXM ~ 3.35 TB/s sostenidos, no pico).</li>
 </ul>
-<p>Aqui esta la cicatriz que casi nadie te dice: para Llama-3 70B en H100, $C_{decode}$ por token es entre <strong>40 y 100 veces</strong> mayor que $C_{prefill}$ por token, dependiendo del tamano del contexto. La razon es geometrica: el prefill hace $2 \cdot 70B \cdot 4096 = 5.7 \cdot 10^{14}$ FLOPs que la H100 tritura en ~50 ms; el decode emite un token a la vez con $N \cdot 2$ bytes / $BW_{mem} \approx 42$ ms por token en el caso ideal. Multiplicado por cada token de salida.</p>
+<p>Aqui esta la cicatriz que casi nadie te dice: para Llama-3 70B en H100, $C_{decode}$ por token es <strong>decenas de veces</strong> mayor que $C_{prefill}$ por token (con batch 1 el cociente llega a cientos; el batching lo reduce), dependiendo del tamano del contexto. La razon es geometrica: el prefill hace $2 \cdot 70B \cdot 4096 = 5.7 \cdot 10^{14}$ FLOPs, que la H100 procesa en ~0.6 s a pico teorico (mas en carga real); el decode emite un token a la vez con $N \cdot 2$ bytes / $BW_{mem} \approx 42$ ms por token en el caso ideal. Multiplicado por cada token de salida.</p>
 <p>El KV cache que vive en HBM y compite por el bandwidth se dimensiona asi:</p>
 $$M_{KV} = 2 \cdot L \cdot n_{kv\_heads} \cdot d_{head} \cdot seq_{max} \cdot B \cdot b_{elem}$$
 <ul>
@@ -182,18 +182,18 @@ $$M_{KV} = 2 \cdot L \cdot n_{kv\_heads} \cdot d_{head} \cdot seq_{max} \cdot B 
 <p>El primer cambio es que la <strong>cola no se gestiona por orden de llegada</strong>, sino por regimen. Una arquitectura moderna separa explicitamente:</p>
 <ol>
   <li><strong>Prefill pool</strong>: GPUs optimizadas para compute (H100 SXM con NVLink, TPU v5e). Atacan TTFT.</li>
-  <li><strong>Decode pool</strong>: GPUs optimizadas para bandwidth (H100 PCIe, L40S). Atacan ITL y TPS.</li>
+  <li><strong>Decode pool</strong>: GPUs con mucho bandwidth y capacidad de HBM (H100 SXM, H200). Atacan ITL y TPS.</li>
   <li><strong>Routing layer</strong>: desagrega prefill y decode, transfiere KV cache entre pools via NVLink o InfiniBand.</li>
 </ol>
-<p>vLLM introdujo <strong>PagedAttention</strong>, que trata el KV cache como memoria virtual paginada (sistema tipo OS). Impacto: fragmentacion casi cero, batch sizes 5-10x mayores que con asignacion contigua, y throughput agregado 14-24x mayor que el batching estatico de HuggingFace Transformers (dato del paper Kwon et al., SOSP'23).</p>
-<p>El segundo cambio es la <strong>cuantizacion como decision economica</strong>, no como truco de hacker. FP16 → INT8 (GPTQ / AWQ) reduce $b_{param}$ de 2 a 1, lo que duplica el bandwidth efectivo y por tanto duplica tokens/s en decode. La perdida de calidad se mueve en ~1-2% en benchmarks tipicos. INT4 (AWQ, QuIP#) lo baja a $b_{param}=0.5$, pero necesitas medir tu task: para extraccion de JSON estricto o generacion de codigo largo, la degradacion en tail puede ser inaceptable. NVFP4 (Hopper nativo) cae en un punto intermedio razonable.</p>
+<p>vLLM introdujo <strong>PagedAttention</strong>, que trata el KV cache como memoria virtual paginada (sistema tipo OS). Impacto: fragmentacion casi cero, batch sizes 5-10x mayores que con asignacion contigua, y throughput agregado hasta 14-24x mayor que el batching estatico de HuggingFace Transformers (dato del blog de lanzamiento de vLLM; el paper de Kwon et al., SOSP'23, reporta 2-4x frente a FasterTransformer y Orca).</p>
+<p>El segundo cambio es la <strong>cuantizacion como decision economica</strong>, no como truco de hacker. FP16 → INT8 (GPTQ / AWQ) reduce $b_{param}$ de 2 a 1, lo que duplica el bandwidth efectivo y por tanto duplica tokens/s en decode. La perdida de calidad se mueve en ~1-2% en benchmarks tipicos. INT4 (AWQ, QuIP#) lo baja a $b_{param}=0.5$, pero necesitas medir tu task: para extraccion de JSON estricto o generacion de codigo largo, la degradacion en tail puede ser inaceptable. NVFP4 (nativo en Blackwell) cae en un punto intermedio razonable.</p>
 <p>El tercero es <strong>caching agresivo en multiples capas</strong>:</p>
 <ul>
   <li><strong>Prompt cache</strong> (vLLM, SGLang): system prompt + few-shots se procesan una vez por instancia.</li>
   <li><strong>Prefix cache</strong> (automatic prefix caching en vLLM 0.4+): si dos requests comparten las primeras $k$ tokens, no re-procesa; ahorra prefill completo.</li>
   <li><strong>Semantic cache</strong> (GPTCache o custom con FAISS): respuestas vectorizadas, hit rate de 30-60% en workloads tipo RAG y FAQ.</li>
 </ul>
-<p><strong>Ejemplo concreto</strong> para anclar la intuicion: Llama-3 70B en 8x H100 on-demand (~<span class="usd">$</span>32/hr por GPU ≈ <span class="usd">$</span>18.432/mes), sirviendo 30 RPS con 800 tokens entrada + 200 tokens salida.</p>
+<p><strong>Ejemplo concreto</strong> para anclar la intuicion: Llama-3 70B en 8x H100 on-demand (~<span class="usd">$</span>3.2/hr por GPU ≈ <span class="usd">$</span>18.432/mes), sirviendo 30 RPS con 800 tokens entrada + 200 tokens salida (cifras ilustrativas, no medidas).</p>
 <table>
 <thead>
 <tr>
@@ -238,7 +238,7 @@ $$M_{KV} = 2 \cdot L \cdot n_{kv\_heads} \cdot d_{head} \cdot seq_{max} \cdot B 
   <li><strong>Batching estatico</strong>: esperar a llenar el batch de 32 antes de servir. Mata TTFT en trafico variable y desperdicia capacidad cuando la cola es pequena.</li>
   <li><strong>Cuantizacion ciega</strong>: comprimir a INT4 sin medir el task. Para clasificacion binaria va bien; para generacion de codigo largo, no.</li>
   <li><strong>KV cache por proceso</strong>: cada request con su propio contexto, sin prefix sharing. Rompe el cache hit que la gente subestima.</li>
-  <li><strong>GPU sobredimensionada por defecto</strong>: usar H100 SXM para inferencia de 7B es desperdiciar ~60% del presupuesto. A10G o L4 rinde 90% del trabajo a 25% del costo.</li>
+  <li><strong>GPU sobredimensionada por defecto</strong>: usar H100 SXM para inferencia de 7B es desperdiciar buena parte del presupuesto. Una A10G o una L4 suele alcanzar para 7B a una fraccion del costo.</li>
   <li><strong>Sin semantic cache</strong>: RAG sobre el mismo FAQ repetido 1000 veces al dia. Cada hit vale literalmente un request que no entra a la GPU.</li>
   <li><strong>Cold start como estado normal</strong>: instacias que duermen 23 de 24 horas. Si tu wake-up latency supera tu SLA, no es saving, es mentira contable.</li>
 </ul>
@@ -247,11 +247,11 @@ $$M_{KV} = 2 \cdot L \cdot n_{kv\_heads} \cdot d_{head} \cdot seq_{max} \cdot B 
 <p><strong>Cuantizacion vs calidad</strong>. Cada nivel (FP16 → INT8 → INT4 → FP8) tiene un cliff. INT8 suele ser el sweet spot para inferencia general: ahorras 50% de memoria con perdida minima. INT4 necesita evaluacion rigurosa <strong>en tu task</strong>, no en benchmarks genericos como MMLU. FP8 (Hopper) esta entrando en produccion en 2025-2026 con overhead bajo y ya es viable para muchos workloads.</p>
 <p><strong>Spot vs on-demand</strong>. Spot instances son 60-70% mas baratas pero pueden interrumpirse. Estrategias que funcionan: checkpointing del KV cache cada N segundos, preempcion cooperativa, fallback automatico a on-demand. Una interrupcion de 90 segundos en serving no es tolerable para nada interactivo, pero es tolerable para batch nocturno. Separa los dos workloads en pools diferentes.</p>
 <p><strong>Cache hit rate vs operacion</strong>. Prompt caching y semantic cache no son gratis: ocupan memoria, invalidan, requieren observabilidad. Mide tu hit rate antes de invertir en infra de cache. Bajo 15% de hit rate, no vale la pena operar la complejidad.</p>
-<p><strong>Context length vs throughput</strong>. Duplicar $seq_{max}$ no duplica latencia, la triplica o mas, porque el decode se vuelve quadratic en attention (con Flash Attention se mitiga, pero el KV cache memory si escala lineal). Si tu RAG esta pasando 32k de contexto cuando 4k alcanza, estas pagando 8x en memoria y bandwidth por nada.</p>
+<p><strong>Context length vs throughput</strong>. Duplicar $seq_{max}$ no se paga de forma lineal: el prefill crece de forma cuadratica con la longitud por la atencion (Flash Attention lo mitiga en memoria, no en FLOPs), y el KV cache en memoria escala lineal. Si tu RAG esta pasando 32k de contexto cuando 4k alcanza, estas pagando 8x en memoria y bandwidth por nada.</p>
 <h2>5. Casos de Uso Reales</h2>
-<p><strong>Caso 1 — Servir a escala de OpenAI.</strong> Sam Altman ha mencionado publicamente (multiple times en 2023-2024) reducciones de costo por token mayores a 10x entre generaciones de modelos (de GPT-3.5 a GPT-4o). Las palancas que se han discutido abiertamente: speculative decoding agresivo, serving disagregado, y migracion a arquitecturas MoE. Estimaciones del sector sugieren que ~60-80% de la reduccion provino de serving architecture, no de modelos mas pequenos.</p>
-<p><strong>Caso 2 — Tiered serving en produccion.</strong> Patrones de router semantico que enrutan queries simples a modelos chicos (1B-3B) y complejas a modelos grandes (70B+) entregan 30-50% de ahorro en workloads con distribucion bimodal de complejidad (soporte, FAQ + preguntas profundas). Implementaciones conocidas: Perplexity (multi-model routing publico en sus blogs tecnicos), You.com, y el routing a GPT-4o-mini en ChatGPT.</p>
-<p><strong>Caso 3 — vLLM PagedAttention.</strong> El paper de Kwon et al. (SOSP 2023) reporta throughput 14-24x mayor vs HuggingFace Transformers con batching estatico equivalente, con overhead de memoria < 4%. Esto solo con paginacion del KV cache. Anyscale, AWS y BentoML ofrecen deployments comerciales basados en vLLM.</p>
+<p><strong>Caso 1 — Servir a escala de OpenAI.</strong> OpenAI ha bajado publicamente el precio por token entre generaciones de modelos (por ejemplo de GPT-4 a GPT-4o). Las palancas tipicas del sector para lograrlo son las de este articulo: continuous batching, speculative decoding, cuantizacion y serving desagregado. OpenAI no ha publicado el desglose de cuanto aporta cada una.</p>
+<p><strong>Caso 2 — Tiered serving en produccion.</strong> Patrones de router semantico que enrutan queries simples a modelos chicos (1B-3B) y complejas a modelos grandes (70B+) pueden dar ahorros del orden de 30-50% en workloads con distribucion bimodal de complejidad (soporte, FAQ + preguntas profundas); la cifra es ilustrativa y depende de tu mezcla de consultas. Hay routers de codigo abierto como semantic-router y LiteLLM.</p>
+<p><strong>Caso 3 — vLLM PagedAttention.</strong> El blog de lanzamiento de vLLM reporta hasta 14-24x mas throughput que HuggingFace Transformers, y el paper de Kwon et al. (SOSP 2023) reporta 2-4x frente a FasterTransformer y Orca, con memoria desperdiciada < 4%. Esto solo con paginacion del KV cache. Anyscale, AWS y BentoML ofrecen deployments comerciales basados en vLLM.</p>
 <h2>6. Cuando NO Usarlo</h2>
 <ul>
   <li><strong>Workloads < 10 RPS</strong>: el overhead del batching continuo y speculative decoding no compensa. Inferencia directa con batching manual es suficiente, y simplifica operacion.</li>
@@ -276,7 +276,7 @@ $$M_{KV} = 2 \cdot L \cdot n_{kv\_heads} \cdot d_{head} \cdot seq_{max} \cdot B 
 </tr>
 <tr>
   <td>Quantization</td>
-  <td>AWQ, GPTQ, bitsandbytes, NVFP4 (Hopper)</td>
+  <td>AWQ, GPTQ, bitsandbytes, NVFP4 (Blackwell)</td>
   <td>open-source</td>
 </tr>
 <tr>
@@ -306,7 +306,7 @@ $$M_{KV} = 2 \cdot L \cdot n_{kv\_heads} \cdot d_{head} \cdot seq_{max} \cdot B 
 </tr>
 </tbody>
 </table>
-<p>El costo dominante sigue siendo la <strong>GPU (~70-85% del TCO)</strong>. Optimizar el resto sin tocar la curva de utilizacion de GPU es pintar el Titanic. Pilas con eso: si tu utilization esta por debajo del 40%, no compres otra optimizacion de cache, comprate otra GPU para subir batch.</p>
+<p>El costo dominante sigue siendo la <strong>GPU (~70-85% del TCO)</strong>. Optimizar el resto sin tocar la curva de utilizacion de GPU es pintar el Titanic. Pilas con eso: si tu utilization esta por debajo del 40%, no compres otra optimizacion de cache ni otra GPU: sube el batch para llenar la que ya tienes.</p>
 <h2>8. Conclusion: Decision Framework</h2>
 <p>Antes de gastar un peso en herramientas, valida estos cinco puntos en este orden:</p>
 <ul>

@@ -124,7 +124,7 @@ nav {
   <article class="article-body">
 <h2>Introduccion: El barbero del sábado y la cola infernal</h2>
 <p>Son las 8:45 AM del sábado y hay 14 personas formadas afuera de la barbería del barrio. Don Héctor tiene tres sillas y trabaja solo. A las 9:30 el señor de la camisa a cuadros se va indignado porque "llevaba media hora esperando y se le hizo tarde para la misa". El barbero sabe cortar pelo rápido, pero hay un techo físico: si no cambia algo en su forma de trabajar, el cuello de botella es él mismo.</p>
-<p>En sistemas de inferencia de LLMs el problema es idéntico. Cuando un usuario hace una pregunta al chatbot, el modelo genera token por token. Si cada token toma 50 ms, generar 200 tokens toma 10 segundos. A escala, con 50 usuarios concurrentes, las colas se vuelven infernales. La latencia no es un lujo a optimizar: es el techo entre tu producto y la retención de usuarios. Amazon reportó que cada 100 ms adicionales de latencia les costaba 1% de ventas. En APIs de LLM pasa igual: cada 100 ms extra en TTFT (time to first token) reduce engagement entre 2% y 6% según análisis de producto.</p>
+<p>En sistemas de inferencia de LLMs el problema es idéntico. Cuando un usuario hace una pregunta al chatbot, el modelo genera token por token. Si cada token toma 50 ms, generar 200 tokens toma 10 segundos. A escala, con 50 usuarios concurrentes, las colas se vuelven infernales. La latencia no es un lujo a optimizar: es el techo entre tu producto y la retención de usuarios. Amazon reportó que cada 100 ms adicionales de latencia les costaba 1% de ventas. En APIs de LLM pasa algo parecido: cada 100 ms extra en TTFT (time to first token) se nota en el engagement, aunque el tamaño del efecto depende de cada producto.</p>
 <p>Este artículo cubre las tres palancas que más mueven la aguja en latency de inferencia: KV cache, batching y quantization. Las tres son complementarias y obligatorias si vas a producción. Las tres tienen matemática detrás que te voy a mostrar sin esconder nada.</p>
 <h2>1. Que es Latency Optimization? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
@@ -135,41 +135,41 @@ nav {
 <h3>1.2 La matematica formal</h3>
 <p>Latencia total de generar $N$ tokens se descompone en:</p>
 $$L_{total} = L_{prefill} + (N - 1) \cdot L_{ITL}$$
-<p>donde $L_{prefill}$ es el costo de procesar el prompt de entrada y $L_{ITL}$ es el inter-token latency. En un transformer, $L_{prefill}$ escala con $O(p^2 \cdot d)$ donde $p$ es la longitud del prompt y $d$ la dimensión del modelo; $L_{ITL}$ escala con $O(d)$ por paso una vez que tienes KV cache.</p>
+<p>donde $L_{prefill}$ es el costo de procesar el prompt de entrada y $L_{ITL}$ es el inter-token latency. En un transformer, $L_{prefill}$ escala con $O(p^2 \cdot d)$ donde $p$ es la longitud del prompt y $d$ la dimensión del modelo; $L_{ITL}$ escala aproximadamente con $O(d^2 + t \cdot d)$ por paso una vez que tienes KV cache ($t$ = tokens ya generados).</p>
 <p><strong>KV cache math.</strong> En atención estándar, para generar el token $n$-ésimo calculas:</p>
 $$\text{Attention}(Q_n, K_{1:n}, V_{1:n}) = \text{softmax}\left(\frac{Q_n K_{1:n}^T}{\sqrt{d_h}}\right) V_{1:n}$$
 <p>Sin cache, recomputas $K_{1:n}$ y $V_{1:n}$ desde los embeddings cada vez. El costo total para generar $N$ tokens es:</p>
-$$\text{FLOPs}_{sin\_cache} = \sum_{n=1}^{N} O(n \cdot d) = O(N^2 \cdot d)$$
+$$\text{FLOPs}_{sin\_cache} = \sum_{n=1}^{N} O(n \cdot d^2) = O(N^2 \cdot d^2)$$
 <p>Con KV cache, solo proyectas el token nuevo y concatenas:</p>
 $$K_{1:n} = [K_{1:n-1} \Vert k_n], \quad V_{1:n} = [V_{1:n-1} \Vert v_n]$$
 <p>El costo total baja a:</p>
-$$\text{FLOPs}_{con\_cache} = O(N \cdot d)$$
-<p>Reducción de $N$ veces. Para $N=512$ con $d=128$, son 512× menos FLOPs. El precio es memoria. La cache consume:</p>
+$$\text{FLOPs}_{con\_cache} = \sum_{n=1}^{N} O(d^2 + n \cdot d) = O(N \cdot d^2 + N^2 \cdot d)$$
+<p>La reducción es de orden $N d / (N + d)$ veces: para $N=512$ con $d=128$, unas 100× menos FLOPs (la atención sigue costando $O(n \cdot d)$ por paso). El precio es memoria. La cache consume:</p>
 $$M_{KV} = 2 \cdot B \cdot L \cdot H \cdot S \cdot d_h \cdot \text{sizeof}(T) \text{ bytes}$$
-<p>donde $B$=batch, $L$=layers, $H$=heads, $S$=seq_len, $d_h$=head_dim, $T$=dtype. Para Llama-3 8B con $L=32$, $H=32$, $d_h=128$, FP16, $B=1$ y $S=4096$:</p>
+<p>donde $B$=batch, $L$=layers, $H$=heads, $S$=seq_len, $d_h$=head_dim, $T$=dtype. Para un modelo con atención multi-cabeza completa como Llama-2 7B ($L=32$, $H=32$, $d_h=128$), FP16, $B=1$ y $S=4096$:</p>
 $$M_{KV} = 2 \cdot 1 \cdot 32 \cdot 32 \cdot 4096 \cdot 128 \cdot 2 = 2.15 \text{ GB}$$
-<p>Solo de cache, por request. Por eso batching y cuantización de cache importan tanto.</p>
+<p>Solo de cache, por request. Llama-3 8B usa GQA con 8 cabezas de KV en lugar de 32, así que su cache es 4 veces menor (~0.54 GB). Por eso batching y cuantización de cache importan tanto.</p>
 <p><strong>Batching math.</strong> Sin batching (sequential), el wall-clock para $B$ requests de longitud $N$ es:</p>
 $$T_{seq} = B \cdot T_{request} = B \cdot (T_{prefill} + N \cdot T_{decode})$$
 <p>Con batching, todas avanzan juntas:</p>
 $$T_{batch} \approx T_{prefill\_max} + N \cdot T_{decode\_max}$$
 <p>Speedup efectivo:</p>
 $$\text{Speedup} = \frac{T_{seq}}{T_{batch}} \approx B \cdot \frac{T_{prefill} + N \cdot T_{decode}}{T_{prefill\_max} + N \cdot T_{decode\_max}}$$
-<p>Para workloads compute-bound con longitudes similares, el speedup es cercano a $B$. Si las longitudes son muy distintas hay padding overhead y el speedup cae.</p>
+<p>Para el decode, que es memory-bound (los pesos se leen una sola vez por paso), con longitudes similares el speedup es cercano a $B$ hasta que la GPU se satura. Si las longitudes son muy distintas hay padding overhead y el speedup cae.</p>
 <p><strong>Quantization math.</strong> Cuantización uniforme simétrica mapea $[-R, R]$ a $2^b$ niveles:</p>
 $$x_q = \text{round}\left(\frac{x}{s}\right), \quad s = \frac{R}{2^{b-1} - 1}$$
 <p>El error de redondeo es uniforme en $[-s/2, s/2]$, así que la potencia de ruido es:</p>
 $$P_{noise} = \mathbb{E}[(x - x_q)^2] = \frac{s^2}{12}$$
 <p>La SNR en dB:</p>
 $$\text{SNR}_{dB} = 10 \log_{10}\left(\frac{P_{signal}}{P_{noise}}\right) = 10 \log_{10}\left(\frac{12 \cdot P_{signal}}{s^2}\right)$$
-<p>Para INT8 ($b=8$): $s = R/127$. Para INT4 ($b=4$): $s = R/7$. Cada halving de bits multiplica $s$ por $\sim 16$, lo que multiplica la potencia de ruido por $\sim 256$, equivalente a $\sim 24$ dB menos de SNR. De FP16 a INT4 son dos halvings: $\sim 48$ dB menos de SNR. Por eso modelos no calibrados colapsan en INT4: la SNR cae por debajo del umbral donde el modelo puede representar los detalles finos que aprendió en training.</p>
+<p>Para INT8 ($b=8$): $s = R/127$. Para INT4 ($b=4$): $s = R/7$. Pasar de INT8 a INT4 multiplica $s$ por $\sim 16$, lo que multiplica la potencia de ruido por $\sim 256$, equivalente a $\sim 24$ dB menos de SNR (unos 6 dB por bit). Por eso modelos no calibrados colapsan en INT4: la SNR cae por debajo del umbral donde el modelo puede representar los detalles finos que aprendió en training.</p>
 <h2>2. Como KV cache, batching y quantization resuelven esto por vos</h2>
 <p><strong>KV cache en detalle.</strong> El transformer decoder tiene $L$ capas, cada una con matrices $W_Q, W_K, W_V, W_O$. En inferencia autoregresiva, en el paso $t$ recibes un solo token nuevo $x_t$. Sin cache, debes proyectar todos los tokens $x_1, \dots, x_t$ para obtener $K_{1:t}$ y $V_{1:t}$. Con cache, mantienes $K_{1:t-1}$ y $V_{1:t-1}$ en VRAM y solo proyectas $x_t$:</p>
 <pre><code class="language-text">Paso t sin cache:    x_1...x_t -&gt; W_K -&gt; K_1...K_t (todos los recomputas)
 Paso t con cache:    x_t -&gt; W_K -&gt; K_t; concat(K_{1:t-1}, K_t)</code></pre>
 <p>La concatenación es un <code>torch.cat</code> que cuesta $O(t \cdot d)$ de memoria pero $O(d)$ de cómputo (es solo copia). El softmax de atención es $O(t \cdot d)$ por cabeza por paso, en lugar de $O(t^2 \cdot d)$.</p>
 <p><strong>Continuous batching en detalle.</strong> La forma ingenua es static batching: esperas a tener 8 requests, las metes en un batch, esperas a que TODAS terminen (la más larga define el tiempo), y entonces sirves el siguiente grupo. Eso es ineficiente porque algunas secuencias terminan en 50 tokens y otras en 500; las cortas quedan esperando. Continuous batching (popularizado por vLLM) itera nivel-token: en cada paso de decode todas las secuencias activas avanzan un token; cuando una termina, inmediatamente entra la siguiente. El batch siempre está lleno.</p>
-<p><strong>Quantization en detalle.</strong> Hay dos niveles: post-training quantization (PTQ) y quantization-aware training (QAT). En producción casi siempre PTQ: tomas los pesos entrenados en FP32, los escalas a INT8 o INT4 con calibration data, los guardas. En inferencia, antes de cada matmul desempacas los pesos cuantizados a FP16/FP32, haces el matmul, el resultado queda en FP. Cuesta algo de cómputo extra de dequantization pero ahorras masivamente en memoria y bandwidth. Para INT4 con técnicas modernas (GPTQ, AWQ, bitsandbytes), la pérdida de calidad es menor al 1% en benchmarks estándar si se calibra bien.</p>
+<p><strong>Quantization en detalle.</strong> Hay dos niveles: post-training quantization (PTQ) y quantization-aware training (QAT). En producción casi siempre PTQ: tomas los pesos entrenados en FP32, los escalas a INT8 o INT4 con calibration data, los guardas. En inferencia, antes de cada matmul desempacas los pesos cuantizados a FP16/FP32, haces el matmul, el resultado queda en FP. Cuesta algo de cómputo extra de dequantization pero ahorras masivamente en memoria y bandwidth. Para INT4 con técnicas modernas (GPTQ, AWQ, bitsandbytes), la pérdida de calidad suele ser pequeña (del orden de 1% en benchmarks estándar) si se calibra bien, pero varía por modelo.</p>
 <h2>3. Tecnicas varias: Uso Directo y Casos de Control Fino</h2>
 <p>En frameworks modernos estas optimizaciones están activadas por default o con flags simples:</p>
 <p><strong>KV cache.</strong> En Transformers, <code>model.generate(..., use_cache=True)</code> lo activa; vLLM lo tiene siempre activo. Control fino: ¿quieres KV cache cuantizada? Técnicas como KIVI, KVQuant, e INT4 cache bajan $M_{KV}$ a la mitad o un cuarto con pérdida mínima de calidad. Útil cuando el batch es grande o las secuencias son largas.</p>
@@ -293,10 +293,8 @@ class ContinuousBatcher:
     def generate(self, prompts, max_new_tokens):
         for p in prompts:
             self.add(p, max_new_tokens)
-        max_total = max(r.max_new_tokens + r.prompt.size(1) for r in self.requests)
-        for _ in range(max_total):
-            if not self.step():
-                break</code></pre>
+        while self.requests:
+            self.step()</code></pre>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
 <pre><code class="language-python">def quantize_per_channel(w: torch.Tensor, n_bits: int = 8):
     """Quantization simetrica per-channel. Devuelve (w_q int8, scale)."""
@@ -318,20 +316,20 @@ def quant_metrics(w: torch.Tensor, n_bits: int) -&gt; dict:
     mse = ((w - w_dq) ** 2).mean().item()
     sig = (w ** 2).mean().item()
     snr = 10 * math.log10(sig / mse) if mse &gt; 0 else float('inf')
-    bytes_orig = w.numel() * w.element_size()
-    bytes_q = w.numel() * (n_bits // 8) + scale.numel() * scale.element_size()
+    bytes_orig = w.numel() * 2  # referencia FP16
+    bytes_q = w.numel() * n_bits / 8 + scale.numel() * scale.element_size()
     return {'mse': mse, 'snr_db': snr,
             'compression': bytes_orig / bytes_q,
             'memory_mb': bytes_q / 1e6}</code></pre>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
-<p><strong>Caso 1: Chatbot de atencion al cliente.</strong> Una fintech en Bogota recibe 200 chats concurrentes. Queries tipicas: 200 tokens de prompt, 150 de respuesta. Modelo Llama-3 8B en FP16:</p>
+<p><strong>Caso 1: Chatbot de atencion al cliente.</strong> Una fintech en Bogota recibe 200 chats concurrentes (cifras de los tres casos: orden de magnitud ilustrativo, no mediciones). Queries tipicas: 200 tokens de prompt, 150 de respuesta. Modelo Llama-3 8B en FP16:</p>
 <p>Sin optimizaciones: ~10s por request, throughput ~0.1 req/s, cola crece. Con KV cache + continuous batching + INT8: TTFT ~150 ms, ITL ~25 ms, throughput ~30 req/s en una A100. Mejora de ~300x.</p>
 <p><strong>Caso 2: Procesamiento batch de documentos legales.</strong> Una firma resume 50,000 contratos. No hay usuario esperando, quieren throughput total. Continuous batching con batch grande (32-64 secuencias), KV cache FP16, sin quantization (calidad es prioridad). Tiempo total: de 14 horas a 2 horas.</p>
-<p><strong>Caso 3: Edge deployment en laptops.</strong> Abogados corren inferencia local sin nube. Quantization agresiva (INT4 GGUF, Q4_K_M) sobre Llama-3 8B baja de 16 GB (FP16) a 4.5 GB. Cabe en 16 GB de RAM. Velocidad: ~15 tokens/s en M2 Pro. Suficiente para uso interactivo.</p>
+<p><strong>Caso 3: Edge deployment en laptops.</strong> Abogados corren inferencia local sin nube. Quantization agresiva (INT4 GGUF, Q4_K_M) sobre Llama-3 8B baja de 16 GB (FP16) a ~4.9 GB. Cabe en 16 GB de RAM. Velocidad: ~15 tokens/s en M2 Pro. Suficiente para uso interactivo.</p>
 <p>Verificacion numerica: el codigo de benchmark que sigue ejecuta las tres tecnicas y reporta los numeros reales en tu hardware. Los numeros tipicos que vas a ver:</p>
 <ul>
-  <li>Speedup de KV cache: 2-4x en CPU, 10-50x en GPU para <code>seq_len >= 128</code>.</li>
-  <li>Speedup de continuous batching: 5-15x para 16-32 prompts concurrentes.</li>
+  <li>Speedup de KV cache: ~4-5x en CPU (medido con 256 pasos y <code>d_model=512</code>); mayor en GPU a medida que crece <code>seq_len</code>.</li>
+  <li>Speedup del batcher de este toy: ~1x, porque recorre las requests una por una: modela el scheduling, no fusiona los matmuls. En vLLM o TGI el batching real apila los tokens activos en un solo matmul, y ahí sí se ven múltiplos de throughput.</li>
   <li>INT8: ~2x compression con SNR > 40 dB. INT4: ~4x con SNR degradada.</li>
 </ul>
 <pre><code class="language-python">def bench_kv_cache(seq_len=256, d_model=512, n_heads=8,
@@ -446,17 +444,18 @@ if __name__ == '__main__':
         print(f"  INT{bits}:  MSE={m['mse']:.4e}, SNR={m['snr_db']:.2f} dB, "
               f"Compression={m['compression']:.2f}x, "
               f"Memory={m['memory_mb']:.2f} MB")</code></pre>
-<p>Salida esperada en CPU modesto (sin GPU): speedup de KV cache ~3-4x, batching ~8-12x, INT8 MSE ~$10^{-4}$, INT4 MSE ~$10^{-2}$ con SNR claramente peor. En GPU A100 los speedups se multiplican por 5-10x.</p>
+<p>Salida medida en CPU (sin GPU): speedup de KV cache ~4-5x, batching ~1x (ver nota arriba), INT8 con MSE ~$10^{-4}$ (7.5e-05, SNR ~41 dB), INT4 con MSE ~$10^{-2}$ (2.5e-02, SNR ~16 dB). En GPU el speedup de KV cache es mayor.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <p><strong>Problema 1: OOM en KV cache.</strong> El modelo cabe pero la cache no. Sintoma: <code>torch.cuda.OutOfMemoryError</code> al generar secuencias largas. Deteccion: monitorea <code>cache.memory_bytes()</code> cada N steps; si supera el 80% de la VRAM disponible, recorta. Soluciones:</p>
 <pre><code class="language-python"># 1. Reducir max_seq_len
 MAX_SEQ_LEN = 2048  # en lugar de 4096
 
-# 2. Cuantizar la cache (KIVI-style: K per-channel, V per-token)
-def quantize_kv_int8(cache: KVCache) -&gt; KVCache:
-    cache.k, _ = quantize_per_channel(cache.k.float(), 8)
-    cache.v, _ = quantize_per_channel(cache.v.float(), 8)
-    return cache
+# 2. Cuantizar la cache (simplificado: un scale por token y cabeza;
+# KIVI usa K per-channel y V per-token)
+def quantize_kv_int8(cache: KVCache):
+    k_q, k_scale = quantize_per_channel(cache.k.float(), 8)
+    v_q, v_scale = quantize_per_channel(cache.v.float(), 8)
+    return k_q, k_scale, v_q, v_scale  # guarda los scales: sin ellos no puedes dequantizar
 
 # 3. PagedAttention (vLLM): la cache no es un tensor contiguo sino
 #    bloques de tamano fijo (16-64 tokens) asignados dinamicamente.
@@ -477,12 +476,12 @@ print(f"FP16 PPL: {ppl_fp16:.2f}, INT4 PPL: {ppl_int4:.2f}")
 assert torch.isfinite(w_dq).all(), "Dequant produjo NaN"
 assert scale.min() &gt; 1e-6, "Escala degenerada"</code></pre>
 <h2>7. Optimizaciones de Produccion</h2>
-<p><strong>PagedAttention (vLLM).</strong> En lugar de pre-asignar <code>max_seq_len</code> slots contiguos de cache por request (desperdicio masivo cuando las secuencias son cortas), divide la cache en bloques de tamano fijo (16-64 tokens) y los asigna dinamicamente. Permite batches mucho mas grandes sin OOM. Tradeoff: overhead de block-table lookups (~5% en latency per token); vale la pena para >2x throughput en la mayoria de casos.</p>
+<p><strong>PagedAttention (vLLM).</strong> En lugar de pre-asignar <code>max_seq_len</code> slots contiguos de cache por request (desperdicio masivo cuando las secuencias son cortas), divide la cache en bloques de tamano fijo (16-64 tokens) y los asigna dinamicamente. Permite batches mucho mas grandes sin OOM. Tradeoff: overhead pequeño de block-table lookups en latency per token; vale la pena para >2x throughput en la mayoria de casos.</p>
 <p><strong>Speculative decoding.</strong> Un modelo pequeno (draft, ej. 1B) genera 5-10 tokens candidatos. El modelo grande (target, ej. 70B) los verifica en paralelo. Si la mayoria son aceptados, generas 5-10 tokens en el tiempo de 1. Util cuando ITL del modelo grande es >50 ms. Tradeoff: solo gana si draft y target estan bien correlacionados (mismo tokenizer, mismo dominio). Si no, el rechazo rate es alto y terminas peor que sin speculation.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Resumen brutal de que te llevas:</p>
 <ul>
-  <li><strong>KV cache</strong>: de $O(N^2)$ a $O(N)$ FLOPs por generacion completa. Costo: memoria $O(N \cdot L \cdot H \cdot d)$ por request.</li>
+  <li><strong>KV cache</strong>: de $O(N^2 d^2)$ a $O(N d^2 + N^2 d)$ FLOPs por generacion completa (dejas de recomputar K y V del pasado). Costo: memoria $O(N \cdot L \cdot H \cdot d)$ por request.</li>
   <li><strong>Continuous batching</strong>: 5-15x throughput sobre sequential. Costo: complejidad del scheduler.</li>
   <li><strong>Quantization</strong>: 2-4x menos memoria y bandwidth. Costo: posible perdida de calidad (calibra bien).</li>
 </ul>

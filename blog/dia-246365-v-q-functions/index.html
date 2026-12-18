@@ -218,11 +218,10 @@ class LoRALinear(nn.Module):
         base_output = torch.nn.functional.linear(x, self.weight, self.bias)
         
         # LoRA forward: BA es la adaptacion de bajo rank
-        lora_output = (self.lora_B @ self.lora_A) @ x.T
-        lora_output = lora_output @ torch.eye(self.out_features, self.in_features).to(x.device)
+        lora_output = (x @ self.lora_A.T) @ self.lora_B.T
         
         # Escalar y agregar
-        scaled_lora = self.scale * lora_output.T
+        scaled_lora = self.scale * lora_output
         return base_output + self.dropout(scaled_lora)
     
     def merge_weights(self):
@@ -261,12 +260,7 @@ lora_config = LoraConfig(
     r=8,                          # Rank de las matrices
     lora_alpha=16,                 # Factor de escala (usualmente 2x rank)
     lora_dropout=0.05,            # Dropout para regularizacion
-    target_modules=[              # Modulos a adaptar
-        "q_proj",                 # Query projection
-        "v_proj",                 # Value projection
-        "k_proj",                 # Key projection
-        "o_proj",                 # Output projection
-    ],
+    target_modules=["c_attn"],      # GPT2 fusiona Query, Key y Value en c_attn (en Llama serian q_proj, k_proj, v_proj, o_proj)
     bias="none",                  # No entrenar biases
     inference_mode=False,
 )
@@ -276,7 +270,8 @@ model = get_peft_model(model, lora_config)
 
 # Ver parametros entrenables
 model.print_trainable_parameters()
-# Output: trainable params: 884,736 || all params: 124,440,576 || trainable%: 0.711%</code></pre>
+# Salida esperada (calculada a mano: 12 capas x r(d+k) = 12 x 8 x (768+2304)):
+# trainable params: 294,912 || all params: 124,734,720 || trainable%: 0.2364</code></pre>
 
 <hr>
 
@@ -322,7 +317,7 @@ model = get_peft_model(model, lora_config)
 
 # Verificamos el modelo
 model.print_trainable_parameters()
-# 7B modelo, solo ~0.1% entrenable!</code></pre>
+# 7B modelo, solo ~0.25% entrenable (16.8M de ~6.7B con r=16 en q, k, v, o)</code></pre>
 
 <hr>
 
@@ -435,7 +430,8 @@ config = LoraConfig(
 
 <h2>Merge y Exportacion del Modelo</h2>
 
-<pre><code class="language-python">from peft import PeftModel
+<pre><code class="language-python">import torch
+from peft import PeftModel
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 def merge_lora_to_base(base_model_path, adapter_path, output_path):
@@ -490,13 +486,17 @@ merge_lora_to_base(base_model, adapter_model, output_model)</code></pre>
 <p>AdaLoRA ajusta automaticamente el rank de cada capa basado en su importancia:</p>
 
 <pre><code class="language-python"># Configuracion AdaLoRA
-from peft import AdaLoraConfig
+from peft import AdaLoraConfig, TaskType
 
 ada_config = AdaLoraConfig(
-    r=8,
+    init_r=12,       # rank inicial de cada matriz
+    target_r=8,      # rank promedio al que se poda segun importancia
+    tinit=200,       # pasos de calentamiento antes de podar
+    tfinal=1000,     # pasos finales sin podar
+    deltaT=10,       # cada cuantos pasos se reasigna el rank
+    total_step=3000, # pasos totales de entrenamiento (obligatorio)
     lora_alpha=16,
     target_modules=["q_proj", "v_proj", "k_proj", "o_proj"],
-    ada_lora=True,  # Habilitar adaptacion automatica de rank
     task_type=TaskType.CAUSAL_LM,
 )</code></pre>
 
@@ -505,9 +505,9 @@ ada_config = AdaLoraConfig(
 <p>DoRA (Weight-Decomposed LoRA) descompone los pesos en magnitud y direccion:</p>
 
 <pre><code class="language-python"># Configuracion DoRA
-from peft import LoRAConfig, TaskType
+from peft import LoraConfig, TaskType
 
-dora_config = LoRAConfig(
+dora_config = LoraConfig(
     r=8,
     lora_alpha=16,
     target_modules=["q_proj", "v_proj"],
@@ -530,7 +530,7 @@ dora_config = LoRAConfig(
 <li>Hyperparametros principales: rank (r) y alpha (escala)</li>
 <li>Empiece con r=8, ajuste basado en resultados</li>
 <li>El modelo base se mantiene congelado, solo se entrenan las matrices A y B</li>
-<li>QLoRA permite fine-tunar un 70B en una sola GPU de 24GB</li>
+<li>QLoRA permite fine-tunar un 65B en una sola GPU de 48GB (y un 33B en una de 24GB)</li>
 <li>Existen variantes como AdaLoRA y DoRA para casos especificos</li>
 </ul>
 

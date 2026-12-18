@@ -158,7 +158,7 @@ $$p'(\tilde{x}') = \frac{\max\!\bigl(0,\; p_i(\tilde{x}) - q_i(\tilde{x})\bigr)}
 <p>El invariante crucial: la distribucion marginal de cada token emitido coincide exactamente con $p$. La prueba es directa. Condicionando en "se emite $\tilde{x}_i = x$", la probabilidad es</p>
 $$P(\tilde{x}_i = x) = q_i(x) \cdot \min\!\left(1, \frac{p_i(x)}{q_i(x)}\right) + \bigl(p_i(x) - q_i(x)\bigr)_+ = p_i(x)$$
 <p>El primer termino cubre "el draft propuso $x$ y fue aceptado"; el segundo cubre "el draft propuso otra cosa y el resampleo nos dio $x$". Algebraicamente, en ambos casos ($q(x) \leq p(x)$ y $q(x) > p(x)$) la suma colapsa a $p_i(x)$. Esto NO es una aproximacion: es identidad punto a punto. Por eso el output de un speculative decoder es indistinguible, muestra a muestra, de una corrida autoregresiva pura sobre $p$.</p>
-<p>El speedup viene de comprimir hasta $\gamma + 1$ tokens (peor caso) en un solo forward pass del target. Con $\gamma = 5$ y tasa de aceptacion alta, eso es tipicamente 4x menos pasadas del modelo caro, lo cual en inferencia de produccion es dinero contante y sonante.</p>
+<p>El speedup viene de comprimir hasta $\gamma + 1$ tokens (mejor caso: todos aceptados mas el bonus) en un solo forward pass del target. Con $\gamma = 5$ y tasa de aceptacion alta, eso es tipicamente 4x menos pasadas del modelo caro, lo cual en inferencia de produccion es dinero contante y sonante.</p>
 <h2>2. Como la generacion asistida y el early exit resuelven esto por vos</h2>
 <p>Hay tres familias principales de "draft" que la industria usa, todas en la categoria de <em>generacion asistida</em> (un modelo chico ayuda al grande) o <em>early exit</em> (el mismo modelo grande sale antes):</p>
 <pre><code class="language-text">                     ┌─────────────────────────────────────────────┐
@@ -215,6 +215,7 @@ print(tokenizer.decode(out[0], skip_special_tokens=True))</code></pre>
 <p>vLLM tiene speculative decoding de primera clase y maneja el caso comun sin que toques nada:</p>
 <pre><code class="language-python">from vllm import LLM, SamplingParams
 
+# API de vLLM de esta epoca; en versiones recientes se pasa speculative_config={...}, revisa la de tu version
 llm = LLM(
     model="meta-llama/Llama-3.1-8B-Instruct",
     speculative_model="meta-llama/Llama-3.2-1B-Instruct",
@@ -338,7 +339,9 @@ class SpeculativeDecoder:
             stats.draft_forward_passes += K
 
             # Fase 2: target verifica todos en UN forward pass
-            target_log_probs = self._target_step(cur, K)
+            # El target debe ver el contexto MAS los K tokens del draft
+            draft_ids = torch.tensor([draft_toks], device=cur.device)
+            target_log_probs = self._target_step(torch.cat([cur, draft_ids], dim=1), K)
             stats.target_forward_passes += 1
 
             # Fase 3: rejection sampling
@@ -393,7 +396,8 @@ def verify_distribution_preservation(
     target_lm, draft_lm, prefix: torch.Tensor,
     n_samples: int = 5000, vocab_size: int = 200,
 ) -&gt; dict:
-    """Verifica que la distribucion marginal del decoder == target (KL &lt; 0.01)."""
+    """Verifica la distribucion del primer token del decoder vs el target.
+    El KL empirico tiene un piso de ruido de muestreo ~ (vocab_size - 1) / n_samples."""
     dec = SpeculativeDecoder(target_lm, draft_lm, gamma=4, device="cpu")
 
     target_counts = torch.zeros(vocab_size)
@@ -410,7 +414,7 @@ def verify_distribution_preservation(
     p = (target_counts / n_samples).clamp(min=1e-9)
     q = (spec_counts / n_samples).clamp(min=1e-9)
     kl = (q * (q.log() - p.log())).sum().item()
-    return {"kl_divergence": kl, "umbral_esperado": "&lt; 0.01 con n_samples=5000"}
+    return {"kl_divergence": kl, "piso_de_ruido": (vocab_size - 1) / n_samples}
 
 
 def smoke_test() -&gt; None:
@@ -437,7 +441,7 @@ def smoke_test() -&gt; None:
     assert len(out) == 32, f"esperaba 32 tokens, obtuve {len(out)}"
     assert stats.target_forward_passes &gt;= 1
     assert stats.tokens_emitted == 32
-    # Esperado: compression ~2.5 a 6 con draft chico y vocab=200
+    # Con seed 42 y estos modelos aleatorios: compression ~2.9 (medido)
     print(f"OK: 32 tokens, {stats.target_forward_passes} target passes, "
           f"compression={stats.compression:.2f}, "
           f"acceptance={stats.acceptance_rate:.2f}")
@@ -481,8 +485,8 @@ def chat(user_msg: str) -&gt; dict:
 
 
 def benchmark(user_msg: str) -&gt; None:
-    """Comparacion naive vs speculative, esperable 2.5x a 3.5x speedup
-    con 8B target + 1B draft y prompt corto (&lt;500 tokens)."""
+    """Comparacion naive vs speculative. Orden de magnitud esperado (no medido aqui):
+    2.5x a 3.5x con 8B target + 1B draft y prompt corto (&lt;500 tokens)."""
     target_only = AutoModelForCausalLM.from_pretrained(
         "meta-llama/Llama-3.1-8B-Instruct",
         torch_dtype=torch.float16, device_map="cuda:0",
@@ -506,7 +510,7 @@ def benchmark(user_msg: str) -&gt; None:
 
 benchmark("Explica la diferencia entre TCP y UDP con un ejemplo cada uno")</code></pre>
 <h3>Caso 2: Resumen de documentos largos</h3>
-<p>Cuando resumimos docs de 4k+ tokens, el draft aprende rapidamente el "registro" del resumen ("En resumen...", "Los puntos clave son...", "El autor argumenta que...") y la tasa de aceptacion suele superar 0.85. Para prompts largos, el costo del prefill domina y el speedup se acerca al limite teorico $\gamma + 1$. Un draft afinado en el estilo de salida esperada (no en datos generales) puede duplicar el speedup sobre un draft out-of-the-box.</p>
+<p>Cuando resumimos docs de 4k+ tokens, el draft aprende rapidamente el "registro" del resumen ("En resumen...", "Los puntos clave son...", "El autor argumenta que...") y la tasa de aceptacion puede superar 0.85 (cifra ilustrativa). Para prompts largos el prefill pesa mas y el speedup de extremo a extremo baja, porque speculative decoding solo acelera la fase de decode, cuyo limite teorico es $\gamma + 1$. Un draft afinado en el estilo de salida esperada (no en datos generales) puede duplicar el speedup sobre un draft out-of-the-box.</p>
 <h3>Caso 3: Self-speculative con Medusa</h3>
 <pre><code class="language-python"># Requiere: pip install medusa-llm
 from medusa.model.medusa_model import MedusaModel
@@ -519,7 +523,7 @@ model = MedusaModel.from_pretrained(
 # Esperado: 2.2x speedup sobre autoregresivo puro, sin draft externo
 text = model.generate(tok, ["Resume la revolucion francesa en 3 parrafos."],
                      max_new_tokens=400)[0]</code></pre>
-<p>Medusa/EAGLE-2 es la opcion enterprise cuando no queres mantener dos modelos en VRAM. Reportes independientes muestran ~2.2x para Medusa y ~4x para EAGLE-2 sobre autoregresivo.</p>
+<p>Medusa/EAGLE-2 es la opcion enterprise cuando no queres mantener dos modelos en VRAM. Segun sus papers, ~2.2x para Medusa y ~3x a 4x para EAGLE-2 sobre autoregresivo.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: Tasa de aceptacion menor al 30%</h3>
 <p>Sintoma: <code>stats.compression</code> cerca de 1.0, speedup < 1.2x. El draft no esta aprendiendo el dominio.</p>
@@ -588,10 +592,11 @@ def generate_with_stops(self, prefix_ids, max_new_tokens, stop_token_ids):
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>Tree-structured drafting (EAGLE-2)</h3>
 <p>En vez de proponer una secuencia lineal $\tilde{x}_1, \tilde{x}_2, \dots$, el draft propone un ARBOL de continuaciones candidatas. El target verifica todas las ramas en un solo forward pass con tree attention, y se queda con la secuencia mas larga consistente.</p>
-<p>Tradeoff: mas complejidad en el decoder (requiere custom CUDA kernels o atencion con masking variable), y el draft debe producir un arbol en lugar de una secuencia. EAGLE-2 logra esto con un decoder de 1 capa entrenado para predecir el siguiente hidden state en vez del token. Reportes muestran 4x a 6x sobre autoregresivo, ~1.5x sobre speculative lineal.</p>
+<p>Tradeoff: mas complejidad en el decoder (requiere custom CUDA kernels o atencion con masking variable), y el draft debe producir un arbol en lugar de una secuencia. EAGLE-2 logra esto con un decoder de 1 capa entrenado para predecir el siguiente hidden state en vez del token. El paper reporta ~3x a 4x sobre autoregresivo y 20% a 40% mas rapido que EAGLE lineal.</p>
 <h3>Adaptive gamma</h3>
 <p>En lugar de $\gamma$ fijo, ajustalo segun la tasa de aceptacion reciente:</p>
 <pre><code class="language-python"># adaptive_gamma.py
+import torch
 from spec_decoder import SpeculativeDecoder
 from spec_types import SpeculativeStats
 
@@ -619,7 +624,7 @@ class AdaptiveSpeculativeDecoder(SpeculativeDecoder):
             drafted = stats.tokens_accepted + stats.tokens_resampled
             self._adapt(stats.tokens_accepted, drafted)
         return out, stats</code></pre>
-<p>Pilas con esto: subir $\gamma$ cuando el draft es bueno maximiza compression, bajarlo cuando es malo minimiza el costo de los drafts rechazados. En workloads mixtos (preguntas faciles + tecnicas) el adaptive gamma rinde ~15% mas que un $\gamma$ fijo bien tuneado.</p>
+<p>Pilas con esto: subir $\gamma$ cuando el draft es bueno maximiza compression, bajarlo cuando es malo minimiza el costo de los drafts rechazados. En workloads mixtos (preguntas faciles + tecnicas) el adaptive gamma puede rendir algo mas que un $\gamma$ fijo bien tuneado (del orden de 15%, cifra ilustrativa no medida aqui).</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong>Speculative decoding no compromete calidad.</strong> El invariante $q(x) \cdot \min(1, p(x)/q(x)) + (p(x) - q(x))_+ = p(x)$ garantiza distribucion de salida identica a autoregresivo puro, sample por sample.</li>

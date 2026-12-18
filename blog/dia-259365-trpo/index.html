@@ -145,7 +145,7 @@ nav {
 <p>El paper original modela ReAct como una secuencia de trazas donde en cada paso $t$ el agente produce un pensamiento $c_t$, una accion $a_t$ y recibe una observacion $o_{t+1}$ del entorno:</p>
 $$\tau_t = (c_0, a_0, o_1, c_1, a_1, o_2, \ldots, c_t, a_t, o_{t+1})$$
 <p>La politica del agente (parametrizada por el LLM) decide el siguiente par pensamiento-accion condicional al historial completo $h_t$:</p>
-$$\pi_\theta(c_{t+1}, a_{t+1} \mid h_t) = \prod_{u=0}^{t} \pi_\theta(c_u, a_u \mid c_{u-1}, a_{u-1}, o_u, \ldots, c_0)$$
+$$\pi_\theta(c_{t+1}, a_{t+1} \mid h_t), \qquad p_\theta(\tau_t) = \prod_{u=0}^{t} \pi_\theta(c_u, a_u \mid h_{u-1})$$
 <p>En la practica esto se factoriza: primero el modelo emite un pensamiento en lenguaje natural, luego una accion estructurada (tipicamente JSON con nombre de tool y argumentos), y el entorno devuelve una observacion que se concatena al contexto.</p>
 <p>La diferencia clave con las dos alternativas naive:</p>
 <table>
@@ -166,19 +166,19 @@ $$\pi_\theta(c_{t+1}, a_{t+1} \mid h_t) = \prod_{u=0}^{t} \pi_\theta(c_u, a_u \m
 </tr>
 <tr>
   <td>Action-only</td>
-  <td>$\tau = (c_0, a_0, o_1, a_1, \ldots, a_T)$</td>
+  <td>$\tau = (a_0, o_1, a_1, o_2, \ldots, a_T)$</td>
   <td>No</td>
   <td>Si</td>
 </tr>
 <tr>
   <td><strong>ReAct</strong></td>
-  <td>$\tau = (c_0, c_0, a_0, o_1, c_1, a_1, o_2, \ldots)$</td>
+  <td>$\tau = (c_0, a_0, o_1, c_1, a_1, o_2, \ldots)$</td>
   <td><strong>Si</strong></td>
   <td><strong>Si</strong></td>
 </tr>
 </tbody>
 </table>
-<p>ReAct sacrifica un poco de velocidad (mas tokens por traza) a cambio de <strong>rastro auditable</strong> y <strong>recuperacion ante errores</strong>. En benchmarks como HotpotQA y FEVER, el paper original reporta mejoras sostenidas frente a CoT-only y Act-only, y la ventaja se agranda cuando las herramientas externas son ruidosas o cuando la respuesta requiere multiples saltos de inferencia.</p>
+<p>ReAct sacrifica un poco de velocidad (mas tokens por traza) a cambio de <strong>rastro auditable</strong> y <strong>recuperacion ante errores</strong>. En HotpotQA y FEVER, el paper original reporta que ReAct supera a Act-only en ambos y a CoT-only en FEVER; en HotpotQA, CoT-only rinde parecido, y lo mejor se logra combinando ReAct con CoT y self-consistency. La ventaja de ReAct es que reduce las alucinaciones (cada paso queda anclado a evidencia) y deja un rastro auditable.</p>
 <h2>2. Como ReAct resuelve esto por vos</h2>
 <p>El motor de ReAct no es magia, es un loop While controlado por un parser de acciones. El flujo interno es este:</p>
 <pre><code class="language-text">                    ┌─────────────────────────────────┐
@@ -323,7 +323,7 @@ class ReActEngine:
             "Responde EXCLUSIVAMENTE en el siguiente formato:\n"
             "Thought: &lt;tu razonamiento&gt;\n"
             "Action: &lt;nombre_tool&gt;(&lt;json_args&gt;)\n"
-            "Observacion: &lt;rellenada por el sistema&gt;\n"
+            "Observation: &lt;rellenada por el sistema&gt;\n"
             "...\n"
             "Thought: &lt;razonamiento final&gt;\n"
             f"{FINAL_ANSWER_TAG} &lt;respuesta&gt;\n\n"
@@ -340,14 +340,15 @@ class ReActEngine:
         thought = thought_match.group(1).strip() if thought_match else raw.strip()
 
         if FINAL_ANSWER_TAG in raw:
-            return thought, None, None
+            # el texto despues de la etiqueta es la respuesta final
+            return raw.split(FINAL_ANSWER_TAG, 1)[1].strip(), None, None
 
         action_match = re.search(r"Action:\s*(\w+)\((.*)\)\s*$", raw, re.DOTALL)
         if not action_match:
             raise ValueError(f"Formato invalido: {raw!r}")
         name = action_match.group(1)
         try:
-            args = json.loads(action_match.group(2).strip())
+            args = json.loads(action_match.group(2).strip() or "{}")  # list_tables() sin args
         except json.JSONDecodeError as e:
             raise ValueError(f"Args no son JSON valido: {e}") from e
         return thought, name, args
@@ -378,7 +379,15 @@ class ReActEngine:
                 return traj
 
             raw = self.llm_call(self._prompt(question, traj)).text
-            thought, action_name, action_input = self._parse_step(raw)
+            try:
+                thought, action_name, action_input = self._parse_step(raw)
+            except ValueError as e:
+                # formato invalido: se lo devolvemos al modelo como observacion
+                traj.steps.append(Step(
+                    thought=raw.strip(), action_name="invalid_format",
+                    action_input={}, observation=f"ERROR: {e}",
+                ))
+                continue
 
             if action_name is None:
                 traj.steps.append(Step(
@@ -453,6 +462,7 @@ conn.executescript("""
 
 
 def run_sql(query: str) -&gt; str:
+    # OJO: ejecuta cualquier SQL; en produccion usa una conexion de solo lectura
     try:
         rows = conn.execute(query).fetchall()
         return str(rows)
@@ -538,21 +548,21 @@ print(summarize_trajectory(trajectory))</code></pre>
             observation=engine._execute_tool(action_name, action_input),
         ))
     return traj</code></pre>
-<p>Ademas: subir la temperatura a 0 con <code>seed</code> para que dos corridas con la misma traza produzcan el mismo output. Debuggeabilidad pesa mas que creatividad en sistemas transaccionales.</p>
+<p>Ademas: bajar la temperatura a 0 (y fijar <code>seed</code> si el proveedor lo soporta) para reducir la variabilidad entre corridas; no garantiza determinismo total. Debuggeabilidad pesa mas que creatividad en sistemas transaccionales.</p>
 <p><strong>Problema 2 — Tool que retorna exito pero la observacion es ruido.</strong> Tu <code>run_sql</code> devuelve <code>(0,)</code> para "no hay resultados" y el modelo lo interpreta como "todo bien". Solucion: convencion explicita. Toda observacion debe tener un prefijo de estado: <code>OK: ...</code>, <code>EMPTY: 0 rows</code>, <code>ERROR: ...</code>. El parser y el prompt deben entrenarlo con ejemplos.</p>
 <p><strong>Problema 3 — JSON malformado del LLM.</strong> El modelo emite <code>Action: get_user(id=42, name="Ana")</code> en vez de JSON valido. Solucion: usa structured outputs o function calling nativo del SDK (<code>openai</code> con <code>tools=[...]</code> o <code>response_format={"type": "json_schema"}</code>) en vez de pedirle al modelo que improvise JSON. ReAct sigue funcionando, pero el parser es mucho mas permisivo y no tienes que mantener regex fragiles.</p>
 <p><strong>Problema 4 — Overflow de contexto.</strong> Trazas de 30 pasos revientan la ventana del modelo. Solucion en dos niveles. (a) Soft cap: <code>max_tokens</code> estimado, truncar observaciones largas dejando cabeza y cola. (b) Hard cap: summarization periodica de los primeros N pasos en un "resumen de contexto" que se inyecta al inicio del prompt en cada iteracion.</p>
 <h2>7. Optimizaciones de Produccion</h2>
-<p><strong>Caching de observaciones deterministas.</strong> Si <code>list_tables()</code> no cambia durante el deploy, cachea 60 segundos. Hash <code>(tool_name, frozen_args)</code> como key. Reduce tokens y latencia en un 30-50% en agentes que llaman muchas veces la misma tool.</p>
+<p><strong>Caching de observaciones deterministas.</strong> Si <code>list_tables()</code> no cambia durante el deploy, cachea 60 segundos. Hash <code>(tool_name, frozen_args)</code> como key. Reduce tokens y latencia en agentes que llaman muchas veces la misma tool (el ahorro depende de tu tasa de repeticion; mide el tuyo).</p>
 <p><strong>Stop tokens explicitos.</strong> No esperes al <code>max_iterations</code>. Define un patron como <code>Final Answer:</code> y paralo en cuanto aparece. Un iter innecesario cuesta 200-800ms y 500-2000 tokens.</p>
 <p><strong>Observabilidad por paso.</strong> Loguea siempre: <code>step_idx</code>, <code>thought_hash</code>, <code>action_name</code>, <code>observation_hash</code>, <code>latency_ms</code>. Sin eso, cuando el agente se porta mal en prod no tenes ni idea de que penso. Exporta a OpenTelemetry con un span por step y un span padre por ejecucion completa.</p>
 <p><strong>Paralelismo de tools independientes.</strong> Si en un paso el agente deberia llamar tres tools no-dependientes (buscar en docs A, B y C), modificalo para emitir multiples Actions y ejecutarlas en paralelo. ReAct puro es secuencial, pero en practica podes hacer batched-Act sin romper la trazabilidad si las observaciones se concatenan en orden estable y se numeran.</p>
 <p><strong>Politica de retry con observacion sintetica.</strong> Si una tool falla con error transitorio (timeout, 503), en vez de pasarselo crudo al modelo, reintenta N veces con backoff exponencial y solo si falla definitivamente lo reporta como <code>ERROR</code> en la observacion. El modelo responde mejor a "ERROR despues de 3 reintentos" que a un stacktrace crudo.</p>
-<p><strong>Reflection prompts.</strong> Cada K pasos, inyecta un step extra del tipo "Pause. Has avanzado o estas dando vueltas? Si estas dando vueltas, replantea la estrategia desde cero." Esto reduce loops un 20-40% en benchmarks internos sin cambiar el resto del motor.</p>
+<p><strong>Reflection prompts.</strong> Cada K pasos, inyecta un step extra del tipo "Pause. Has avanzado o estas dando vueltas? Si estas dando vueltas, replantea la estrategia desde cero." Esto puede reducir loops sin cambiar el resto del motor (mide el efecto en tu propio eval).</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>ReAct no es un fancy trick de prompting, es una <strong>disciplina arquitectonica</strong> que te obliga a separar el "que creo saber" del "que verifique". En produccion, esa separacion vale oro: cuando el agente se equivoca, no discutis con el modelo, miras la traza y ves exactamente en que paso se separo de la realidad.</p>
 <p>Los tres takeaways que te pido que te quedes del articulo de hoy, parce: (1) implementalo vos mismo en 80 lineas antes de meter LangChain o LlamaIndex, porque cuando se rompe en prod necesitas entender el motor; (2) siempre tene <code>detect_loop</code> y <code>max_tokens</code> desde el dia uno, no como "lo agrego despues"; (3) trata las observaciones como contrato, no como strings libres: prefijo de estado, schema de salida, y versionado de tool specs.</p>
-<p>Manana seguimos con un tema que va a pegar duro con todo esto: cuando los agentes ReAct empiezan a llamar agentes ReAct y tenes una jerarquia de razonadores cooperando. Eso lo vamos a desarmar con la misma rigurosidad.</p>
+<p>Manana seguimos con un tema que va a pegar duro con todo esto: los Planning Agents: el agente que planifica antes de actuar, en vez de decidir paso a paso. Eso lo vamos a desarmar con la misma rigurosidad.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-258365-ppo/">Anterior</a>

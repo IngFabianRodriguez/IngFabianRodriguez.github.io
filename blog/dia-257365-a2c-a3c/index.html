@@ -124,7 +124,7 @@ nav {
   <article class="article-body">
 <h2>Introduccion: cuando un solo agente ya no da mas</h2>
 <p>Mira, hay un momento donde el patron "un solo prompt gigante con todo" muere. Llega cuando tu sistema RAG pasa de 3 tools a 12, cuando necesitas que un agente valide el output de otro, cuando el usuario te pide "explicame paso a paso como llegaste a esa conclusion", o cuando aparece una politica de compliance que exige auditoria de cada paso. Ahi tu "single call" se convierte en un espagueti de 300 lineas con if/else anidados que nadie quiere tocar.</p>
-<p>Eso duele en produccion por tres razones tecnicas: (a) el contexto se infla hasta romper la ventana del modelo (ya sabemos lo que pasa cuando le pasas 180k tokens a un modelo de 200k: pierdes los primeros segmentos del prompt por atencion dispersa); (b) no hay forma de auditar quien fallo cuando algo sale mal, porque todo vive en una sola caja negra; y (c) ajustar un parametro rompe 4 cosas porque todo esta acoplado. Eso es deuda tecnica pura, hermano, no es opinion.</p>
+<p>Eso duele en produccion por tres razones tecnicas: (a) el contexto se infla hasta romper la ventana del modelo (con contextos muy largos la atencion se dispersa y el modelo pierde detalles del medio del prompt, el efecto lost in the middle); (b) no hay forma de auditar quien fallo cuando algo sale mal, porque todo vive en una sola caja negra; y (c) ajustar un parametro rompe 4 cosas porque todo esta acoplado. Eso es deuda tecnica pura, hermano, no es opinion.</p>
 <p>La salida no es "agregar mas tokens" ni "comprar un modelo mas grande". La salida es multi-agent: descomponer el trabajo en agentes especializados que se coordinan via mensajes estructurados. Suena a blog corporativo, pero en produccion aparecen tres problemas reales que nadie te cuenta: el <strong>problema de credit assignment</strong> (cuando 5 agentes actuan en cadena y el output final es incorrecto, quien paga?), la <strong>explosion combinatoria del espacio de acciones conjunto</strong>, y el <strong>consenso entre agentes que se contradicen</strong>. De eso vamos a hablar hoy con la formalidad matematica que merece.</p>
 <h2>1. Que es un Multi-Agent System? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
@@ -150,7 +150,7 @@ $$\forall i, \; V_i(\pi_i^*, \pi_{-i}^*) \geq V_i(\pi_i, \pi_{-i}^*) \quad \fora
 <p>Traduccion: en el equilibrio, ningun agente puede mejorar su payoff cambiando solo su politica, manteniendo las de los demas fijas. Por que importa? Porque en multi-agent <strong>no existe un optimo global</strong> al estilo del aprendizaje supervisado. Cada agente es adversarial-cooperativo: quiere su mejor reward local, pero necesita coordinarse para que el sistema entero funcione. Cuando un agente "sabe mas" que el manager o contradice al reviewer, eso es un punto fuera del Nash.</p>
 <p>El problema de credit assignment, formalizado:</p>
 $$C_i = \frac{\partial \mathcal{L}_{\text{total}}}{\partial \theta_i}$$
-<p>$C_i$ es la contribucion (gradiente) que corresponde al agente $i$ en la perdida global del sistema. Cuando el output final es incorrecto, distribuir el "credito" (la culpa, el exito) entre quienes aportaron es P-NP hard en general, y por eso los frameworks usan heuristicas (quien fallo su test? quien gasto mas tokens?) en vez de resolverlo exacto.</p>
+<p>$C_i$ es la contribucion (gradiente) que corresponde al agente $i$ en la perdida global del sistema. Cuando el output final es incorrecto, distribuir el "credito" (la culpa, el exito) entre quienes aportaron es un problema abierto en RL multi-agente (y con agentes LLM de pesos congelados ni siquiera hay gradiente), y por eso los frameworks usan heuristicas (quien fallo su test? quien gasto mas tokens?) en vez de resolverlo exacto.</p>
 <h2>2. Como crewai/autogen/langgraph resuelven esto por vos</h2>
 <p>Los tres frameworks toman rutas distintas al mismo problema matematico.</p>
 <p><strong>CrewAI</strong> (joaomdmoura/crewAI) implementa el patron role-based collaboration inspirado en organizacion humana. Cada <code>Agent</code> lleva <code>role</code>, <code>goal</code>, <code>backstory</code> (lo molda como un "personaje" del sistema). Un <code>Crew</code> los agrupa con un <code>Process</code> (sequential o hierarchical). En <code>Process.hierarchical</code>, un Manager Agent planifica y delega internamente. El "bus" de mensajes es interno: Crew serializa el <code>output</code> de cada Task como input del siguiente via interpolacion de contexto (<code>{variable}</code> en <code>description</code>).</p>
@@ -305,7 +305,7 @@ if __name__ == "__main__":
         inputs={"query": "impacto de Mixture of Experts en inferencia LLM"}
     )
     print(result.raw)</code></pre>
-<p>Verificacion numerica: con <code>max_rpm=30</code> limita a 30 requests/min; con <code>max_iter=3</code> del researcher el upper bound es 9 LLM calls internos; con <code>max_iter=2</code> del reviewer son 2 mas. Total upper bound: 11 LLM calls por ejecucion. Costo techo predecible en produccion.</p>
+<p>Verificacion numerica: con <code>max_rpm=30</code> limita a 30 requests/min; con <code>max_iter=3</code> el researcher hace como maximo del orden de 3 llamadas al LLM (una por iteracion) y con <code>max_iter=2</code> el reviewer del orden de 2, mas una llamada final forzada si alcanzan el limite. Total: del orden de 5 a 7 LLM calls por ejecucion. Costo techo predecible en produccion.</p>
 <p><strong>Implementacion con AutoGen</strong>:</p>
 <pre><code class="language-python">import os
 
@@ -318,13 +318,13 @@ config_list = [
     {
         "model": "gpt-4o-mini",
         "api_key": os.environ["OPENAI_API_KEY"],
-        "cache_seed": 42,  # reproducibilidad exacta entre runs
     }
 ]
 llm_config = {
     "config_list": config_list,
     "timeout": 60,
     "temperature": 0.0,
+    "cache_seed": 42,  # cachea en disco las respuestas del LLM
 }
 
 researcher = AssistantAgent(
@@ -366,8 +366,9 @@ user_proxy = UserProxyAgent(
 )
 
 
-def custom_speaker(transcript):
+def custom_speaker(last_speaker, groupchat):
     """Selector deterministico: cero tokens gastados vs LLM selector."""
+    transcript = groupchat.messages
     last = transcript[-1]["content"].lower() if transcript else ""
     if any(k in last for k in ("investiga", "busca fuentes", "evidencia")):
         return researcher
@@ -393,7 +394,7 @@ if __name__ == "__main__":
             "Necesito 3 hallazgos + review."
         ),
     )</code></pre>
-<p>Verificacion: <code>max_round=12</code> es el limite duro anti-loop. <code>is_termination_msg</code> corta cuando el reviewer aprueba. <code>custom_speaker</code> ahorra el costo del LLM selector (~300 tokens/turno). <code>cache_seed=42</code> garantiza reproducibilidad: misma query produce misma traza.</p>
+<p>Verificacion: <code>max_round=12</code> es el limite duro anti-loop. <code>is_termination_msg</code> corta cuando el reviewer aprueba. <code>custom_speaker</code> ahorra el costo del LLM selector (~300 tokens/turno). <code>cache_seed=42</code> cachea las respuestas del LLM en disco: repetir la misma query reutiliza las respuestas ya obtenidas.</p>
 <p><strong>Implementacion con LangGraph</strong>:</p>
 <pre><code class="language-python">import os
 from typing import Annotated, Literal
@@ -433,10 +434,7 @@ def researcher_node(state: AgentState) -&gt; AgentState:
         [SystemMessage(content="Solo hechos verificables."),
          HumanMessage(content=prompt)]
     )
-    return {
-        "findings": [response.content],
-        "iteration": state.get("iteration", 0) + 1,
-    }
+    return {"findings": [response.content]}
 
 
 def coder_node(state: AgentState) -&gt; AgentState:
@@ -446,7 +444,10 @@ def coder_node(state: AgentState) -&gt; AgentState:
         [SystemMessage(content="Eres un escritor tecnico."),
          HumanMessage(content=prompt)]
     )
-    return {"draft": response.content}
+    return {
+        "draft": response.content,
+        "iteration": state.get("iteration", 0) + 1,  # cuenta cada ciclo coder->reviewer
+    }
 
 
 def reviewer_node(state: AgentState) -&gt; AgentState:
@@ -495,7 +496,7 @@ if __name__ == "__main__":
         config=config,
     )
     print(result["draft"][:500])</code></pre>
-<p>Verificacion numerica: limite duro <code>iteration >= 3</code> previene loops infinitos (max 3 ciclos coder->reviewer). Si el reviewer rechaza 3 veces seguidas, el sistema termina con <code>status="rejected"</code> en vez de ciclar. <code>MemorySaver</code> permite reanudar el thread despues de un <code>interrupt_after</code>. El reducer <code>append_list</code> acumula findings en cada paso (LangGraph los concatena automaticamente gracias al <code>Annotated</code>).</p>
+<p>Verificacion numerica: limite duro <code>iteration >= 3</code> previene loops infinitos (max 3 ciclos coder->reviewer). El contador se incrementa en <code>coder_node</code>, que es el nodo que se repite dentro del ciclo: si lo incrementaras en <code>researcher_node</code>, que corre una sola vez, el limite nunca se alcanzaria. Si el reviewer rechaza 3 veces seguidas, el sistema termina con <code>status="rejected"</code> en vez de ciclar. <code>MemorySaver</code> permite reanudar el thread despues de un <code>interrupt_after</code>. El reducer <code>append_list</code> acumula findings en cada paso (LangGraph los concatena automaticamente gracias al <code>Annotated</code>).</p>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
 <pre><code class="language-python">import json
 from collections import Counter
@@ -557,7 +558,7 @@ if __name__ == "__main__":
     if state.get("iteration", 0) &gt;= 3:
         return END  # type: ignore[return-value]  # corte por costo
     return "developer"</code></pre>
-<p>Verificacion: upper bound de iteraciones = 3, costo max = 3 <em> (1 dev + 1 review) </em> cost_per_call. Predecible.</p>
+<p>Verificacion: upper bound de iteraciones = 3, costo max = 3 x (1 dev + 1 review) = 6 llamadas x cost_per_call. Predecible.</p>
 <p><strong>Caso 2: Support triagado (CrewAI hierarchical)</strong> Manager agent recibe ticket, clasifica (billing / technical / account), delega al specialist. Cada specialist tiene tools distintas y un system prompt especializado. Por que CrewAI: la jerarquia es natural, cada <code>Agent</code> se configura como <code>allow_delegation=True</code> solo al manager.</p>
 <pre><code class="language-python">manager = Agent(
     role="Support Manager",
@@ -574,16 +575,16 @@ billing_specialist = Agent(
     allow_delegation=False,  # specialist NO delega
 )</code></pre>
 <p>Verificacion: en <code>Process.hierarchical</code> CrewAI internamente maneja un manager_llm que decide a quien delegar. El upper bound viene del <code>max_iter</code> del manager.</p>
-<p><strong>Caso 3: Compliance/KYC paralelo (AutoGen nested chats)</strong> Un orquestador dispara agentes paralelos (sanctions check, PEP check, document OCR), espera resultados, y un consolidator los une. Por que AutoGen: los agentes no dependen linealmente entre si; <code>nested_chats</code> los corre en paralelo y sintetiza al final.</p>
+<p><strong>Caso 3: Compliance/KYC encadenado (AutoGen initiate_chats)</strong> Un orquestador dispara en secuencia los agentes de sanctions check, PEP check y document OCR, y un consolidator une los resultados. Por que AutoGen: <code>initiate_chats</code> encadena chats y pasa el resumen de cada uno como contexto (carryover) al siguiente.</p>
 <pre><code class="language-python">orchestrator.initiate_chats(
     [
         {"chat_id": 1, "recipient": sanctions_agent, "message": doc},
         {"chat_id": 2, "recipient": pep_agent, "message": doc},
         {"chat_id": 3, "recipient": ocr_agent, "message": doc},
-        {"chat_id": 4, "recipient": consolidator, "message": "Resumen: &lt;--chat1--&gt;, &lt;--chat2--&gt;, &lt;--chat3--&gt;"},
+        {"chat_id": 4, "recipient": consolidator, "message": "Consolida los resultados de los tres chats anteriores en un resumen."},
     ]
 )</code></pre>
-<p>Verificacion: parallelismo real porque <code>initiate_chats</code> dispara sincrronicamente y espera; el consolidator solo corre cuando los 3 anteriores terminan. Determinismo controlado via <code>cache_seed</code>.</p>
+<p>Verificacion: <code>initiate_chats</code> corre los chats en orden y espera a cada uno, asi que el consolidator solo corre cuando los 3 anteriores terminan. Para paralelismo real hay que usar la variante asincrona <code>a_initiate_chats</code>. Las respuestas repetidas se reutilizan via <code>cache_seed</code>.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <p><strong>Problema 1: Loop infinito entre dos agentes</strong></p>
 <p>Reproduccion tipica: A pregunta, B responde, A "no le gusta", pregunta de nuevo, B reformula, A vuelve a preguntar... sin limite, el costo explota (he visto bills de $500 por un solo bug asi).</p>
@@ -630,16 +631,17 @@ def semantic_cache_key(prompt: str, model: str) -&gt; str:
     return hashlib.sha256(f"{model}:{normalized}".encode()).hexdigest()
 
 
+_store: dict[str, Any] = {}  # a nivel de modulo: si lo creas dentro de la funcion, nunca hay hit
+
+
 def cached_invoke(llm, prompt: str) -&gt; Any:
     key = semantic_cache_key(prompt, llm.model_name)
-    store = InMemoryCache()
-    cached = store.get(key)
-    if cached is not None:
-        return cached
+    if key in _store:
+        return _store[key]
     response = llm.invoke(prompt)
-    store.set(key, response)
+    _store[key] = response
     return response</code></pre>
-<p>Beneficio: si el researcher re-pregunta lo mismo (comun cuando el reviewer rebota con feedback que dispara una consulta casi identica), ahorras una llamada. En un sistema con 10 iteraciones promedias, este cache puede eliminar 30-50% de las llamadas. Costo: memoria del cache crece linealmente con prompts unicos; necesitas TTL o eviction LRU para no saturar RAM.</p>
+<p>Beneficio: si el researcher re-pregunta lo mismo (comun cuando el reviewer rebota con feedback que dispara una consulta casi identica), ahorras una llamada. En un sistema con 10 iteraciones promedias, este cache puede eliminar una parte importante de las llamadas (orden de magnitud ilustrativo: 30-50%, depende de cuantas consultas se repitan). Costo: memoria del cache crece linealmente con prompts unicos; necesitas TTL o eviction LRU para no saturar RAM.</p>
 <p><strong>Optimizacion 2: Routing deterministico en vez de selector-LLM</strong></p>
 <p>Trade-off: flexibilidad vs costo y latencia.</p>
 <pre><code class="language-python">def route_by_intent(query: str) -&gt; AgentRole:

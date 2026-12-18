@@ -134,30 +134,30 @@ nav {
 <p>Esa coordinacion —plan corto, ejecucion atomica, replanificacion solo cuando algo falla— es lo que el patron plan-and-execute codifica. Y lo que ReAct te obliga a repetir: el LLM tiene que estar pensando cada paso, adivinando el siguiente, sin una vision global del ticket.</p>
 <h3>1.2 La matematica formal</h3>
 <p>Modelemos un plan como una secuencia finita:</p>
-$$`\pi = (a_1, a_2, \ldots, a_n)`$$
+$$\pi = (a_1, a_2, \ldots, a_n)$$
 <p>donde cada $a_i \in \mathcal{A}$ es una accion del alfabeto de herramientas, y $n \in \mathbb{N}$ es el largo del plan. El estado del agente despues de ejecutar el paso $t$ es:</p>
-$$`s_{t+1} = T(s_t, a_t, o_t)`$$
+$$s_{t+1} = T(s_t, a_t, o_t)$$
 <p>donde $T$ es la funcion de transicion determinista (concatena la observacion al historial y avanza el cursor), $a_t$ es la accion ejecutada y $o_t \in \mathcal{O}$ es la observacion retornada por la herramienta.</p>
 <p>La politica del planner se define como:</p>
-$$`\pi_P(s, g) = \mathbb{P}(a \mid s, g)`$$
+$$\pi_P(s, g) = \mathbb{P}(a \mid s, g)$$
 <p>es decir, la distribucion sobre acciones dado el estado actual $s$ y la meta global $g$. En el caso degenerado donde el LLM genera toda la secuencia de una sola vez (como en Plan-and-Solve de Wang et al., 2023), tenemos:</p>
-$$`\mathbb{P}(\pi \mid g) = \prod_{i=1}^{n} \mathbb{P}(a_i \mid a_{&lt;i}, g)`$$
+$$\mathbb{P}(\pi \mid g) = \prod_{i=1}^{n} \mathbb{P}(a_i \mid a_{&lt;i}, g)$$
 <p>El costo total de ejecutar un plan se descompone en tres terminos, no en uno:</p>
-$$`C(\pi, g) = C_{\text{plan}} + \sum_{t=1}^{n} C_{\text{exec}}(a_t) + \mathbb{1}_{\text{replan}} \cdot C_{\text{replan}}`$$
+$$C(\pi, g) = C_{\text{plan}} + \sum_{t=1}^{n} C_{\text{exec}}(a_t) + \mathbb{1}_{\text{replan}} \cdot C_{\text{replan}}$$
 <p>Donde $C_{\text{plan}}$ es el costo en tokens del LLM que genera el plan, $C_{\text{exec}}(a_t)$ es el costo de invocar la herramienta (puede ser dinero, latencia o ambos), y $C_{\text{replan}}$ es el costo condicional de regenerar el plan cuando algo falla. El indicador $\mathbb{1}_{\text{replan}}$ vale 1 solo si el replanner decide reescribir.</p>
 <p>La condicion de replanificacion optima (sin incertidumbre) es:</p>
-$$`\text{replan} \iff \mathbb{E}[C_{\text{continue}}] > C_{\text{replan}} + C_{\text{fallo}}`$$
-<p>Es decir: replanifica si la esperanza de seguir el plan actual y fallar al final sale mas cara que replanificar ahora. En la practica esto lo decide el LLM con un prompt, no una ecuacion, pero el principio es el mismo: gastar tokens en replan solo si la alternativa es peor.</p>
+$$\text{replan} \iff \mathbb{E}[C_{\text{continue}}] > C_{\text{replan}} + \mathbb{E}[C_{\text{nuevo plan}}]$$
+<p>Es decir: replanifica si la esperanza de seguir el plan actual (que ya incluye el costo esperado de fallar al final) sale mas cara que replanificar ahora y ejecutar el plan nuevo. En la practica esto lo decide el LLM con un prompt, no una ecuacion, pero el principio es el mismo: gastar tokens en replan solo si la alternativa es peor.</p>
 <p>Y aca esta la cifra que importa: en ReAct puro, el costo $C_{\text{plan}}$ se paga una vez por paso, no una vez por tarea. Si tu tarea tiene 5 pasos, ReAct paga 5 veces el costo de planificacion. Plan-and-execute lo paga 1 o 2 veces (plan inicial, replan opcional). En mi caso de los tickets, eso bajo la factura de <span class="usd">$</span>0.18 a <span class="usd">$</span>0.04 por consulta.</p>
 <h2>2. Como LangGraph planner + executor resuelve esto por vos</h2>
 <p>LangGraph modela el patron como un <code>StateGraph</code> dirigido. Los tres nodos canonicos:</p>
 <pre><code class="language-mermaid">graph LR
     A[START] --&gt; P[Planner]
-    P --&gt; R[Replanner]
-    R --&gt;|next_step| E[Executor]
+    P --&gt; E[Executor]
+    E --&gt; R[Replanner]
+    R --&gt;|next_step| E
     R --&gt;|replan| P
-    R --&gt;|finish| END
-    E --&gt; R</code></pre>
+    R --&gt;|finish| END</code></pre>
 <p>El estado es un <code>TypedDict</code> compartido que viaja por los nodos. Los campos clave son:</p>
 <ul>
   <li><code>input</code>: la meta original del usuario</li>
@@ -286,7 +286,7 @@ async def planner_node(state: PlanExecuteState) -&gt; dict:
     """Genera el plan inicial (o lo reemplaza si vienes del replanner)."""
     prior = state.get("past_steps", [])
     feedback = state.get("error") or "Sin fallos previos."
-    msg = llm_planner.invoke([
+    msg = await llm_planner.ainvoke([
         SystemMessage(content=SYSTEM_PLANNER),
         HumanMessage(content=(
             f"Meta: {state['input']}\n"
@@ -315,11 +315,11 @@ async def executor_node(state: PlanExecuteState) -&gt; dict:
 
 async def replanner_node(state: PlanExecuteState) -&gt; dict:
     """Decide: next_step, replan, o finish. Limite duro de replans."""
-    if state.get("replan_count", 0) &gt; MAX_REPLANS:
+    if state.get("replan_count", 0) &gt;= MAX_REPLANS:
         logger.warning("replan_max_alcanzado")
         return {"response": "No se pudo completar la tarea tras multiples reintentos."}
 
-    decision = llm_replanner.invoke([
+    decision = await llm_replanner.ainvoke([
         SystemMessage(content=SYSTEM_REPLANNER),
         HumanMessage(content=(
             f"Meta: {state['input']}\n"
@@ -405,7 +405,7 @@ def estimate_plan_cost(state: PlanExecuteState) -&gt; dict:
             config=cfg,
         )
         return result["response"]</code></pre>
-<p>Verificacion numerica: con <code>MAX_REPLANS=3</code>, una pregunta de 5 pasos quema como maximo (1 plan + 3 replans) en <code>planner</code> + 8 en <code>executor</code> + 8 en <code>replanner</code> = ~20 llamadas LLM. En ReAct la misma pregunta quemaba entre 35 y 50 llamadas. Multiplicador de ahorro realista: 2x a 3x.</p>
+<p>Verificacion numerica: con <code>MAX_REPLANS=3</code>, una pregunta de 5 pasos quema como maximo (1 plan + 3 replans) = 4 llamadas LLM del <code>planner</code> + 8 del <code>replanner</code> = ~12 llamadas LLM, mas 8 ejecuciones de herramienta (5 pasos + hasta 3 repetidos). En el caso de los tickets, ReAct hacia entre 35 y 50 llamadas (observacion puntual, no una medicion general), asi que el ahorro fue del orden de 3x.</p>
 <h3>Caso 2: Refactor de codigo asistido</h3>
 <pre><code class="language-python">async def refactor_module(module_path: str, instructions: str, conn_str: str):
     """Plan: leer -&gt; AST -&gt; proponer diff -&gt; aplicar -&gt; correr tests."""
@@ -480,7 +480,8 @@ async def planner_node_cached(state: PlanExecuteState) -&gt; dict:
 <h3>7.2 Replan parcial en vez de total</h3>
 <p>El replanner por defecto reescribe todo el plan. Una optimizacion obvia: si el fallo fue en el paso 4 de 7, solo reescribir los pasos 4-7 manteniendo 1-3. Trade-off: ahorra tokens de plan pero requiere logica mas fina en el replanner (y un prompt mejor para que no destruya el progreso acumulado).</p>
 <pre><code class="language-python">def partial_replan(state: PlanExecuteState, failed_step_id: str) -&gt; Plan:
-    """Conserva pasos ya completados y solo reescribe desde el fallo en adelante."""
+    """Base del replan parcial: conserva los pasos ya completados.
+    Falta pedirle al LLM solo los pasos restantes y concatenarlos a `surviving`."""
     executed = {sid for sid, _ in state.get("past_steps", [])}
     surviving = [s for s in state["plan"].steps if s.step_id in executed]
     return Plan(
@@ -488,7 +489,7 @@ async def planner_node_cached(state: PlanExecuteState) -&gt; dict:
         steps=surviving,
         rationale="replan parcial desde el fallo",
     )</code></pre>
-<p>En produccion, partial replan bajo el costo de replan a la mitad en el caso comun, que es donde el replan se activa: un fallo especifico en una herramienta especifica, no un cambio de estrategia global.</p>
+<p>En produccion, partial replan puede bajar el costo del replan (el ahorro depende de en que paso ocurra el fallo) en el caso comun, que es donde el replan se activa: un fallo especifico en una herramienta especifica, no un cambio de estrategia global.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Plan-and-execute no reemplaza a ReAct; lo complementa. ReAct sirve cuando la tarea es exploratoria y el siguiente paso no se conoce de antemano. Plan-and-execute sirve cuando la tarea es descomponible y un humano (o el LLM en modo planificador) puede anticipar la estructura.</p>
 <p><strong>Checklist antes de desplegar un plan-and-execute en serio</strong>:</p>
@@ -496,7 +497,7 @@ async def planner_node_cached(state: PlanExecuteState) -&gt; dict:
   <li><code>[x]</code> <code>MAX_REPLANS</code> con limite duro, no mas de 5.</li>
   <li><code>[x]</code> Pydantic schema para <code>Plan</code>, <code>StepResult</code>, <code>ReplanDecision</code>. Nada de <code>Dict[str, Any]</code> circulando por el estado.</li>
   <li><code>[x]</code> Checkpointing persistente (Postgres o Redis). Un crash no puede dejar al usuario sin respuesta.</li>
-  <li><code>[x]</code> Estimacion de costo antes de invocar al planner. Si el costo esperado supera X, devolver error 413.</li>
+  <li><code>[x]</code> Estimacion de costo antes de invocar al planner. Si el costo esperado supera X, rechazar la meta con un error explicito.</li>
   <li><code>[x]</code> Idempotency keys en todas las herramientas que mutan estado.</li>
   <li><code>[x]</code> Tracing con LangSmith o equivalente. Sin tracing, debuggear plan-and-execute es volar a ciegas.</li>
 </ul>
@@ -510,7 +511,7 @@ async def smoke_test_plan_execute():
         )
         assert out["response"] == "42"
         assert out["replan_count"] == 0</code></pre>
-<p>Si ese test pasa en CI, pods dormir un poco mas tranquilo. Y si te toca explicar el ahorro a finanzas: tokens por llamada en ReAct vs plan-and-execute, multiplicado por consultas al mes, eso cierra cualquier conversacion. Hagale pues, pilas con el <code>MAX_REPLANS</code> y a desplegar 🚀</p>
+<p>Si ese test pasa en CI, podes dormir un poco mas tranquilo. Y si te toca explicar el ahorro a finanzas: tokens por llamada en ReAct vs plan-and-execute, multiplicado por consultas al mes, eso cierra cualquier conversacion. Hagale pues, pilas con el <code>MAX_REPLANS</code> y a desplegar 🚀</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-259365-trpo/">Anterior</a>
