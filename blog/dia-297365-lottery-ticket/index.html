@@ -157,20 +157,21 @@ $$
 <p>con $L$ capas, $H_{kv}$ cabezas de KV (no de atencion: en GQA/MQA es menor que $H$), $D_h$ dimension por cabeza, $S$ longitud de secuencia, $B$ batch, $b$ bytes por elemento (2 para FP16/BF16). El factor 2 viene de guardar K y V. Lo dividimos por $2^{30}$ para reportar en GB.</p>
 <p>El throughput no es libre: esta limitado por el cuello de botella entre computo y bandwidth.</p>
 $$
-\tau_{compute} = \frac{\text{FLOPs}_{gpu} \cdot (1 - \eta)}{2 \cdot n_{params}}
+\tau_{compute} = \frac{N_{gpu} \cdot \text{FLOPs}_{gpu} \cdot (1 - \eta)}{2 \cdot n_{params}}
 $$
 $$
-\tau_{mem} = \frac{\text{BW}_{gpu} \cdot (1 - \eta)}{n_{params} \cdot b_{weight}}
+\tau_{mem} = B_{eff} \cdot \frac{N_{gpu} \cdot \text{BW}_{gpu} \cdot (1 - \eta)}{n_{params} \cdot b_{weight}}
 $$
 $$
-\tau_{kv} = \min(B, B_{max}) \cdot \text{tps}_{decode}^{objetivo}
+\tau_{kv} = B_{eff} \cdot \text{tps}_{decode}^{objetivo}, \quad B_{eff} = \min(B, B_{max})
 $$
+<p>(En decode cada paso lee los pesos una sola vez para todo el batch, por eso $\tau_{mem}$ crece con $B_{eff}$.)</p>
 $$
 \tau_{effective} = \min(\tau_{compute}, \tau_{mem}, \tau_{kv})
 $$
 <p>Si $\tau_{compute} < \tau_{mem}$ te toco un modelo chico para una GPU grande (estas pagando bandwidth que no usas). Si $\tau_{mem} < \tau_{compute}$ te toco un modelo grande para una GPU chica y la cuantizacion es tu unico escape. Si el cuello es $\tau_{kv}$, te quedaste sin VRAM para meter mas batch: el batch maximo que cabe es:</p>
 $$
-B_{max} = \left\lfloor \frac{M_{gpu} - M_{weights} - M_{margen}}{2 \cdot L \cdot H_{kv} \cdot D_h \cdot S \cdot b} \right\rfloor
+B_{max} = \left\lfloor \frac{N_{gpu} \cdot M_{gpu} - M_{weights} - M_{margen}}{2 \cdot L \cdot H_{kv} \cdot D_h \cdot S \cdot b} \right\rfloor
 $$
 <p>Listo. Esa es la base matematica. Ahora vamos a como se enchufa con trafico real.</p>
 <h2>2. Mecanica interna: como se conectan los numeros</h2>
@@ -202,7 +203,7 @@ $$
 <ol>
   <li><strong>Perfil de GPU</strong>: nombre, FLOPs FP16 sostenidos, ancho de banda HBM, VRAM total, costo horario USD.</li>
   <li><strong>Perfil del modelo</strong>: capas, cabezas KV, head dim, billones de parametros, bytes por peso (FP16 = 2, INT8 = 1, INT4 = 0.5).</li>
-  <li><strong>Configuracion de serving</strong>: batch objetivo, longitud maxima de secuencia, tokens/segundo de salida por request (SLA).</li>
+  <li><strong>Configuracion de serving</strong>: numero de GPUs, batch objetivo, longitud maxima de secuencia, tokens/segundo de salida por request (SLA).</li>
   <li><strong>Mezcla de trafico</strong>: RPS promedio, tokens entrada/salida promedio, hit rate de prompt cache si tienes, precios de API externa si los usas de fallback.</li>
 </ol>
 <p>La calculadora devuelve: costo por request, costo por millon de tokens entrada y salida, costo mensual, utilizacion efectiva del GPU y el cuello de botella dominante. Exporta a CSV con una sola llamada para que el financiero no te interrumpa mas.</p>
@@ -242,6 +243,7 @@ class ServingConfig:
     batch_size: int
     max_seq_len: int
     target_decode_tps: float          # SLA: tokens decode por segundo por request
+    n_gpus: int = 1                   # GPUs del nodo (tensor parallelism ideal)
 
 
 @dataclass(frozen=True)
@@ -287,23 +289,28 @@ def effective_throughput_tps(
     cfg: ServingConfig,
     overhead_pct: float = 0.15,
 ) -&gt; tuple[float, str]:
+    n = cfg.n_gpus
     weights_mem = model_weights_memory_gb(model)
     kv_mem_per_seq = kv_cache_memory_gb(
         model, cfg.max_seq_len, 1, gpu.mem_bytes_per_element
     )
-    usable_mem = gpu.mem_capacity_gb - weights_mem - 4.0  # 4 GB margen OS/activations
+    usable_mem = gpu.mem_capacity_gb * n - weights_mem - 4.0  # 4 GB margen OS/activations
 
-    decode_flops_per_token = 2 * model.n_params_b * 1e12
+    # Batch que realmente cabe en VRAM
+    max_parallel = max(1, int(usable_mem / max(kv_mem_per_seq, 1e-9)))
+    batch_eff = min(cfg.batch_size, max_parallel)
+
+    decode_flops_per_token = 2 * model.n_params_b * 1e9
     compute_limited_tps = (
-        (gpu.peak_tflops_fp16 * 1e12) * (1 - overhead_pct)
+        (n * gpu.peak_tflops_fp16 * 1e12) * (1 - overhead_pct)
     ) / decode_flops_per_token
 
-    mem_limited_tps = (
-        (gpu.mem_bandwidth_gbps * 1e9) * (1 - overhead_pct)
+    # Cada paso de decode lee los pesos una vez para TODO el batch
+    mem_limited_tps = batch_eff * (
+        (n * gpu.mem_bandwidth_gbps * 1e9) * (1 - overhead_pct)
     ) / (model.n_params_b * 1e9 * model.bytes_per_weight)
 
-    mem_limited_parallel = max(1, int(usable_mem / max(kv_mem_per_seq, 1e-9)))
-    kv_constrained_tps = min(cfg.batch_size, mem_limited_parallel) * cfg.target_decode_tps
+    kv_constrained_tps = batch_eff * cfg.target_decode_tps
 
     candidates = {
         "compute": compute_limited_tps,
@@ -324,15 +331,16 @@ def cost_breakdown(
 ) -&gt; CostBreakdown:
     tps, bottleneck = effective_throughput_tps(gpu, model, cfg, overhead_pct)
 
+    billable_in = traffic.avg_input_tokens * (1 - traffic.prompt_cache_hit_rate)
     tokens_per_sec_total = traffic.requests_per_second * (
-        traffic.avg_input_tokens + traffic.avg_output_tokens
+        billable_in + traffic.avg_output_tokens
     )
     utilization = min(1.0, tokens_per_sec_total / max(tps, 1e-9))
 
-    gpu_cost_per_token = (gpu.hourly_cost_usd / 3600.0) / max(tps, 1e-9)
+    gpu_cost_per_token = (gpu.hourly_cost_usd * cfg.n_gpus / 3600.0) / max(tps, 1e-9)
 
     cost_per_req = (
-        traffic.avg_input_tokens
+        billable_in
         * (gpu_cost_per_token + traffic.provider_input_price_per_1m / 1e6)
         + traffic.avg_output_tokens
         * (
@@ -414,7 +422,7 @@ model = ModelProfile(
     head_dim=128,
     n_params_b=70.0,
 )
-cfg = ServingConfig(batch_size=32, max_seq_len=4096, target_decode_tps=50.0)
+cfg = ServingConfig(batch_size=32, max_seq_len=4096, target_decode_tps=50.0, n_gpus=2)
 traffic = TrafficMix(
     requests_per_second=8.0,
     avg_input_tokens=800.0,
@@ -422,7 +430,7 @@ traffic = TrafficMix(
 )
 result = cost_breakdown(gpu, model, cfg, traffic)
 print(result)</code></pre>
-<p>Vas a ver algo como: cuello en <code>kv_cache</code>, utilizacion ~60%, costo por request del orden de centavos. Si te da memoria de sobra, sube batch antes de comprar mas GPU.</p>
+<p>Con estos numeros vas a ver: cuello en <code>memory_bandwidth</code> (~810 tokens/s para los 2 H100 en FP16), utilizacion al 100% (ese trafico necesita varios nodos) y un costo por request del orden de <span class="usd">$</span>0.002. Si el cuello es el ancho de banda, cuantizar a INT8 es lo primero que mueve la aguja; si te sobra memoria, sube batch antes de comprar mas GPU.</p>
 <h3>5.2 Mistral-7B en 1x A10G, batch 16, alto volumen</h3>
 <pre><code class="language-python">gpu = GPUProfile(
     name="A10G-24GB",
@@ -443,7 +451,7 @@ traffic = TrafficMix(
     avg_input_tokens=400.0,
     avg_output_tokens=200.0,
 )</code></pre>
-<p>Aqui tipicamente el cuello es computo, no memoria. La A10G es bandwidth-heavy contra compute-light para modelos chicos, asi que el $\tau_{compute} < \tau_{mem}$ aparece rapido.</p>
+<p>Aqui el cuello tambien es el ancho de banda, no el computo: decode lee todos los pesos en cada paso y la A10G tiene 600 GB/s, asi que $\tau_{mem} < \tau_{compute}$ aparece rapido en modelos chicos.</p>
 <h3>5.3 Mixto: tu GPU mas fallback a API para picos</h3>
 <pre><code class="language-python">traffic = TrafficMix(
     requests_per_second=50.0,
@@ -465,10 +473,10 @@ traffic = TrafficMix(
 <h2>7. Optimizaciones que de verdad mueven el numero</h2>
 <p>Sin prometer magia:</p>
 <ul>
-  <li><strong>INT8 quantization</strong> baja $b_{weight}$ a 1 y tipicamente duplica $\tau_{mem}$. En modelos mayores a 30B con cuello de bandwidth, suele bajar costo por token 30-40%.</li>
-  <li><strong>Paged attention (estilo vLLM)</strong> elimina la fragmentacion de KV cache y te permite subir <code>max_seq_len</code> efectivo 2-3x sin comprar mas VRAM.</li>
-  <li><strong>Prompt caching real</strong> (no "system prompt concatenado"): si tu <code>prompt_cache_hit_rate</code> es mayor a 40%, ahorras prefill completo, que es la mitad del computo en workloads RAG.</li>
-  <li><strong>Continuous batching</strong> mantiene el batch siempre lleno. Si tu servidor usa static batching, el costo por token efectivo puede ser 2-3x mas alto sin que nada en logs te lo diga.</li>
+  <li><strong>INT8 quantization</strong> baja $b_{weight}$ a 1 y tipicamente duplica $\tau_{mem}$. En modelos mayores a 30B con cuello de bandwidth, puede bajar el costo por token de forma notable (orden de magnitud esperado: 30-40%).</li>
+  <li><strong>Paged attention (estilo vLLM)</strong> elimina la fragmentacion de KV cache y te permite subir <code>max_seq_len</code> efectivo varias veces (orden de magnitud esperado: 2-3x) sin comprar mas VRAM.</li>
+  <li><strong>Prompt caching real</strong> (no "system prompt concatenado"): si tu <code>prompt_cache_hit_rate</code> es mayor a 40%, ahorras prefill completo, que puede ser buena parte del computo en workloads RAG.</li>
+  <li><strong>Continuous batching</strong> mantiene el batch siempre lleno. Si tu servidor usa static batching, el costo por token efectivo puede ser varias veces mas alto sin que nada en logs te lo diga.</li>
   <li><strong>Speculative decoding</strong> con un draft model chico reduce latencia de salida sin tocar throughput. El costo por token cambia poco pero el usuario percibe respuestas mas rapidas, asi que puedes subir RPS sin tocar SLA.</li>
 </ul>
 <p>Lo que <strong>no</strong> optimiza casi nunca: cambiar de framework de serving sin medir primero. vLLM contra TGI contra TensorRT-LLM importa, pero menos que las cinco cosas de arriba combinadas. Mide primero, migra despues.</p>

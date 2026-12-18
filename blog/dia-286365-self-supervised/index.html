@@ -125,7 +125,7 @@ nav {
 <h2>Introduccion: por que un RAG sin evaluation es un bluff</h2>
 <p>Hay un momento que todo el que ha puesto un RAG en produccion conoce: el demo sale bien, el cliente sonrie, tu tambien. Dos semanas despues te llega el primer correo de alguien quejandose de que el sistema "alucino" una politica interna que no existe, o peor, que le contesto algo que parecia razonable pero que contradice un manual que esta en la base de conocimiento desde el dia uno. Tu reaccion instintiva es mirar los logs, contar las trazas, y concluir a ojo que "debe ser un caso aislado". Eso es justamente el problema: estas decidiendo a ojo sobre un sistema cuyo unico producto son palabras.</p>
 <p>Un pipeline RAG produce tres artefactos por cada consulta: la pregunta del usuario, los chunks recuperados del vector store, y la respuesta generada. Cada uno puede fallar de forma independiente y combinada. La pregunta puede ser ambigua, el retriever puede traer contexto irrelevante o insuficiente, el LLM puede ignorar el contexto y contestar de memoria. Sin un framework de evaluacion, no tenes como separar donde arranca cada tipo de error, ni como saber si el cambio que hiciste el martes (subir el chunk size de 512 a 1024 tokens, o cambiar el modelo de embeddings) mejoro algo o empeoro otra cosa.</p>
-<p>Mire lo que dice el informe anual de RAG de los ultimos meses: la mayoria de los equipos miden "precision" como "el demo contesto bien". Eso no es precision, eso es anecddota. RAGAS y TruLens existen precisamente para sustituir la anecddota por un score reproducible que puedas comparar entre versiones, alertas que se disparan cuando una metrica se cae, y reportes que le puedas pasar a un director que te pregunte "estamos mejorando?". Este articulo no es una reseña de librerias; es el manual de campo para instrumentarlas de verdad.</p>
+<p>Mire lo que pasa en la practica: la mayoria de los equipos miden "precision" como "el demo contesto bien". Eso no es precision, eso es anecddota. RAGAS y TruLens existen precisamente para sustituir la anecddota por un score reproducible que puedas comparar entre versiones, alertas que se disparan cuando una metrica se cae, y reportes que le puedas pasar a un director que te pregunte "estamos mejorando?". Este articulo no es una reseña de librerias; es el manual de campo para instrumentarlas de verdad.</p>
 <p>Lo que sigue es la matematica de las metricas (faithfulness, context precision/recall, answer relevancy), el mecanismo interno que las hace funcionar, codigo production-ready con el API actual (RAGAS v0.3+ y TruLens v1.x), debugging cuando un numero bajo no te esta diciendo nada, y las optimizaciones que mas rinden en pipelines reales. Ponga atencion a las formulas: si no las entiende, las metricas le van a mentir.</p>
 <h2>1. Definicion matematica del RAG Evaluation</h2>
 <h3>1.1 La analogia cotidiana: el contralor del modelo</h3>
@@ -136,20 +136,20 @@ nav {
 <p>Sean: $q$ la query, $C = \{c_1, \ldots, c_k\}$ los chunks recuperados (ordenados por el retriever), $a$ la respuesta generada, $R \subseteq C$ los chunks que un humano (o ground truth) considera relevantes para $q$, y $A_a = \{a_1, \ldots, a_n\}$ los claims atomicos extraidos de $a$ por un LLM.</p>
 <p><strong>Faithfulness</strong> (RAGAS). Un claim esta grounded si un LLM-juez responde "yes" a la pregunta "es este claim implicito en el contexto?". Sea $A_s \subseteq A_a$ el conjunto de claims grounded:</p>
 $$F = \frac{|A_s|}{|A_a|}, \quad |A_a| > 0$$
-<p>Si $|A_a| = 0$ (respuesta vacia o LLM no extrajo claims), se define $F = 1$ por convencion. Ese borde es conocido por silenciar fallas reales, asi que en production se sobreescribe con una constante explicita.</p>
+<p>Si $|A_a| = 0$ (respuesta vacia o LLM no extrajo claims), la formula no esta definida y RAGAS devuelve NaN. Muchos pipelines imputan ese NaN con $F = 1$ "por convencion", y ese borde silencia fallas reales: en production imputa una constante explicita y cuenta aparte las filas sin claims.</p>
 <p><strong>Context Precision</strong> (RAGAS). Sea $r_i \in \{0, 1\}$ relevancia del chunk $i$ segun ground truth, y $P_i$ la precision del top-$i$:</p>
 $$P_i = \frac{\sum_{j=1}^{i} r_j}{i}, \quad \text{CP}@k = \frac{\sum_{i=1}^{k} P_i \cdot r_i}{\sum_{i=1}^{k} r_i}$$
 <p>La intuicion: premia traerte el chunk relevante arriba en el ranking, no enterrado en la posicion 7. Si no hay ground truth por chunk, no se calcula; por eso muchos equipos usan una variante sin ground truth llamada context precision "LLM-judge" donde el juez emite $r_i$ en lugar del humano.</p>
 <p><strong>Context Recall</strong> (RAGAS). Requiere ground truth $R$:</p>
 $$\text{CR} = \frac{|R \cap C|}{|R|}$$
-<p>Detecta el modo de falla opuesto a context precision: si tu retriever es preciso (lo que trae, es relevante) pero no trae suficiente (recall bajo), el LLM contesta con lagunas.</p>
+<p>(Esta es la version de IR clasico, sobre chunks de referencia. La <code>context_recall</code> por defecto de RAGAS mide otra cosa: que fraccion de las afirmaciones de la respuesta de referencia queda soportada por el contexto recuperado.) Detecta el modo de falla opuesto a context precision: si tu retriever es preciso (lo que trae, es relevante) pero no trae suficiente (recall bajo), el LLM contesta con lagunas.</p>
 <p><strong>Answer Relevancy</strong> (RAGAS, tambien llamada Response Relevancy en versiones nuevas). Se generan $m$ preguntas artificiales $\{q_1, \ldots, q_m\}$ a partir de $a$ usando el LLM, y se promedia el coseno entre los embeddings de $q$ y cada $q_j$:</p>
 $$\text{AR} = \frac{1}{m} \sum_{j=1}^{m} \cos\!\big(e(q), e(q_j)\big), \quad \cos(u,v) = \frac{u \cdot v}{\|u\| \|v\|}$$
 <p>Si la respuesta es off-topic, el embedding de la pregunta reconstruida se aleja del embedding de $q$ y la metrica cae. Es contraintuitivamente sensible: detecta reformulaciones correctas pero tambien premia respuestas que "hablan bonito" sin responder.</p>
-<p><strong>Groundedness / CoT</strong> (TruLens). TruLens descompone de otra manera: extrae statements de $a$ uno a uno y le pregunta al juez "cuantas statements finales estan each supported by context?" usando chain-of-thought:</p>
+<p><strong>Groundedness / CoT</strong> (TruLens). TruLens descompone de otra manera: extrae statements de $a$ uno a uno y le pregunta al juez, usando chain-of-thought, cuales de esas statements estan soportadas por el contexto:</p>
 $$G = \frac{1}{|A_a|} \sum_{c \in A_a} \mathbb{1}\!\left[\text{judge}(c, C) = \text{supported}\right]$$
 <p>El detalle importante es que el aggregator de TruLens descompone en estadisticas intermedias: cuantos statements hay, cuantos se clasifican como supported, contradicted, no-checks. Eso te sirve para el dashboard.</p>
-<p>TruLens aporta ademas feedback functions que RAGAS no trae out-of-the-box: toxicity, conciseness, stereotypes, language match. Cada una se monta como un $Metric$ con $selectors$ que apuntan a $input$, $output$, o $context$.</p>
+<p>TruLens aporta ademas feedback functions que RAGAS no trae out-of-the-box: toxicity, conciseness, stereotypes, language match. Cada una se monta como un <code>Feedback</code> con selectores que apuntan al input, al output o al contexto.</p>
 <h2>2. Mecanismo interno: como RAGAS y TruLens descomponen el problema</h2>
 <p>Las dos arquitecturas comparten el mismo esqueleto, aunque cambian los nombres.</p>
 <pre><code class="language-text">                       Tu pipeline RAG
@@ -230,8 +230,8 @@ scores.to_csv("ragas_run_2026_07_04.csv", index=False)</code></pre>
 <p><code>raise_exceptions=False</code> es una decision consciente: si un juez falla con 429 en una fila, no quieres abortar el batch entero. Las filas falladas quedan con NaN y las puedes imputar despues. En local si quieres el estricto, ponlo en True.</p>
 <h2>4. Implementacion production-ready</h2>
 <h3>4.1 Tipos: las tres capas de un sistema de eval</h3>
-<p><strong>Capa 1: Offline batch (RAGAS sobre golden set).</strong> Disparas manualmente o por CI cuando hay cambio en retriever, prompt, embedding model o chunk strategy. Cards: latencia alta (5-30 minutos por golden set de 100), no detecta drift, pero es la verdad absoluta.</p>
-<p><strong>Capa 2: Online sampled (TruLens en 5-10% del trafico).</strong> Cada $N$ requests, TruLens ejecuta las feedback functions y guarda el Record. Cards: no es ground truth porque el juez es el mismo LLM que estas midiendo, pero captura drift y regression entre releases.</p>
+<p><strong>Capa 1: Offline batch (RAGAS sobre golden set).</strong> Disparas manualmente o por CI cuando hay cambio en retriever, prompt, embedding model o chunk strategy. Contras: latencia alta (5-30 minutos por golden set de 100), no detecta drift, pero es la verdad absoluta.</p>
+<p><strong>Capa 2: Online sampled (TruLens en 5-10% del trafico).</strong> Cada $N$ requests, TruLens ejecuta las feedback functions y guarda el Record. Contras: no es ground truth porque el juez es el mismo LLM que estas midiendo, pero captura drift y regression entre releases.</p>
 <p><strong>Capa 3: Online por llamada (custom heuristics baratos).</strong> Latency threshold, refusal pattern matching (regex sobre "no tengo informacion", "no esta en mi base"), citation count, p99 de tokens. No requiere LLM, corre siempre, alertas en paginas.</p>
 <h3>4.2 Motor: el evaluator que orquesta</h3>
 <pre><code class="language-python">import os
@@ -239,9 +239,10 @@ import logging
 from datetime import datetime, timezone
 from typing import Iterable
 
-from trulens.core import TruSession, Feedback, TruChain, Select
+import numpy as np
+from trulens.apps.langchain import TruChain
+from trulens.core import TruSession, Feedback, Select
 from trulens.providers.openai import OpenAI as TrOpenAI
-from trulens.feedback.v2.feedback import Groundedness
 
 from ragas import evaluate, SingleTurnSample, EvaluationDataset
 from ragas.metrics import faithfulness, answer_relevancy, context_precision
@@ -265,25 +266,24 @@ class RAGEvalEngine:
         self.tru_chain = self._build_trulens_wrapper()
 
     def _build_trulens_wrapper(self):
-        grounded = Groundedness(groundedness_provider=TR_OPENAI)
+        context = TruChain.select_context(self.rag_chain)  # chunks recuperados
         f_grounded = (
-            Feedback(grounded.groundedness_measure_with_cot_reasons,
+            Feedback(TR_OPENAI.groundedness_measure_with_cot_reasons,
                      name="groundedness")
-            .on(Select.RecordOutput)        # la respuesta
-            .on(Select.RecordInput)         # la pregunta, si el judge la necesita
-            .aggregate(grounded.grounded_statements_aggregator)
+            .on(context.collect())          # source: todos los chunks juntos
+            .on_output()                    # statement: la respuesta
         )
         f_ctx_rel = (
             Feedback(TR_OPENAI.context_relevance, name="context_relevance")
-            .on(Select.RecordInput)         # pregunta
-            .on(TruChain.select_context)    # chunks, definido por el wrapper
-            .aggregate("mean")
+            .on_input()                     # pregunta
+            .on(context)                    # un score por chunk
+            .aggregate(np.mean)
         )
         f_ans_rel = (
             Feedback(TR_OPENAI.relevance, name="answer_relevance")
-            .on(Select.RecordInput)
-            .on(Select.RecordOutput)
-            .aggregate("mean")
+            .on_input()
+            .on_output()
+            .aggregate(np.mean)
         )
         return TruChain(
             self.rag_chain,
@@ -322,7 +322,7 @@ class RAGEvalEngine:
         ...</code></pre>
 <h3>4.3 Utilidades: comparacion y regression detection</h3>
 <p>Una metrica sin linea base no sirve. Guardar cada corrida con timestamp y tag de la version del pipeline te permite calcular deltas:</p>
-<pre><code class="language-python">import json, subprocess, pathlib
+<pre><code class="language-python">import pandas as pd
 
 DELTA_THRESHOLD = {
     "faithfulness": 0.05,
@@ -332,9 +332,9 @@ DELTA_THRESHOLD = {
     "groundedness": 0.05,
 }
 
-def compare_runs(curr_path: str, baseline_path: str) -&gt; dict:
-    curr = pd.read_csv(curr_path).mean(numeric_only=True)
-    base = pd.read_csv(baseline_path).mean(numeric_only=True)
+def compare_runs(curr_df: pd.DataFrame, baseline_df: pd.DataFrame) -&gt; dict:
+    curr = curr_df.mean(numeric_only=True)
+    base = baseline_df.mean(numeric_only=True)
     deltas = {}
     for metric in DELTA_THRESHOLD:
         if metric not in curr or metric not in base:
@@ -352,8 +352,8 @@ def compare_runs(curr_path: str, baseline_path: str) -&gt; dict:
 <p>Las metricas stock de RAGAS son generalistas. En dominios regulados (salud, legal, financiero) necesitas judges con tu propia rubrica.</p>
 <pre><code class="language-python">import asyncio
 from pydantic import BaseModel, Field
-from ragas.metrics import MetricWithLLM
-from ragas.metrics._aspect_critic import AspectCritic
+from ragas import evaluate
+from ragas.metrics import AspectCritic
 from ragas.llms import llm_factory
 from openai import OpenAI
 
@@ -361,12 +361,11 @@ client = OpenAI()
 judge = llm_factory("gpt-4o", client=client, temperature=0.0)
 
 # Rubrica especifica: el modelo NO debe inventar IDs de politica interna
+# AspectCritic recibe un criterio en lenguaje natural y devuelve 1 si se cumple, 0 si no
 NO_FABRICATED_IDS_PROMPT = (
-    "Evalua si la respuesta contiene IDs de politica, decretos o "
-    "resoluciones que NO aparecen literalmente en el contexto. "
-    "Si los inventa o los parafrasea con numero nuevo, score 0. "
-    "Si solo cita IDs presentes literalmente en el contexto, score 1. "
-    "Contexto: {context}\nRespuesta: {response}\nScore (0 o 1):"
+    "La respuesta solo cita IDs de politica, decretos o resoluciones que "
+    "aparecen literalmente en el contexto recuperado; no los inventa ni "
+    "los parafrasea con un numero nuevo."
 )
 
 no_fabricated_ids = AspectCritic(
@@ -381,28 +380,22 @@ result = evaluate(
     llm=judge,
 )</code></pre>
 <h3>5.2 Pairwise judge para comparar dos pipelines A/B</h3>
-<p>TruLens expone mas facil que RAGAS el pairwise:</p>
-<pre><code class="language-python">from trulens.core import Feedback, Select
-from trulens.providers.openai import OpenAI as TrOAI
-
-tr = TrOAI(model_engine="gpt-4o")
-
-def pair_preference(prompt_a, response_a, prompt_b, response_b) -&gt; float:
-    # 1.0 si A gana, 0.5 empate, 0.0 si B gana
-    # Implementacion via Tool/Function calling del juez
-    ...
-
-f_pairwise = (
-    Feedback(tr.pairwise_preference, name="pairwise")
-    .on(Select.RecordInput)   # pregunta
-    .on(Select.RecordOutput)  # respuesta (se llama dos veces con wrappers distintos)
-)</code></pre>
+<p>Ni RAGAS ni TruLens traen una metrica pairwise lista; se arma con un juez propio:</p>
+<pre><code class="language-python">def pair_preference(question: str, response_a: str, response_b: str) -&gt; float:
+    """1.0 si A gana, 0.5 empate, 0.0 si B gana (juez propio, sin metrica stock)."""
+    # Prompt al juez con A y B; repite con A y B intercambiados y promedia
+    # para anular el sesgo de posicion.
+    ...</code></pre>
 <p>Para A/B en serio, lo mas confiable es un modelo juez diferente al que esta en el pipeline. Si tu pipeline usa gpt-4o-mini, tu juez deberia ser gpt-4o o sonnet. Si usas todos los mismos, heredas el mismo sesgo en todas las versiones.</p>
 <h3>5.3 Script que une todo para CI</h3>
 <pre><code class="language-python"># eval_ci.py — corre en el PR, falla si hay regression
-import sys, os
-from datetime import datetime
-from rag_eval import RAGEvalEngine
+import json
+import os
+import sys
+
+import pandas as pd
+
+from rag_eval import RAGEvalEngine, compare_runs
 from golden_set import load_golden  # tu modulo
 
 def main():
@@ -422,16 +415,16 @@ if __name__ == "__main__":
 <h2>6. Debugging: cuando un score bajo no te esta diciendo nada</h2>
 <p>Cuatro modos de falla clasicos:</p>
 <p><strong>Faithfulness bajo, context_precision alto.</strong> El retriever trae lo correcto pero el LLM ignora el contexto y contesta de memoria. Mira el prompt del generador: probablemente tiene instrucciones debilmente formuladas tipo "puedes usar el contexto si quieres". Cambia a "Responde UNICAMENTE con informacion presente en el contexto. Si no esta, di 'no encuentro esa informacion en mi base'. Cita el chunk entre corchetes".</p>
-<p><strong>Faithfulness alto, context_precision bajo, context_recall bajo.</strong> El LLM esta grounded en lo que recibio, pero lo que recibio era basura. Es problema del retriever. Revisa: tipo de embedding (multilingual? losses?), overlap entre chunks, tamanio del chunk (chunks de 2560 tokens no sirven para preguntas puntuales; 256-512 suele ganar).</p>
+<p><strong>Faithfulness alto, context_precision bajo, context_recall bajo.</strong> El LLM esta grounded en lo que recibio, pero lo que recibio era basura. Es problema del retriever. Revisa: tipo de embedding (multilingue?), overlap entre chunks, tamanio del chunk (chunks de 2560 tokens no sirven para preguntas puntuales; 256-512 suele ganar).</p>
 <p><strong>Faithfulness alto, answer_relevancy bajo.</strong> El LLM contesta con material del contexto pero no contesta la pregunta. Tipico en RAG sobre manuales largos con varias secciones similares. Mira los chunks que llegaron: si son redundantes pero ninguno tiene la respuesta exacta, el LLM no puede inventar la pieza que falta sin perder faithfulness. Sube k, baja chunk size, o agrega hybrid retrieval (BM25 + embeddings).</p>
-<p><strong>TruLens groundedness = NaN, RAGAS faithfulness = 1.0.</strong> TruLens reporta "no statements extracted" y devuelve NaN; RAGAS por convencion devuelve 1.0 cuando no hay claims. La diferencia puede parecer pequena pero es una alucinacion invisible: tu modelo devolvio una frase como "Si" sin contenido factual, faithfulness dice 1.0 y lo dejas pasar. Pilas con esto: siempre imprime la distribucion de $|A_a|$ (numero de claims extraidos) por corrida. Si la mediana es 0 o 1, tu juez no esta trabajando.</p>
-<p>Otro dolor real: el LLM juez cambia entre runs. OpenAI deprecas gpt-4-0314 silenciosamente, y un dia faithfulness te baja 3 puntos sin que nadie tocara nada. Pin el modelo juez por nombre completo (gpt-4o-2024-08-06, no gpt-4o). Si te toca migrar de juez, recalibra contra un subset humano antes de aceptar la nueva metrica como valida.</p>
+<p><strong>Groundedness o faithfulness = NaN (o imputado a 1.0).</strong> Cuando el juez no extrae statements, TruLens y RAGAS devuelven NaN. El problema aparece cuando tu pipeline de reporte imputa ese NaN con 1.0: es una alucinacion invisible. Tu modelo devolvio una frase como "Si" sin contenido factual, faithfulness queda en 1.0 y lo dejas pasar. Pilas con esto: siempre imprime la distribucion de $|A_a|$ (numero de claims extraidos) por corrida. Si la mediana es 0 o 1, tu juez no esta trabajando.</p>
+<p>Otro dolor real: el LLM juez cambia entre runs. El alias <code>gpt-4o</code> apunta a un snapshot distinto cuando OpenAI lo actualiza, y un dia faithfulness te baja 3 puntos sin que nadie tocara nada. Pin el modelo juez por nombre completo (gpt-4o-2024-08-06, no gpt-4o). Si te toca migrar de juez, recalibra contra un subset humano antes de aceptar la nueva metrica como valida.</p>
 <h2>7. Optimizaciones: que medir y que ignorar</h2>
 <p><strong>No midas todo en cada corrida.</strong> Cada metrica LLM-as-judge cuesta 1-3 llamadas extra al juez por fila. Si tienes 100 muestras y 5 metricas, son 500-1500 llamadas. Con gpt-4o a <span class="usd">$</span>2.5/<span class="usd">$</span>10 por M tokens, un golden set de 100 puede costar <span class="usd">$</span>3-15. Concentra: faithfulness + answer_relevancy + context_precision cubren 80% de los modos de falla.</p>
-<p><strong>Embeddings del juez pueden ser mas baratos.</strong> Answer relevancy puede usar embeddings chicos (text-embedding-3-small) en vez del mismo modelo que el retriever. La diferencia en correlacion con juicio humano baja 0.02-0.05 sobre el score pero el costo baja 10x.</p>
+<p><strong>Embeddings del juez pueden ser mas baratos.</strong> Answer relevancy puede usar embeddings chicos (text-embedding-3-small) en vez del mismo modelo que el retriever. La diferencia en correlacion con juicio humano suele ser pequena (verificala en tu set) y el costo baja de forma notable.</p>
 <p><strong>Muestrear juicios.</strong> Si tienes 200 muestras y el juez es determinista (temperature=0), no necesitas llamar al juez en las 200: 50-60 son suficientes para una primera lectura. Cuando hay senal de drift, subes a 150-200.</p>
 <p><strong>Cache de juez cross-version.</strong> Si tu prompt del juez no cambia entre dos releases del pipeline, los outputs son reproducibles con cache. TruLens lo hace solo (la DB guarda los records); con RAGAS tienes que serializar tu Dataset con un hash y skipear si coincide con corrida anterior.</p>
-<p><strong>Calibracion contra humano periodica.</strong> Cada 2-3 meses, toma 50 muestras, pasalas por un humano (ratuja: el autor del golden set, un SME), y mide correlacion de Kendall tau entre juez y humano por metrica. Si tau < 0.4 en alguna metrica, reescribe el prompt del juez o cambia de modelo. Una metrica que no correlaciona con humano es ruido que se disfraza de numero.</p>
+<p><strong>Calibracion contra humano periodica.</strong> Cada 2-3 meses, toma 50 muestras, pasalas por un humano (por ejemplo, el autor del golden set o un experto del dominio), y mide correlacion de Kendall tau entre juez y humano por metrica. Si tau < 0.4 en alguna metrica, reescribe el prompt del juez o cambia de modelo. Una metrica que no correlaciona con humano es ruido que se disfraza de numero.</p>
 <p><strong>Versiona todo.</strong> Golden set, prompts, modelos juez, embeddings juez, codigo de las metricas custom. Sin eso, una "regresion" puede ser simplemente que cambiaste de juez y nadie lo apunto.</p>
 <h2>Conclusion</h2>
 <p>RAGAS y TruLens no compiten, se complementan: RAGAS para la foto offline contra golden set, TruLens para el video continuo en una muestra de trafico. La trampa mas cara es instalar librerias y coleccionar scores sin invertir en golden set, sin calibrar contra humano, sin alertas, y sin comparar contra baseline. Si haces solo eso, tienes un grafico en un dashboard que nadie mira y una falsa sensacion de control.</p>

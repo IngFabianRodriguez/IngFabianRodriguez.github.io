@@ -134,17 +134,17 @@ nav {
 <h3>1.2 La matematica formal: parsing como inferencia condicionada</h3>
 <p>El output de un LLM, $y$, es una secuencia de tokens muestreada autoregresivamente:</p>
 $$p_\theta(y | x) = \prod_{t=1}^{T} p_\theta(y_t | y_{&lt;t}, x), \quad y_t \sim \text{Categorical}\left(\text{softmax}\left(\frac{W h_t + b}{\tau}\right)\right)$$
-<p>donde $h_t$ es el hidden state del transformer en el paso $t$ y $\tau$ es la temperatura. Sin restricciones, la salida vive en el espacio completo $\mathcal{V}^T$, donde $\mathcal{V}$ es el vocabulario. Esto es lo que pasa cuando haces <code>client.chat.completions.create(...)</code> a secas: el modelo es libre de generar cualquier cosa, incluyendo ```json, comentarios, prosa, emojis y la receta de natilla valluna si le da la gana.</p>
+<p>donde $h_t$ es el hidden state del transformer en el paso $t$ y $\tau$ es la temperatura. Sin restricciones, la salida vive en el espacio completo $\mathcal{V}^T$, donde $\mathcal{V}$ es el vocabulario. Esto es lo que pasa cuando haces <code>client.chat.completions.create(...)</code> a secas: el modelo es libre de generar cualquier cosa, incluyendo <code>```json</code>, comentarios, prosa, emojis y la receta de natilla valluna si le da la gana.</p>
 <p>El parsing estructurado es el problema de condicionar esa distribucion al conjunto de secuencias que satisfacen un esquema $\mathcal{S}$:</p>
 $$p_\theta(y | x, \mathcal{S}) = \frac{p_\theta(y | x) \cdot \mathbb{1}[y \in \mathcal{Y}(\mathcal{S})]}{Z(\mathcal{S}, x)}$$
 <p>donde $\mathcal{Y}(\mathcal{S})$ es el conjunto de strings que validan contra el esquema $\mathcal{S}$ y $Z$ es la constante de normalizacion. En la practica no calculamos esa distribucion exacta; la aproximamos con tres metodos:</p>
 <ol>
   <li><strong>Function calling / tools</strong>: el esquema se inyecta como una signature de funcion. El modelo emite un JSON que matchea esa signature. La probabilidad esta aproximadamente condicionada porque el trainer vio millones de ejemplos <code>tool_call</code>.</li>
-  <li><strong>JSON mode</strong>: se agrega al system prompt "respond ONLY with valid JSON matching this schema" y el motor usa un FSM (finite state machine) para enmascarar logits: en cada paso solo los tokens que mantienen el JSON valido pueden ser muestreados. La entropia efectiva de la secuencia cae:</li>
+  <li><strong>JSON mode</strong>: se le pide al proveedor JSON valido (en OpenAI, <code>response_format={"type": "json_object"}</code>) y el motor garantiza JSON sintacticamente valido, pero no que cumpla tu esquema: los campos, tipos y rangos siguen siendo cosa del modelo. En cualquier enfoque con restricciones la distribucion se renormaliza sobre menos secuencias y su entropia suele bajar:</li>
 </ol>
-$$H_{\text{constrained}}(Y | x, \mathcal{S}) = -\sum_{y \in \mathcal{Y}(\mathcal{S})} p'_\theta(y|x) \log p'_\theta(y|x) < H(Y|x)$$
-<ol>
-  <li><strong>Grammar-constrained decoding</strong> (Outlines, guidance, jsonformer): se compila el esquema JSON a una gramatica libre de contexto y se enmascaran logits con un parser LR(1). El modelo no puede generar tokens invalidos por construccion. Es la unica garantia dura de validez sintactica; las otras dos son probabilisticas.</li>
+$$H_{\text{constrained}}(Y | x, \mathcal{S}) = -\sum_{y \in \mathcal{Y}(\mathcal{S})} p'_\theta(y|x) \log p'_\theta(y|x)$$
+<ol start="3">
+  <li><strong>Grammar-constrained decoding</strong> (Outlines, guidance, jsonformer): se compila el esquema JSON a una gramatica libre de contexto y se enmascaran logits con un parser LR(1). El modelo no puede generar tokens invalidos por construccion. Es la forma mas fuerte de garantizar la validez (los "structured outputs" estrictos de OpenAI tambien usan decodificacion restringida); function calling sin modo estricto es probabilistico y JSON mode solo garantiza sintaxis, no esquema.</li>
 </ol>
 <p>La decision de que herramienta usar depende de tres numeros: el costo por token extra, la latencia que tolera tu pipeline, y la cantidad de campos con reglas semanticas (no solo sintacticas). Instructor te da las tres capas en una API limpia; guardrails-ai te da la semantica.</p>
 <h2>2. Mecanismo interno: como el LLM "entiende" el contrato</h2>
@@ -173,7 +173,7 @@ $$H_{\text{constrained}}(Y | x, \mathcal{S}) = -\sum_{y \in \mathcal{Y}(\mathcal
 |  Objeto tipado final       (la DUA firmada)                   |
 +---------------------------------------------------------------+</code></pre>
 <p>Instructor envuelve el cliente de OpenAI/Anthropic y expone <code>response_model=PydanticModel</code>. Cuando lo pasas, ocurren tres cosas magicas: (1) el esquema JSON del modelo se serializa y se inyecta en el system prompt o como definicion de tool, (2) la respuesta cruda del modelo se intenta parsear contra tu <code>BaseModel</code>, (3) si <code>pydantic.ValidationError</code> salta, se reformatea el error y se reintenta automaticamente hasta <code>max_retries</code>. Guardrails-ai agrega una capa encima: hooks semanticos sobre campos especificos como <code>TwoWords(on_fail="reask")</code>, <code>ValidRange(min=0, max=100, on_fail="fix")</code>, <code>RegexMatch</code>, hasta <code>DetectPII</code> o validadores custom que escribas contra tu dominio.</p>
-<p>El flujo de un reask se ve asi en la practica: el modelo emite <code>{"age": -3}</code>, Pydantic levanta <code>ValidationError: age=Input should be greater than 0</code>, Instructor toma ese string, lo pega en el siguiente request como fragmento de "validation feedback" y el modelo en su segundo intento corrige. En benchmarks de instructor (3.488 ejemplos oficiales) se reporta que mas del 97% de los errores simples se autocorrigen en 1 retry, y casi 99% en 2 retries. Mas de 3 retries rara vez vale la pena; es senal de que tu prompt esta mal disenhado.</p>
+<p>El flujo de un reask se ve asi en la practica: el modelo emite <code>{"age": -3}</code>, Pydantic levanta <code>ValidationError: age=Input should be greater than 0</code>, Instructor toma ese string, lo pega en el siguiente request como fragmento de "validation feedback" y el modelo en su segundo intento corrige. En la practica, la gran mayoria de los errores simples de validacion se autocorrigen en 1 retry y casi todos en 2 (mide tu tasa real con el hook de logging de la seccion 4.2). Mas de 3 retries rara vez vale la pena; es senal de que tu prompt esta mal disenhado.</p>
 <h2>3. Uso directo: el camino corto</h2>
 <p>Si solo quieres ver funcionar la cosa y validar tu setup, esto corre tal cual:</p>
 <pre><code class="language-python">import instructor
@@ -287,24 +287,17 @@ from openai import OpenAI
 logger = logging.getLogger("extractor")
 
 
-def validation_hook(value, retry_count: int, exception: Exception) -&gt; bool:
+def on_parse_error(error: Exception) -&gt; None:
     logger.warning(
         "validation_failed",
-        extra={
-            "retry": retry_count,
-            "err_type": type(exception).__name__,
-            "err": str(exception)[:300],
-        },
+        extra={"err_type": type(error).__name__, "err": str(error)[:300]},
     )
-    return retry_count &lt; 3
 
 
 def build_client() -&gt; instructor.Instructor:
-    base = OpenAI()
-    return instructor.from_openai(
-        base,
-        mode=instructor.Mode.TOOLS,
-    )
+    client = instructor.from_openai(OpenAI(), mode=instructor.Mode.TOOLS)
+    client.on("parse:error", on_parse_error)  # se dispara en cada intento fallido
+    return client
 
 
 client = build_client()
@@ -327,7 +320,6 @@ def extract_factura(raw_text: str) -&gt; Factura:
                 },
                 {"role": "user", "content": raw_text},
             ],
-            validation_hook=validation_hook,
             max_retries=3,
         )
         return result
@@ -342,24 +334,24 @@ def extract_factura(raw_text: str) -&gt; Factura:
             "extraction_latency_ms",
             extra={"ms": int((time.perf_counter() - t0) * 1000)},
         )</code></pre>
-<p>Que pasa aca: <code>validation_hook</code> se invoca en cada retry con el valor parcial, el contador y la excepcion, y devuelve <code>True</code> si quieres continuar o <code>False</code> si quieres cortar. Eso te da un log estructurado listo para mandar a Datadog u OpenTelemetry. <code>max_retries=3</code> es el sweet spot; mas de eso el costo se dispara sin mejorar calidad. Si llegas a <code>ValidationError</code> final, lo correcto es tirar a una cola de revision humana, no parsearlo a mano con regex (ya cai en esa, no la recomiendo).</p>
+<p>Que pasa aca: el hook <code>parse:error</code> se invoca en cada intento fallido con la excepcion de parseo o validacion. Eso te da un log estructurado listo para mandar a Datadog u OpenTelemetry. <code>max_retries=3</code> es el sweet spot; mas de eso el costo se dispara sin mejorar calidad. Si llegas a <code>ValidationError</code> final, lo correcto es tirar a una cola de revision humana, no parsearlo a mano con regex (ya cai en esa, no la recomiendo).</p>
 <h3>4.3 Utilidades: streaming, multi-provider, fallbacks</h3>
 <p>Instructor soporta streaming con <code>create_partial</code>, lo cual te permite pintar campos a medida que llegan. Tambien tiene adaptadores por proveedor, asi el codigo de extraccion no cambia cuando migras de OpenAI a Anthropic:</p>
 <pre><code class="language-python">from anthropic import Anthropic
 
-anthropic_client = instructor.from_openai(
-    create=Anthropic().messages.create,
-    mode=instructor.Mode.JSON,
+anthropic_client = instructor.from_anthropic(
+    Anthropic(),
+    mode=instructor.Mode.ANTHROPIC_JSON,
 )
 
-factura_a = anthropic_client(
+factura_a = anthropic_client.create(
     model="claude-3-5-sonnet-20240620",
     max_tokens=2048,
     max_retries=2,
     messages=[{"role": "user", "content": raw_text}],
     response_model=Factura,
 )</code></pre>
-<p><code>Mode.JSON</code> le dice a instructor que fuerce salida JSON pura (sin tool calls); util cuando el modelo no soporta tool use nativamente o cuando quieres un esquema que cambia dinamicamente. Y para streaming:</p>
+<p><code>Mode.ANTHROPIC_JSON</code> le dice a instructor que pida salida JSON pura (sin tool calls); util cuando el modelo no soporta tool use nativamente o cuando quieres un esquema que cambia dinamicamente. Y para streaming:</p>
 <pre><code class="language-python">for parcial in client.create_partial(
     model="gpt-4o-mini",
     response_model=Factura,
@@ -368,7 +360,7 @@ factura_a = anthropic_client(
 ):
     print(parcial.model_dump_json(indent=2))
     # el JSON va apareciendo campo por campo, util para UI</code></pre>
-<p><code>parcial</code> respeta el esquema Pydantic: los campos no emitidos aun valen <code>None</code> o su default, no <code>KeyError</code>. Esto baja la latencia percibida de 2 segundos a unos 300ms en interacciones con humanos.</p>
+<p><code>parcial</code> respeta el esquema Pydantic: los campos no emitidos aun valen <code>None</code> o su default, no <code>KeyError</code>. Esto baja la latencia percibida en interacciones con humanos (orden de magnitud esperado: de ~2 segundos a unos cientos de ms hasta ver el primer campo).</p>
 <h2>5. Ejemplos completos</h2>
 <h3>5.1 Extraccion con fallback multi-proveedor</h3>
 <pre><code class="language-python">from typing import Callable
@@ -406,8 +398,10 @@ providers: list[ProviderSpec] = [
 factura = extract_with_fallback(raw_text, providers)</code></pre>
 <p>Este patron es invaluable cuando tienes un SLA estricto y tu proveedor principal cae o degrada. Cuesta mas, pero duermes mejor, y eso vale.</p>
 <h3>5.2 Reporte regulatorio en XML estricto con guardrails</h3>
-<p>A veces necesitas XML porque el regulatory body lo exige (FATCA, XBRL, HL7, reportes a la DIAN). Guardrails-ai lo hace nativo:</p>
-<pre><code class="language-python">from guardrails import Guard
+<p>A veces necesitas XML porque el regulatory body lo exige (FATCA, XBRL, HL7, reportes a la DIAN). Guardrails-ai te da la validacion por campo y el XML lo serializas desde el objeto ya validado:</p>
+<pre><code class="language-python">import xml.etree.ElementTree as ET
+
+from guardrails import Guard
 from guardrails.hub import LowerCase, RegexMatch, ValidRange
 from pydantic import BaseModel, Field
 
@@ -426,19 +420,22 @@ class ReporteRegulatorio(BaseModel):
 
 guard = Guard.for_pydantic(ReporteRegulatorio)
 
-prompt = """
-Genera el reporte regulatorio del trimestre a partir de estas notas:
-${notas}
-
-${gr.complete_xml_suffix_v2}
-"""
-
 resultado = guard(
     model="gpt-4o-mini",
-    prompt_params={"notas": notas_crudas},
-    prompt=prompt,
+    messages=[
+        {
+            "role": "user",
+            "content": f"Genera el reporte regulatorio del trimestre a partir de estas notas:\n{notas_crudas}",
+        }
+    ],
 )
-xml_str, validated = resultado.parse()</code></pre>
+reporte = resultado.validated_output  # dict validado (None si fallo la validacion)
+
+# El XML se serializa despues, desde el objeto ya validado
+raiz = ET.Element("reporte")
+for campo, valor in reporte.items():
+    ET.SubElement(raiz, campo).text = str(valor)
+xml_str = ET.tostring(raiz, encoding="unicode")</code></pre>
 <p><code>on_fail="reask"</code> repregunta al modelo; <code>on_fail="fix"</code> intenta corregir deterministicamente (por ejemplo <code>LowerCase</code> aplica <code>.lower()</code>). <code>on_fail="exception"</code> falla duro. Las politicas se eligen por campo: longitud y formato -> fix, rangos duros -> reask, regulatorio estricto -> exception.</p>
 <h3>5.3 Multi-function calling con discriminacion</h3>
 <p>Cuando el mismo agente puede llamar a <code>buscar_cliente</code>, <code>crear_ticket</code> o <code>cancelar_pedido</code>, un discriminador de Pydantic te garantiza que solo una tool se ejecuta y con los campos correctos:</p>
@@ -492,7 +489,7 @@ match decision.accion:
         cancelar(a.pedido_id, a.motivo)</code></pre>
 <p>El truco esta en <code>discriminator="tool"</code>: Pydantic usa ese campo para elegir el subtipo correcto del <code>Union</code>. Sin eso, el modelo te puede devolver los tres campos mezclados o ninguno, y te toca improvisar parsing manual, que es justamente lo que estamos evitando.</p>
 <h2>6. Debugging: cuando todo falla</h2>
-<p><strong>Sintoma 1: <code>ValidationError</code> despues de 3 retries.</strong> Revisa el system prompt. El 80% de las veces estas diciendo "se creativo" o "puedes agregar contexto adicional", que es pedirle al modelo que rompa el contrato. La frase magica: "Responde UNICAMENTE con JSON que cumpla este esquema. Sin texto antes ni despues. Sin comentarios." Pilas con esto, un prompt vago aqui es la causa numero uno de extraccion inestable.</p>
+<p><strong>Sintoma 1: <code>ValidationError</code> despues de 3 retries.</strong> Revisa el system prompt. Muchas veces estas diciendo "se creativo" o "puedes agregar contexto adicional", que es pedirle al modelo que rompa el contrato. La frase magica: "Responde UNICAMENTE con JSON que cumpla este esquema. Sin texto antes ni despues. Sin comentarios." Pilas con esto, un prompt vago aqui es la causa numero uno de extraccion inestable.</p>
 <p><strong>Sintoma 2: El modelo inventa campos.</strong> Tienes <code>extra="forbid"</code> en la config del <code>BaseModel</code>? Si no, el modelo agrega campos basura y Pydantic los acepta silenciosamente. Agregalo siempre en modelos de extraccion; esa sola linea te ahorra horas de "por que el JSON tiene 30 campos si mi schema tiene 8".</p>
 <p><strong>Sintoma 3: El reask no corrige.</strong> Activa <code>logprobs=True</code> (si tu provider lo soporta) y mira la entropia del campo problematico. Si la entropia es alta, el modelo "no sabe" la respuesta: no es un problema de parsing, es un problema de conocimiento del modelo o de prompt. Bajale el modelo a un campo mas chico, o divide la extraccion en dos llamadas.</p>
 <p><strong>Sintoma 4: Latencia inaceptable.</strong> Profilea con <code>time.perf_counter()</code> por seccion. Si la extraccion tarda 2s pero la validacion y los validators de guardrails tardan 1.2s, tienes regex costosos o LLM calls dentro de validators, que es un anti-patron clasico. Los validators deben ser deterministicos (regex, lookups en <code>set</code>, llamadas a servicios locales).</p>
@@ -505,7 +502,7 @@ match decision.accion:
   <li><strong>Divide extracciones costosas en dos pasos.</strong> Un extractor "skinny" barato clasifica el documento (factura vs. nota de credito vs. recibo) y solo el clasificador dispara el extractor pesado. Ahorras tokens en el caso comun y reduces alucinaciones por esquema.</li>
 </ol>
 <ol>
-  <li><strong>Streaming con <code>create_partial</code>.</strong> Pintale el JSON al usuario a medida que se genera. Reduce la latencia percibida de 2s a unos 300ms, y esa diferencia cambia completamente la UX.</li>
+  <li><strong>Streaming con <code>create_partial</code>.</strong> Pintale el JSON al usuario a medida que se genera. Reduce la latencia percibida (orden de magnitud esperado: de ~2s a unos cientos de ms hasta ver el primer campo), y esa diferencia cambia completamente la UX.</li>
 </ol>
 <ol>
   <li><strong>Batch cuando puedas.</strong> Para backfills de miles de facturas, ejecuta extracciones en paralelo con asyncio + <code>client.chat.completions.create</code> concurrente. Cada llamada es independiente; el cuello de botella es la red, no tu CPU.</li>
@@ -522,7 +519,7 @@ match decision.accion:
 <h2>Conclusion</h2>
 <p>Si llegaste aca, ya sabes que el output parsing no es un detalle de implementacion: es la frontera entre "una demo que impresiona en el pitch" y "un sistema que factura 30k transacciones mensuales sin pagarte un domingo a las 3am". Pydantic te da el contrato, instructor te da el motor de retry, guardrails-ai te da las reglas semanticas. El orden de adopcion que recomiendo es: (1) saca todo <code>json.loads</code> y <code>re.search</code> que tengas en produccion, (2) migra cada extractor a <code>instructor.from_provider(...)</code> con su <code>BaseModel</code> correspondiente, (3) agrega guardrails-ai solo en los campos donde ya viste fallos reales, no antes. Esa vaina de poner guardrails desde el dia uno termina inflando la latencia sin haber visto los fallos que iban a ocurrir de verdad.</p>
 <p>El error mas comun que veo en equipos junior es tratar <code>instructor</code> como un "wrapper bonito" y dejar los prompts vagos, y luego quejarse de que "el modelo a veces falla". No, el modelo responde a tu contrato. Si el contrato es estricto y el prompt es explicito, falla raramente. Si el contrato es laxo y el prompt es creativo, falla siempre. Esa es la unica regla que importa para output parsing, y tambien para casi todo lo demas en ingenieria de prompts.</p>
-<p>Manhana en el dia 300 cerramos el mes con un articulo sobre evaluacion automatizada de RAG: cuando el golden set no existe, como construir uno que no sea garbage y como medir recall/fidelidad sin volverte loco. Nos leemos.</p>
+<p>Manana, dia 300, cerramos con frameworks de evaluacion de LLMs: como decidir con datos que modelo sube a produccion, sin depender del feeling. Nos leemos.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-298365-distillation/">Anterior</a>

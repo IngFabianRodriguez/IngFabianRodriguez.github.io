@@ -122,8 +122,8 @@ nav {
   </header>
 
   <article class="article-body">
-<h2>Introduccion: Pagar 800 USD la hora para que tu GPU calcule tres veces lo mismo</h2>
-<p>Pilas con esto: el 70% del costo total de un sistema de LLM en produccion no esta en entrenar. Esta en servir. Y la mayor parte de ese costo se va por el desague cuando nadie optimizo inference. Te lo digo porque ya me queme: en 2024 monte un servicio de RAG sobre Llama-3 70B que me estaba facturando $12.000 USD al mes en una A100 80GB. Cuando auditamos bien, descubrimos que el 60% de esa factura era recomputo inutil: la misma atencion recalculada para tokens que ya estaban procesados.</p>
+<h2>Introduccion: Pagar por hora de GPU para que calcule tres veces lo mismo</h2>
+<p>Pilas con esto: en muchos sistemas de LLM en produccion, el grueso del costo total no esta en entrenar. Esta en servir. Y la mayor parte de ese costo se va por el desague cuando nadie optimizo inference. Te lo digo porque ya me queme: en 2024 monte un servicio de RAG sobre Llama-3 70B que me estaba facturando $12.000 USD al mes en un cluster de A100 80GB. Cuando auditamos bien, descubrimos que el 60% de esa factura era recomputo inutil: la misma atencion recalculada para tokens que ya estaban procesados.</p>
 <p>Esa vaina duele. Y no es un problema teorico.</p>
 <p>El naive serving, el que viene por defecto en cualquier script de HuggingFace, tiene tres canceres simultaneos:</p>
 <ol>
@@ -151,7 +151,7 @@ $$
     K = x_1:t @ W_K        # recalcula para TODOS los previos
     V = x_1:t @ W_V        # recalcula para TODOS los previos
     attn = softmax(Q @ K.T / sqrt(d_k)) @ V</code></pre>
-<p>Costo sin cache por secuencia: $O(n^{2} \cdot d)$ FLOPs totales, donde $n$ es la longitud final. Pero el costo amortizado por paso crece linealmente: el paso <code>t</code> cuesta $O(t \cdot d)$. Si generas $n$ tokens, el costo total es $O(n^{2} \cdot d)$.</p>
+<p>Costo sin cache: en el paso <code>t</code> se proyectan K y V para $t$ tokens ($O(t \cdot d^{2})$ en proyecciones) y se calcula la atencion contra ellos ($O(t \cdot d)$). Si generas $n$ tokens, las proyecciones suman $O(n^{2} \cdot d^{2})$ en total.</p>
 <p>Con KV cache, guardas $K_{1:t-1}$ y $V_{1:t-1}$ despues de cada paso. El nuevo costo:</p>
 <pre><code class="language-text">for t in range(seq_len):
     Q = x_t @ W_Q
@@ -160,16 +160,16 @@ $$
     K_cache.append(K_t)              # O(d) memoria y computo
     V_cache.append(V_t)
     attn = softmax(Q @ K_cache.T / sqrt(d_k)) @ V_cache</code></pre>
-<p>Costo total: $O(n \cdot d)$. <strong>Speedup asintotico: $n$ veces</strong>. Para secuencias largas ($n=4096$) eso es tres ordenes de magnitud menos computo.</p>
-<p>Memoria del KV cache para un modelo de $L$ capas, $H$ cabezas, dimension $d_h$ por cabeza y precision $p$ bytes:</p>
+<p>Con cache, el paso <code>t</code> solo proyecta el token nuevo ($O(d^{2})$) y calcula la atencion contra el cache ($O(t \cdot d)$). Las proyecciones bajan de $O(n^{2} \cdot d^{2})$ a $O(n \cdot d^{2})$ en total: <strong>un factor $n$ menos</strong>, que para $n=4096$ son unos tres ordenes de magnitud. Ojo: la atencion sigue siendo $O(n^{2} \cdot d)$ en total. El cache elimina el recomputo, no la atencion; por eso lo que te limita despues es leer el cache desde memoria.</p>
+<p>Memoria del KV cache para un modelo de $L$ capas, $H_{kv}$ cabezas KV, dimension $d_h$ por cabeza y precision $p$ bytes:</p>
 $$
-M_{KV} = 2 \cdot L \cdot H \cdot d_h \cdot p \cdot n_{seq}
+M_{KV} = 2 \cdot L \cdot H_{kv} \cdot d_h \cdot p \cdot n_{seq}
 $$
-<p>El factor 2 es por K y V. Para Llama-3 70B ($L=80, H=64, d_h=128, p=2$) con $n_{seq}=4096$:</p>
+<p>El factor 2 es por K y V. Para Llama-3 70B ($L=80, H_{kv}=8$ por GQA, $d_h=128, p=2$) con $n_{seq}=4096$:</p>
 $$
-M_{KV} = 2 \cdot 80 \cdot 64 \cdot 128 \cdot 2 \cdot 4096 \approx 10.7 \text{ GB}
+M_{KV} = 2 \cdot 80 \cdot 8 \cdot 128 \cdot 2 \cdot 4096 \approx 1.34 \text{ GB}
 $$
-<p>Solo para el cache. Si multiplicas por batch size 8 son 85.6 GB. En una A100 80GB ya no cabe junto con los pesos del modelo (alrededor de 140 GB en fp16). Por eso la cuantizacion del cache es critica en serving real.</p>
+<p>Por secuencia, solo para el cache. Con batch size 64 son ~86 GB, mas los ~140 GB de pesos en fp16: ni los pesos solos caben en una A100 80GB. Por eso en serving real se reparte con tensor parallelism y se cuantizan pesos y cache.</p>
 <h2>2. Mecanismo interno: PagedAttention, continuous batching y fused kernels</h2>
 <pre><code class="language-text">                    ┌────────────────────────────────────────┐
                     │         Request Queue (HTTP/gRPC)      │
@@ -201,9 +201,9 @@ $$
                     │   GEGLU, RMSNorm, RoPE fusion)        │
                     │   + Quantized Weights (INT4/INT8/FP8) │
                     └────────────────────────────────────────┘</code></pre>
-<p><strong>PagedAttention (vLLM)</strong>: en lugar de preallocar $n_{seq} \cdot d_{kv}$ bytes contiguos por secuencia (que fragmenta y desperdicia), divide el KV cache en bloques fisicos de tamano fijo (tipicamente 16 tokens). Una tabla de traduccion mapea "bloques logicos" de cada secuencia a "bloques fisicos" en el pool global. Es memoria virtual aplicada a attention. Resultado: la fragmentacion cae de mas del 60% a menos del 4%, y el throughput sube 2-4x frente a static batching.</p>
-<p><strong>Continuous batching</strong>: en static batching, el batch se libera solo cuando TODAS las secuencias terminan. Si una secuencia termina a los 50 tokens y otra a los 2000, los 1950 tokens de diferencia son GPU desperdiciada. En continuous batching, cuando una secuencia termina, inmediatamente se inserta una nueva en su slot. vLLM reporta <strong>23.7x mas throughput</strong> que el naive batching en sus benchmarks con LLaMA-7B a 25 req/s sostenido.</p>
-<p><strong>Fused kernels (TensorRT-LLM)</strong>: operaciones como $\text{softmax}(QK^{T}/\sqrt{d_{k}})V$ se ejecutan como un solo kernel CUDA (FlashAttention-2/3) en lugar de multiples pases por HBM. Lee K y V una sola vez de memoria, hace todo en SRAM/shared memory y escribe solo el output. Para $n_{seq}=4096, d_h=128$, eso son aproximadamente 30 GB de trafico a memoria eliminados por capa.</p>
+<p><strong>PagedAttention (vLLM)</strong>: en lugar de preallocar $n_{seq} \cdot d_{kv}$ bytes contiguos por secuencia (que fragmenta y desperdicia), divide el KV cache en bloques fisicos de tamano fijo (tipicamente 16 tokens). Una tabla de traduccion mapea "bloques logicos" de cada secuencia a "bloques fisicos" en el pool global. Es memoria virtual aplicada a attention. Resultado: la fragmentacion cae de mas del 60% a menos del 4%, y el paper reporta un throughput 2-4x mayor que sistemas previos como FasterTransformer u Orca.</p>
+<p><strong>Continuous batching</strong>: en static batching, el batch se libera solo cuando TODAS las secuencias terminan. Si una secuencia termina a los 50 tokens y otra a los 2000, los 1950 tokens de diferencia son GPU desperdiciada. En continuous batching, cuando una secuencia termina, inmediatamente se inserta una nueva en su slot. En un benchmark publicado por Anyscale, el continuous batching junto con la gestion de memoria de vLLM dio hasta <strong>23x mas throughput</strong> que el batching ingenuo de HuggingFace.</p>
+<p><strong>Fused kernels (TensorRT-LLM)</strong>: operaciones como $\text{softmax}(QK^{T}/\sqrt{d_{k}})V$ se ejecutan como un solo kernel CUDA (FlashAttention-2/3) en lugar de multiples pases por HBM. Lee K y V una sola vez de memoria, hace todo en SRAM/shared memory y escribe solo el output. Con $n_{seq}=4096$ y 64 cabezas en fp16, la matriz de scores solo son ~2.1 GB por capa y por secuencia que ya no se escriben ni se releen de HBM.</p>
 <h2>3. Cuando usar que motor</h2>
 <table>
 <thead>
@@ -243,7 +243,7 @@ $$
 <ul>
   <li><strong>Static allocation</strong> (HuggingFace naive): preallocas <code>max_seq_len</code> por batch. Desperdicio masivo con secuencias cortas.</li>
   <li><strong>Paged</strong> (vLLM): bloques de 16 tokens. Compartido entre secuencias. Estado del arte.</li>
-  <li><strong>Sliding window</strong> (Mistral, Command-R): solo mantienes los ultimos N tokens en cache. Util para contextos largos donde no necesitas todo.</li>
+  <li><strong>Sliding window</strong> (Mistral 7B): solo mantienes los ultimos N tokens en cache. Util para contextos largos donde no necesitas todo.</li>
 </ul>
 <p>Batching:</p>
 <ul>
@@ -265,7 +265,7 @@ $$
 <h3>4.3 Utilidades y ecosistema</h3>
 <ul>
   <li><strong>vLLM</strong>: comando <code>vllm serve</code>, clases <code>LLM</code> y <code>AsyncLLMEngine</code>. Compatible con el cliente <code>openai-python</code>.</li>
-  <li><strong>TensorRT-LLM</strong>: <code>trtllm-build</code>, runtime <code>TrtLLM</code>, <code>executor.py</code>. Soporta MPI tensor parallelism e inflight batching.</li>
+  <li><strong>TensorRT-LLM</strong>: <code>trtllm-build</code>, la API de alto nivel <code>LLM</code> y <code>trtllm-serve</code>. Soporta tensor parallelism e inflight batching.</li>
   <li><strong>llama.cpp</strong>: <code>llama-server</code> (OpenAI-compatible), <code>llama-cli</code> y <code>libllama</code> para integraciones custom.</li>
 </ul>
 <h2>5. Ejemplos con codigo production-ready</h2>
@@ -278,9 +278,9 @@ llm = LLM(
     model="meta-llama/Meta-Llama-3-8B-Instruct",
     tensor_parallel_size=1,           # 1 GPU
     gpu_memory_utilization=0.90,      # 90% de VRAM para el engine
-    max_model_len=8192,               # tamano del KV cache
-    dtype="float16",                  # o "bfloat16", "float8"
-    quantization="awq",               # o "gptq", "fp8", None
+    max_model_len=8192,               # contexto maximo por secuencia (acota el KV cache)
+    dtype="float16",                  # o "bfloat16"
+    quantization=None,                # "awq"/"gptq" solo con un checkpoint ya cuantizado; "fp8" cuantiza al cargar
     max_num_seqs=256,                 # slots de continuous batching
     enable_prefix_caching=True,       # reusa KV entre requests
     enforce_eager=False,              # usa CUDA graphs
@@ -306,22 +306,21 @@ for out in outputs:
     print(f"Prompt: {out.prompt[:60]!r}")
     print(f"Output: {out.outputs[0].text[:200]!r}")
     print(f"Tokens: {len(out.outputs[0].token_ids)}")</code></pre>
-<p>Para servirlo como API REST:</p>
+<p>Para servirlo como API REST (agrega <code>--quantization awq</code> solo si el checkpoint ya viene cuantizado en AWQ):</p>
 <pre><code class="language-bash">vllm serve meta-llama/Meta-Llama-3-8B-Instruct \
     --host 0.0.0.0 \
     --port 8000 \
     --tensor-parallel-size 1 \
     --max-model-len 8192 \
     --gpu-memory-utilization 0.9 \
-    --quantization awq \
     --max-num-seqs 256 \
     --enable-prefix-caching \
     --kv-cache-dtype fp8</code></pre>
 <h3>5.2 TensorRT-LLM build + serve</h3>
-<pre><code class="language-python"># Convertir checkpoint HF a formato TRT-LLM
-from tensorrt_llm.tools import hf_to_trtllm
-
-# 1. Build del engine (AOT). Esto se corre una sola vez por (modelo, GPU).
+<pre><code class="language-python"># 0. Convertir el checkpoint HF con el script convert_checkpoint.py de examples/llama
+#    (viene en el repo de TensorRT-LLM).
+# 1. Build del engine (AOT). Se corre una vez por (modelo, GPU). Los flags cambian
+#    entre versiones: revisa `trtllm-build --help` de la tuya.
 # CLI:
 # trtllm-build \
 #     --checkpoint_dir ./llama3-8b-ckpt \
@@ -330,20 +329,15 @@ from tensorrt_llm.tools import hf_to_trtllm
 #     --max_batch_size 32 \
 #     --max_input_len 4096 \
 #     --max_seq_len 8192 \
-#     --use_inflight_batching \
-#     --paged_kv_cache \
-#     --enable_fp8
+#     --kv_cache_type paged
 
-# 2. Runtime Python
-from tensorrt_llm.runtime import LLM, SamplingParams
+# 2. Runtime Python (API de alto nivel)
+from tensorrt_llm import LLM, SamplingParams
 
-llm = LLM(
-    model_dir="./engine",
-    rank=0,
-)
+llm = LLM(model="./engine")  # el engine compilado (o un modelo HF, que se compila al cargar)
 
 sp = SamplingParams(
-    max_new_tokens=256,
+    max_tokens=256,
     temperature=0.8,
     top_p=0.95,
 )
@@ -353,48 +347,49 @@ batch_input = [
     "Explica FlashAttention-2 en terminos simples.",
 ]
 
-outputs = llm.generate(batch_input, sampling_params=sp)
+outputs = llm.generate(batch_input, sp)
 for out in outputs:
-    print(out)</code></pre>
+    print(out.outputs[0].text)</code></pre>
 <h3>5.3 llama.cpp con GGUF cuantizado</h3>
-<pre><code class="language-bash"># 1. Descargar modelo cuantizado
-# wget https://huggingface.co/TheBloke/Llama-3-8B-Instruct-GGUF/resolve/main/llama-3-8b-instruct.Q5_K_M.gguf
+<pre><code class="language-bash"># 1. Descargar un modelo cuantizado en GGUF (por ejemplo Q5_K_M) desde Hugging Face.
 
 # 2. Servir con API OpenAI-compatible
+#    -c: context size total (con --parallel 4 se reparte entre los 4 slots)
+#    -ngl: capas en GPU (99 = todo a GPU)
 ./llama-server \
     -m llama-3-8b-instruct.Q5_K_M.gguf \
-    -c 8192 \              # context size
-    -ngl 99 \              # GPU layers (offload todo a GPU)
+    -c 8192 \
+    -ngl 99 \
     --batch-size 512 \
     --ubatch-size 128 \
     --threads 8 \
     --host 0.0.0.0 \
     --port 8080 \
-    --parallel 4           # 4 requests en paralelo</code></pre>
+    --parallel 4</code></pre>
 <p>Quantizaciones GGUF disponibles: <code>Q2_K</code>, <code>Q3_K_S</code>, <code>Q3_K_M</code>, <code>Q4_K_S</code>, <code>Q4_K_M</code> (sweet spot), <code>Q5_K_S</code>, <code>Q5_K_M</code>, <code>Q6_K</code>, <code>Q8_0</code>. La "K" significa k-quant (mixed precision por capa), "M" medium, "S" small. Para GPU 8GB, <strong>Q4_K_M</strong> es el sweet spot. Para CPU-only, Q5_K_M si tenes RAM.</p>
 <h2>6. Debugging: cuando el throughput no sube</h2>
 <p><strong>Sintoma 1: GPU utilization bajo (40-60%) con requests llegando.</strong> Causa: batching demasiado conservador o prefill dominando decode. Solucion: subir <code>--max-num-seqs</code> (vLLM), separar prefill y decode workers, usar <code>--enable-chunked-prefill</code>.</p>
-<p><strong>Sintoma 2: OOM con batch size pequeno.</strong> Causa: KV cache inflado por context length. Solucion: cuantizar el cache (FP8 o INT8 en vLLM 0.5+), reducir <code>--max-model-len</code>, usar sliding window.</p>
+<p><strong>Sintoma 2: OOM con batch size pequeno.</strong> Causa: KV cache inflado por context length. Solucion: cuantizar el cache (FP8 en vLLM 0.5+), reducir <code>--max-model-len</code>, usar sliding window.</p>
 <p><strong>Sintoma 3: Latencia p99 altisima pero p50 ok.</strong> Causa: una request con contexto gigante (50K tokens) bloqueando el batch. Solucion: limite duro de input length, priorizar requests cortas en scheduling, prefill asincrono.</p>
 <p><strong>Sintoma 4: Output incoherente despues de cuantizar a INT4.</strong> Causa: outliers en las activaciones. Solucion: AWQ en lugar de GPTQ naive, SmoothQuant para INT8, calibrar con dataset representativo.</p>
 <p><strong>Sintoma 5: TTFT alto en TensorRT-LLM.</strong> Causa: prefill secuencial. Solucion: chunked prefill, separar prefill y decode en streams CUDA distintos.</p>
 <h2>7. Optimizaciones avanzadas</h2>
-<p><strong>Speculative decoding</strong>: usas un modelo draft pequeno (por ejemplo Llama-3.2-1B) que propone 5-8 tokens, el modelo grande los verifica en un solo forward pass. Speedup 2-3x en latencia sin cambiar el output. vLLM lo soporta nativamente con <code>--speculative-model</code>.</p>
+<p><strong>Speculative decoding</strong>: usas un modelo draft pequeno (por ejemplo Llama-3.2-1B) que propone 5-8 tokens, el modelo grande los verifica en un solo forward pass. Speedup 2-3x en latencia sin cambiar el output. vLLM lo soporta nativamente (<code>--speculative-model</code> en versiones viejas, <code>--speculative-config</code> en las recientes).</p>
 <p><strong>Prefix caching</strong>: si tu RAG siempre prepende el mismo system prompt, lo cacheas una vez y lo reusas para todas las requests. En un prompt de 2K tokens repetido 1000 veces, ahorras el equivalente a 2M tokens de computo.</p>
 <p><strong>Chunked prefill</strong>: en lugar de procesar un prefill de 4K tokens de golpe (que bloquea decode por cientos de ms), lo divides en chunks de 512 tokens intercalados con decode. Mejora TTFT y reduce jitter.</p>
-<p><strong>KV cache quantization a FP8</strong>: en vLLM 0.5+, podes correr <code>--kv-cache-dtype fp8</code>. Reduce memoria del cache a la mitad con perdida de calidad menor al 1% en benchmarks estandar. Para contextos mayores a 16K es obligatorio.</p>
+<p><strong>KV cache quantization a FP8</strong>: en vLLM 0.5+, podes correr <code>--kv-cache-dtype fp8</code>. Reduce la memoria del cache a la mitad, normalmente con una perdida de calidad pequena (mide en tu tarea). Para contextos largos es muy recomendable.</p>
 <p><strong>Disaggregated serving</strong>: separar prefill (compute-bound) y decode (memory-bound) en GPUs distintas, comunicandose por NVLink o RDMA. Usado por Mooncake y DistServe. Latencia baja, throughput alto, pero infra compleja.</p>
 <p><strong>Continuous batching + speculative + prefix caching</strong> combinadas te dan el estado del arte en 2025. No es una sola tecnica, es la suma de las tres.</p>
 <h2>Conclusion</h2>
 <p>Si llegaste hasta aca y tu servicio de inferencia todavia esta corriendo con <code>model.generate()</code> de HuggingFace en fp32 con batching estatico, parcero, estas quemando plata. La optimizacion de inference no es un nice-to-have, es la diferencia entre un servicio viable y uno que cierra en seis meses.</p>
 <p>Tres reglas de oro:</p>
 <ol>
-  <li><strong>KV cache siempre.</strong> No es opcional. Si no lo usas, estas pagando $n$ veces mas computo del necesario.</li>
-  <li><strong>Cuantiza agresivamente el cache, conservadoramente los pesos.</strong> La cuantizacion del KV cache es casi gratis en calidad; la cuantizacion agresiva de pesos (INT4) requiere calibracion cuidadosa.</li>
-  <li><strong>Continuous batching es lo que mas rinde.</strong> Es la optimizacion con mejor relacion costo/beneficio. Pasa de 5x a 20x o mas de throughput con cero cambio en el modelo.</li>
+  <li><strong>KV cache siempre.</strong> No es opcional. Si no lo usas, estas recomputando K y V de toda la secuencia en cada paso ($n$ veces mas proyecciones de las necesarias).</li>
+  <li><strong>Cuantiza agresivamente el cache, conservadoramente los pesos.</strong> La cuantizacion del KV cache suele costar poca calidad; la cuantizacion agresiva de pesos (INT4) requiere calibracion cuidadosa.</li>
+  <li><strong>Continuous batching es lo que mas rinde.</strong> Es la optimizacion con mejor relacion costo/beneficio. Puede subir el throughput varias veces, hasta ~20x frente a batching estatico segun la carga, con cero cambio en el modelo.</li>
 </ol>
 <p>vLLM para produccion general, TensorRT-LLM para latencia critica en NVIDIA, llama.cpp para edge. Y mide siempre: tokens/segundo/request, tokens/segundo/GPU, TTFT p50/p99. Sin metricas, estas optimizando a ciegas.</p>
-<p>Mañana: probablemente RAG avanzado con reranking y hybrid search, o fine-tuning eficiente con LoRA/QLoRA. Dejame saber que te duele mas.</p>
+<p>Mañana (dia 292): streaming de respuestas de LLM con SSE y backpressure, o sea como entregarle esos tokens al usuario sin ahogar tu servidor.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-290365-normalizing-flows/">Anterior</a>

@@ -135,7 +135,7 @@ nav {
 <h3>1.2 Formulacion matematica del retrieval hibrido</h3>
 <p>Sea $G = (V, E)$ el grafo de conocimiento construido en la fase de ingestion, donde $V$ es el conjunto de nodos (entidades tipadas) y $E \subseteq V \times V$ el conjunto de aristas etiquetadas con tipos de relacion. Ademas existe un indice vectorial paralelo $D$ sobre los chunks de texto originales, con embeddings $e_i \in \mathbb{R}^d$.</p>
 <p>Dada una consulta $q$, definimos dos puntajes:</p>
-$$s_v(q, d) = \cos(e_q, e_d) = \frac{e_q \cdot e_d}{\|e_q\| \cdot e_d}$$
+$$s_v(q, d) = \cos(e_q, e_d) = \frac{e_q \cdot e_d}{\|e_q\| \cdot \|e_d\|}$$
 <p>para el retrieval vectorial sobre el chunk $d$, y para el componente de grafo definimos el conjunto alcanzable a $k$ saltos desde los nodos semilla:</p>
 $$R_k(q) = \{ v \in V : \exists\, u \in \text{seeds}(q),\ \text{dist}_G(u, v) \leq k \}$$
 <p>donde $\text{seeds}(q)$ son entidades detectadas en $q$ (o sus vecinos en el espacio vectorial). El puntaje fusionado es:</p>
@@ -159,10 +159,10 @@ Documentos  --&gt;  +- Fase 2: Extraccion de entidades y relaciones (LLMGraphTra
                  |       + union por nombre canonico + embedding de superficie
                  |
                  +- Fase 4: Persistencia en Neo4j con indexado dual
-                 |       + nodos Chunk (vector) + nodos Entity (grafo) + relaciones (:MENTIONED_IN)
+                 |       + nodos Document (vector) + nodos Entity (grafo) + relaciones (:MENTIONS)
                  |
                  +- Fase 5: Comunidad + pre-computo de resumenes (Leiden) [opcional]</code></pre>
-<p>La fase 5 es la del paper original de Microsoft GraphRAG ("From Local to Global: a GraphRAG Approach to Query-Focused Summarization", Edge et al. 2024): detectar comunidades Louvain/Leiden, generar un resumen jerarquico por comunidad, y alimentar esos resumenes al LLM final. Sirve para preguntas globales tipo "cuales son los temas principales del dataset", no para preguntas puntuales sobre un contrato especifico. No la actives si tu traficodominante es factual.</p>
+<p>La fase 5 es la del paper original de Microsoft GraphRAG ("From Local to Global: a GraphRAG Approach to Query-Focused Summarization", Edge et al. 2024): detectar comunidades Louvain/Leiden, generar un resumen jerarquico por comunidad, y alimentar esos resumenes al LLM final. Sirve para preguntas globales tipo "cuales son los temas principales del dataset", no para preguntas puntuales sobre un contrato especifico. No la actives si tu trafico dominante es factual.</p>
 <h2>3. Cuando SI y cuando NO usar GraphRAG</h2>
 <p>Usalo cuando:</p>
 <ul>
@@ -209,10 +209,10 @@ class EdgeSpec:
 ALLOWED_EDGES: tuple[EdgeSpec, ...] = (
     EdgeSpec(NodeLabel.PERSON, RelType.WORKS_AT, NodeLabel.COMPANY),
     EdgeSpec(NodeLabel.PERSON, RelType.INVESTED_IN, NodeLabel.COMPANY),
+    EdgeSpec(NodeLabel.COMPANY, RelType.INVESTED_IN, NodeLabel.COMPANY),
     EdgeSpec(NodeLabel.COMPANY, RelType.ACQUIRED, NodeLabel.COMPANY),
     EdgeSpec(NodeLabel.COMPANY, RelType.LOCATED_IN, NodeLabel.COUNTRY),
     EdgeSpec(NodeLabel.CONTRACT, RelType.PARTY_OF, NodeLabel.COMPANY),
-    EdgeSpec(NodeLabel.CHUNK, RelType.MENTIONED_IN, NodeLabel.PERSON),  # inverse: span to entity
 )</code></pre>
 <p>Pasarle este contrato al LLM de extraccion via <code>allowed_nodes</code> y <code>allowed_relationships</code> es lo que separa un demo de un sistema que sobrevive auditoria.</p>
 <h3>4.2 Motor: Neo4j + LangChain</h3>
@@ -249,12 +249,12 @@ graph = Neo4jGraph(
     database=os.environ.get("NEO4J_DB", "neo4j"),
 )
 
-# Persistencia idempotente: los MENTIONED_IN ya referencian chunk_id unico
+# Persistencia idempotente: add_graph_documents hace MERGE por id de nodo
 def persist(graph_docs) -&gt; None:
     graph.add_graph_documents(
         graph_docs,
         baseEntityLabel=True,
-        include_source=True,        # crea el nodo Chunk con id = chunk_id
+        include_source=True,        # crea nodos Document (texto del chunk) con relacion MENTIONS a las entidades
     )</code></pre>
 <p><code>baseEntityLabel=True</code> es clave: agrega la etiqueta <code>Entity</code> a todos los nodos extraidos, asi puedes escribir indices y constraints genericos sin importar el tipo fino. Si no lo activas, Neo4j te devuelve 47 labels y los indices se vuelven spaghetti.</p>
 <h3>4.3 Utilidades: canonizacion, retries, scoring</h3>
@@ -296,7 +296,7 @@ def merge_duplicates(names: Iterable[str], threshold: int = 88) -&gt; dict[str, 
         else:
             mapping[c] = c
     return mapping</code></pre>
-<p>La canonizacion es donde se cocina GraphRAG a escala industrial. El fuzzy match con RapidFuzz es barato: 50ms para 10.000 nombres en CPU modesta. Si te saltas esto, el grafo se triplica en nodos duplicados y el PageRank queda dominado por menciones repetidas pero no conectadas.</p>
+<p>La canonizacion es donde se cocina GraphRAG a escala industrial. El fuzzy match con RapidFuzz es barato por comparacion, pero este bucle es O(n^2) sobre los nombres unicos: con decenas de miles de nombres, particiona por prefijo o por embedding antes de comparar. Si te saltas esto, el grafo se triplica en nodos duplicados y el PageRank queda dominado por menciones repetidas pero no conectadas.</p>
 <h2>5. Ejemplos end-to-end con codigo production-grade</h2>
 <h3>5.1 Extraccion + persistencia + query</h3>
 <pre><code class="language-python"># pipeline.py
@@ -335,6 +335,8 @@ def ingest(corpus_dir: str) -&gt; int:
     return len(chunks)</code></pre>
 <h3>5.2 Indice vectorial sobre el mismo grafo</h3>
 <pre><code class="language-python"># vector_index.py
+import os
+
 from langchain_neo4j import Neo4jVector
 from langchain_openai import OpenAIEmbeddings
 
@@ -344,18 +346,22 @@ vector_store = Neo4jVector.from_existing_graph(
     username=os.environ["NEO4J_USER"],
     password=os.environ["NEO4J_PASSWORD"],
     index_name="chunk_text_emb",
-    node_label=NodeLabel.CHUNK.value,
+    node_label="Document",              # nodos creados por include_source=True
     embedding_node_property="embedding",
     text_node_properties=["text"],
-    embedding_dimensions=1536,
     distance_strategy="cosine",
 )</code></pre>
 <h3>5.3 Retrieval hibrido con score fusionado</h3>
 <pre><code class="language-python"># retriever.py
+import json
 import os
+
 from langchain_neo4j import Neo4jGraph
 from langchain_openai import ChatOpenAI
 from langchain_core.prompts import ChatPromptTemplate
+
+from utils import canonicalize
+from vector_index import vector_store
 
 graph = Neo4jGraph(
     url=os.environ["NEO4J_URL"],
@@ -392,6 +398,22 @@ def graph_subgraph(entities: list[dict], hops: int = 2, limit: int = 100) -&gt; 
     names = [canonicalize(e["name"]) for e in entities if e.get("name")]
     rows = graph.query(cypher, params={"names": names})
     return rows
+
+def fuse(vec_hits: list, graph_rows: list[dict], alpha: float, beta: float) -&gt; list:
+    """s(q, d) = alpha * s_v + beta * s_g (seccion 1.2), version minima sin PageRank.
+
+    s_v: similitud del chunk con la pregunta. s_g: fraccion de las entidades
+    alcanzadas en el grafo que el chunk menciona por nombre.
+    """
+    reached = {n["id"].lower() for row in graph_rows for n in row["nodes"] if "id" in n}
+    scored = []
+    for doc, s_v in vec_hits:
+        text = doc.page_content.lower()
+        s_g = sum(1 for name in reached if name in text) / max(len(reached), 1)
+        scored.append((alpha * s_v + beta * s_g, doc))
+    scored.sort(key=lambda t: -t[0])
+    return [doc for _, doc in scored]
+
 
 def hybrid_retrieve(question: str, k: int = 6, alpha: float = 0.35) -&gt; list:
     """alpha alto privilegia vector; bajo privilegia grafo."""
@@ -432,21 +454,21 @@ print(out["result"])</code></pre>
 <h2>6. Debugging en produccion</h2>
 <p>Cuando las cosas se rompen, el orden de inspeccion es siempre el mismo:</p>
 <ol>
-  <li><strong>Cypher generado</strong>: <code>chain.return_intermediate_steps[0]["query"]</code>. Mas del 60% de los fallos son Cypher mal formado o que no respeta el schema. Anade el schema al prompt explicitamente.</li>
-  <li><strong>Numero de entidades por chunk</strong>: si la mediana es 0.2 entidades por chunk, tu extractor esta fallando casi siempre. Suele ser <code>chunk_size</code> muy grande (el LLM no llega a leer todo) o <code>max_tokens</code> mal seteado en el splitter.</li>
+  <li><strong>Cypher generado</strong>: <code>out["intermediate_steps"][0]["query"]</code>. Buena parte de los fallos son Cypher mal formado o que no respeta el schema. Anade el schema al prompt explicitamente.</li>
+  <li><strong>Numero de entidades por chunk</strong>: si la mediana es 0.2 entidades por chunk, tu extractor esta fallando casi siempre. Suele ser <code>chunk_size</code> muy grande (el LLM no llega a leer todo) o <code>max_tokens</code> mal seteado en el LLM de extraccion.</li>
   <li><strong>Duplicacion de nodos</strong>: corre <code>MATCH (e:Entity) RETURN e.id, count(*) AS n ORDER BY n DESC LIMIT 20</code>. Si el top 20 tiene cuentas arriba de 5, tu canonizacion fallo.</li>
   <li><strong>PageRank degenerado</strong>: si el nodo con mayor PageRank es una palabra comun del idioma ("Company", "Inc."), te metio ruido el LLM. Anade <code>node_properties=["description"]</code> obligatorio y filtra nodos sin descripcion valida.</li>
-  <li><strong>Latencia</strong>: las extracciones para 14.000 paginas tardan ~3 horas en <code>gpt-4o</code> con concurrencia 8. Si necesitas menos, paralela en multiples chunks pero respeta el rate limit con <code>max_retries=3, wait_exponential</code>.</li>
+  <li><strong>Latencia</strong>: las extracciones para 14.000 paginas tardan horas en <code>gpt-4o</code> con concurrencia baja (el orden de magnitud depende de tu rate limit). Si necesitas menos, paralela en multiples chunks pero respeta el rate limit con <code>max_retries=3, wait_exponential</code>.</li>
 </ol>
 <p>Loggea siempre: <code>chunk_id</code>, <code>extracted_node_count</code>, <code>extracted_rel_count</code>, <code>cypher</code>, <code>graph_hits_count</code>, <code>vec_hits_count</code>, <code>alpha</code>, <code>latency_ms</code>. Eso te permite post-mortemear cualquier caso en tres clicks.</p>
 <h2>7. Optimizaciones que mueven la aguja</h2>
 <ul>
-  <li><strong>Comunidades Leiden pre-computadas</strong>: una vez construido el grafo, corre Louvain o Leiden (Neo4j GDS tiene <code>gds.leiden.stream</code>) y genera un resumen LLM por comunidad. Guarda el resumen como propiedad <code>community_summary</code> en el nodo comunidad. Preguntas globales ("temas principales del dataset") se responden con esos resumenes sin atravesar todo el grafo. Tarda ~6 minutos para 100k entidades.</li>
-  <li><strong>Adaptive alpha</strong>: en vez de $\alpha$ fijo, aprende un pequeno clasificador (logistic regression sobre 200 ejemplos etiquetados) cuya entrada es <code>(embedding(question), embedding_top1_score)</code> y la salida es un alpha por consulta. Mejora 3-5% ASR sobre alpha fijo.</li>
-  <li><strong>Deduplicacion por embedding de superficie</strong>: para nombres que el canonizador fuzzy no atrapa (variantes tipograficas B cabello con tilde), calcula el embedding del nombre y une si $\cos(e_a, e_b) > 0.92$. Incremento de tiempo: 5%, decremento de duplicados: 30% en dominios multilingues.</li>
-  <li><strong>Vector index por tipo de nodo</strong>: no metas todos los embeddings en un solo indice; indexa por <code>label</code> (<code>Company_emb</code>, <code>Person_emb</code>). Reduce el espacio de busqueda y mejora recall por $3-5\%$ en grafos con cardinalidad desigual.</li>
+  <li><strong>Comunidades Leiden pre-computadas</strong>: una vez construido el grafo, corre Louvain o Leiden (Neo4j GDS tiene <code>gds.leiden.stream</code>) y genera un resumen LLM por comunidad. Guarda el resumen como propiedad <code>community_summary</code> en el nodo comunidad. Preguntas globales ("temas principales del dataset") se responden con esos resumenes sin atravesar todo el grafo. Orden de magnitud esperado: minutos para 100k entidades, segun el hardware.</li>
+  <li><strong>Adaptive alpha</strong>: en vez de $\alpha$ fijo, aprende un pequeno clasificador (logistic regression sobre 200 ejemplos etiquetados) cuya entrada es <code>(embedding(question), embedding_top1_score)</code> y la salida es un alpha por consulta. Se espera una ganancia de pocos puntos de ASR sobre alpha fijo; mide la tuya con el set etiquetado.</li>
+  <li><strong>Deduplicacion por embedding de superficie</strong>: para nombres que el canonizador fuzzy no atrapa (variantes tipograficas B cabello con tilde), calcula el embedding del nombre y une si $\cos(e_a, e_b) > 0.92$. El costo extra es pequeno y el recorte de duplicados es mayor en dominios multilingues (mide cuantos duplicados te quedan antes y despues).</li>
+  <li><strong>Vector index por tipo de nodo</strong>: no metas todos los embeddings en un solo indice; indexa por <code>label</code> (<code>Company_emb</code>, <code>Person_emb</code>). Reduce el espacio de busqueda y puede mejorar el recall en grafos con cardinalidad desigual (mide en tu set).</li>
   <li><strong>Cache de subgrafos</strong>: para preguntas recurrentes de una API (logs muestran que el 20% del trafico son 50 preguntas identicas reformuladas), cachea <code>graph_subgraph(entities)</code> por <code>hash(question)</code> con TTL de 1h.</li>
-  <li><strong>Batching async en extraccion</strong>: lanza <code>extract_graph</code> con <code>asyncio.gather</code> en bloques de 50 chunks. Con <code>gpt-4o</code> + concurrencia 16 pasas de 3h a 35min para los 14k paginas. No bajes de 16 sin hablar con tu proveedor de inference.</li>
+  <li><strong>Batching async en extraccion</strong>: lanza <code>extract_graph</code> con <code>asyncio.gather</code> en bloques de 50 chunks. Al duplicar la concurrencia el tiempo cae casi a la mitad mientras no choques con el rate limit; sube de a poco y habla con tu proveedor de inference antes de pasar de 16.</li>
 </ul>
 <p>Ninguna de estas optimizaciones sirve si el extractor suelta basura. La inversion correcta es primero <strong>medir y limpiar el schema</strong>, despues paralelizar.</p>
 <h2>Conclusion</h2>

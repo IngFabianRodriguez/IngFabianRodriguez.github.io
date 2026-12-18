@@ -149,15 +149,15 @@ $$n^* = \frac{C_{capex}/T_{amort} + C_{opex}}{p_{api} - p_{marg}}$$
   <li>$p_{api}$ efectivo: $\$2.50 \cdot 0.7 + \$10 \cdot 0.3 = \$4.75/\text{M}$ tokens</li>
 </ul>
 $$n^* = \frac{3168 + 3000}{4.75 \times 10^{-6} - 0.20 \times 10^{-6}} \approx \frac{6168}{4.55 \times 10^{-6}} \approx 1.36 \times 10^{9} \text{ tokens/mes}$$
-<p>O sea, 1.36 mil millones de tokens al mes. Eso es ~45M tokens al dia, lo cual un sistema RAG empresarial mediano alcanza en 3-6 meses. Si arrancaste ayer, la API te conviene. Si ya estas sobre los 500M, self-hosted ya es rentable.</p>
+<p>O sea, 1.36 mil millones de tokens al mes. Eso es ~45M tokens al dia, lo cual un sistema RAG empresarial mediano alcanza en 3-6 meses. Si arrancaste ayer, la API te conviene. Si ya estas por encima de ~1.4B, self-hosted ya es rentable con estos numeros; entre 500M y 1.4B solo lo justifican el compliance, la latencia o un opex menor al de este ejemplo.</p>
 <p>Pero ojo: el costo no es el unico constraint. Esta la capacidad de throughput, que es donde la mayoria de los analisis se quedan cortos.</p>
 <p>Memoria de KV cache para un transformer decoder con batching:</p>
-$$M_{kv} = N_{layers} \cdot N_{kv\\_heads} \cdot d_{head} \cdot 2 \cdot 2 \cdot L_{ctx} \cdot B \cdot \text{sizeof}(T)$$
+$$M_{kv} = N_{layers} \cdot N_{kv\_heads} \cdot d_{head} \cdot 2 \cdot L_{ctx} \cdot B \cdot \text{sizeof}(T)$$
 <p>Para Llama 3 70B (80 layers, 8 KV heads, 128 head dim, FP16, contexto 8192, batch 32):</p>
-$$M_{kv} = 80 \cdot 8 \cdot 128 \cdot 2 \cdot 2 \cdot 8192 \cdot 32 \cdot 2 \approx 17.2 \text{ GB}$$
-<p>Eso te deja ~63 GB para los pesos del modelo en un A100 80GB. Justito. Por eso la mayoria termina cuantizando a INT4 (pesos ~38 GB) o usando tensor parallelism en 2-4 GPUs.</p>
+$$M_{kv} = 80 \cdot 8 \cdot 128 \cdot 2 \cdot 8192 \cdot 32 \cdot 2 \approx 86 \text{ GB}$$
+<p>Solo el KV cache ya pasa los 80 GB de un A100 (el factor 2 es K y V; con batch 8 serian ~21 GB). Y todavia faltan los pesos. Por eso la mayoria termina cuantizando a INT4 (pesos ~38 GB) y repartiendo pesos y KV cache con tensor parallelism en 2-4 GPUs, o bajando batch y contexto.</p>
 <p>El throughput agregado con vLLM y continuous batching esta dado por:</p>
-$$\text{TPS}_{agg} = \sum_{i=1}^{B} \frac{L_{out,i}}{T_{prefill,i} + L_{out,i} \cdot T_{per\\_token}}$$
+$$\text{TPS}_{agg} = \sum_{i=1}^{B} \frac{L_{out,i}}{T_{prefill,i} + L_{out,i} \cdot T_{per\_token}}$$
 <p>Para 70B en A100 INT4, batching agresivo, contexto 4K: entre 1500 y 2500 tokens/segundo agregados por GPU. Multiplicas por 4 GPUs y llegas a ~8000 tok/s sostenidos. Eso es lo que tu amigo ve en su dashboard.</p>
 <h2>2. Como Self-Hosted Cambia el Diseno de Sistemas</h2>
 <p>Cuando usas API, tu sistema es un cliente HTTP tonto. Stateless, request-response, sin preocupacion por cold starts ni GPU scheduling. El diseno optimo es:</p>
@@ -180,7 +180,7 @@ $$\text{TPS}_{agg} = \sum_{i=1}^{B} \frac{L_{out,i}}{T_{prefill,i} + L_{out,i} \
 <p>El equipo pasa de ser "consumidores de API" a "operadores de infraestructura". Si no tienes ese equipo, no te metas.</p>
 <h2>3. Patrones y Anti-Patrones</h2>
 <h3>Patrones que funcionan</h3>
-<p><strong>Hybrid routing con router de dificultad.</strong> Un clasificador chico envia prompts faciles a tu modelo self-hosted y los dificilres a GPT-4o. Reportado en produccion por varias empresas: 60-70% del volumen va al modelo local, 30-40% a frontier. Ahorro del 50% en factura manteniendo 95% de la calidad.</p>
+<p><strong>Hybrid routing con router de dificultad.</strong> Un clasificador chico envia prompts faciles a tu modelo self-hosted y los dificiles a GPT-4o. Reportado en produccion por varias empresas: 60-70% del volumen va al modelo local, 30-40% a frontier. Ahorro del 50% en factura manteniendo 95% de la calidad.</p>
 <p><strong>Speculative decoding.</strong> Un modelo chico self-hosted (Llama 3 8B) propone 4-8 tokens a la vez, un modelo mas grande (API o self-hosted) los verifica en paralelo. Velocidad efectiva 2-3x sin perder calidad. Implementable con <code>vllm.spec_decode</code> o Medusa.</p>
 <p><strong>Cascada con umbral de confianza.</strong> Tu Llama 70B self-hosted responde siempre. Si <code>max_token_probability < 0.6</code> escalas a Claude 3.5 Sonnet via API. El 80% se resuelve en el primer paso.</p>
 <p><strong>Warm pool de GPU.</strong> Mantienes N GPUs calientes con el modelo precargado. Cuando el trafico sube, escalas horizontalmente en segundos. Cold start es el asesino silencioso de los sistemas self-hosted.</p>
@@ -264,10 +264,11 @@ $$\text{TPS}_{agg} = \sum_{i=1}^{B} \frac{L_{out,i}}{T_{prefill,i} + L_{out,i} \
 </tbody>
 </table>
 <p>El gap de modelos es real y subestimado. GPT-4o y Claude 3.5 Sonnet resuelven tareas que Llama 3.1 70B todavia no. Si tu caso de uso requiere razonamiento multi-hop o codigo de complejidad media-alta, vas a notar la diferencia.</p>
-<h2>5. Casos de Uso Reales</h2>
-<p><strong>Caso 1: Fintech con regulacion PCI.</strong> 800M tokens/mes, datos sensibles. Antes GPT-4 API a <span class="usd">$</span>4k/mes + dolores de cabeza legales porque datos de tarjetas tocaban servidores de terceros. Migraron a Llama 3 70B AWQ en 4x A100 con vLLM, ~<span class="usd">$</span>6k/mes con SRE parcial. Compliance cerrado, factura controlada, calidad 12% peor en benchmarks publicos pero irrelevante porque su tarea era extraccion estructurada, no generacion abierta.</p>
-<p><strong>Caso 2: Chatbot de soporte, startup en crecimiento.</strong> 5M tokens/mes al mes 1, 80M al mes 6. Empezaron con GPT-3.5-turbo a <span class="usd">$</span>50/mes, terminaron pagando <span class="usd">$</span>4k/mes con GPT-4o. Migraron a vLLM con Llama 3 8B cuantizado en 2x L40S: <span class="usd">$</span>1.8k/mes todo incluido. Latency p95 bajo de 1.4s a 380ms. Trade-off: hicieron fine-tuning mensual con tickets reales y un pipeline de evaluacion continuo (DeepEval + Llama-as-judge).</p>
-<p><strong>Caso 3: Plataforma de code review corporativo.</strong> 100M tokens/dia, mix de modelos. Self-hosted Llama 70B para revisiones basicas (<span class="usd">$</span>9k/mes infra), Claude 3.5 Sonnet API solo para diffs complejos (<span class="usd">$</span>11k/mes). Antes 100% API a <span class="usd">$</span>52k/mes. Reduccion 62% manteniendo calidad porque el caso dificil siempre va al modelo fuerte.</p>
+<h2>5. Casos de Uso (escenarios ilustrativos)</h2>
+<p>Los tres casos son escenarios ilustrativos armados con los precios y el break-even de arriba, no auditorias de empresas concretas.</p>
+<p><strong>Caso 1: Fintech con regulacion PCI.</strong> 800M tokens/mes, datos sensibles. Antes GPT-4o API a <span class="usd">$</span>4k/mes + dolores de cabeza legales porque datos de tarjetas tocaban servidores de terceros. Migraron a Llama 3 70B AWQ en 4x A100 con vLLM, ~<span class="usd">$</span>6k/mes con SRE parcial. Compliance cerrado, factura controlada, calidad 12% peor en benchmarks publicos pero irrelevante porque su tarea era extraccion estructurada, no generacion abierta.</p>
+<p><strong>Caso 2: Chatbot de soporte, startup en crecimiento.</strong> 50M tokens/mes al mes 1, 800M al mes 6. Empezaron con GPT-3.5-turbo a <span class="usd">$</span>50/mes, terminaron pagando <span class="usd">$</span>4k/mes con GPT-4o. Migraron a vLLM con Llama 3 8B cuantizado en 2x L40S: <span class="usd">$</span>1.8k/mes todo incluido. Latency p95 bajo de 1.4s a 380ms. Trade-off: hicieron fine-tuning mensual con tickets reales y un pipeline de evaluacion continuo (DeepEval + Llama-as-judge).</p>
+<p><strong>Caso 3: Plataforma de code review corporativo.</strong> ~8B tokens/mes (unos 270M al dia), mix de modelos. Self-hosted Llama 70B para revisiones basicas (<span class="usd">$</span>9k/mes infra), Claude 3.5 Sonnet API solo para diffs complejos (<span class="usd">$</span>11k/mes). Antes 100% API a <span class="usd">$</span>52k/mes. Reduccion 62% manteniendo calidad porque el caso dificil siempre va al modelo fuerte.</p>
 <h2>6. Cuando NO Usarlo (Self-Hosted)</h2>
 <p>No te metas a self-hosted si:</p>
 <ul>
@@ -325,16 +326,17 @@ be = break_even_tokens_per_month(
 )
 print(f"Break-even: {be/1e9:.2f}B tokens/mes")</code></pre>
 <pre><code class="language-python"># vllm_server.py - servidor minimo production-grade
+import uuid
 from vllm import AsyncEngineArgs, AsyncLLMEngine, SamplingParams
-from fastapi import FastAPI, Request
-from prometheus_client import Counter, Histogram, generate_latest
+from fastapi import FastAPI, Request, Response
+from prometheus_client import CONTENT_TYPE_LATEST, Histogram, generate_latest
 
 app = FastAPI()
 REQUEST_LATENCY = Histogram("llm_request_latency_seconds", "Latencia end-to-end")
 
 engine = AsyncLLMEngine.from_engine_args(
     AsyncEngineArgs(
-        model="meta-llama/Meta-Llama-3.1-70B-Instruct",
+        model="hugging-quants/Meta-Llama-3.1-70B-Instruct-AWQ-INT4",  # checkpoint ya cuantizado en AWQ
         tensor_parallel_size=4,
         quantization="awq",
         gpu_memory_utilization=0.92,
@@ -350,18 +352,20 @@ async def complete(request: Request):
     body = await request.json()
     prompt = body["prompt"]
     with REQUEST_LATENCY.time():
-        results = await engine.generate(prompt, sampling, request.headers.get("x-request-id", "anon"))
-    return {"text": results[0].outputs[0].text}
+        final = None
+        async for out in engine.generate(prompt, sampling, request.headers.get("x-request-id", str(uuid.uuid4()))):
+            final = out  # generate() es un async generator: el ultimo item trae el texto completo
+    return {"text": final.outputs[0].text}
 
 @app.get("/metrics")
 def metrics():
-    return generate_latest()</code></pre>
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)</code></pre>
 <h2>Conclusion: Decision Framework</h2>
 <p>Antes de mover (o quedarte), responde en este orden:</p>
 <ul>
   <li><strong>Volumen mensual < 50M tokens:</strong> API pura. Sin pensarlo. El break-even esta a anos de distancia.</li>
   <li><strong>Volumen 50M-500M tokens/mes + datos sensibles o compliance estricto:</strong> Evalua self-hosted con cuantizacion AWQ en 2-4 GPUs. Calcula el break-even con la formula de arriba, no con el feeling.</li>
-  <li><strong>Volumen 500M-5B tokens/mes:</strong> Self-hosted con vLLM es casi obligatorio. ROI en 3-6 meses. Invierte en ML Ops antes que en GPUs adicionales.</li>
+  <li><strong>Volumen 500M-5B tokens/mes:</strong> Self-hosted con vLLM pasa a ser casi obligatorio al cruzar tu break-even (~1.4B con los numeros de arriba; antes de eso, solo si compliance o latencia lo exigen). Invierte en ML Ops antes que en GPUs adicionales.</li>
   <li><strong>Volumen > 5B tokens/mes:</strong> Self-hosted con multiples modelos (7B/13B/70B), fine-tuning continuo, evaluacion automatizada, speculative decoding. A esta escala ya operas infraestructura, no consumes API.</li>
   <li><strong>Necesitas modelo frontier del dia (razonamiento, vision, code generation top):</strong> API. No hay open-weights que cierre ese gap todavia.</li>
 </ul>

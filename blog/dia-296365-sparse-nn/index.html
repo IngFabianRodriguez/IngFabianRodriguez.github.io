@@ -131,8 +131,8 @@ nav {
 <h3>1.1 La analogia cotidiana: el contenedor de carga maritima ISO 668</h3>
 <p>Antes de 1956, cargar un barco en el puerto de Rotterdam era una pesadilla logistica: cada mercancia llegaba en formas y tamanos distintos, los estibadores movian caja por caja, y el tiempo muerto entre barcos era brutal. Un magnate del transporte, Malcolm McLean, observo que el cuello de botella no era el barco, era la falta de un estandar.</p>
 <p>Su solucion: una caja de acero con dimensiones fijas (8 pies de ancho, 8.5 de alto, longitudes de 10, 20 o 40 pies), con esquinas reforzadas para que cualquier grua del mundo la levantara. Esa caja es el contenedor ISO 668. No importa si lo llenas en Shanghai con semiconductores o en Medellin con cafe: cualquier puerto, cualquier tren, cualquier barco del planeta sabe moverlo sin reinterpretar.</p>
-<p>WebAssembly es ese contenedor, pero para codigo. Es un formato binario estandarizado (<code>.wasm</code>), con un set de instrucciones reducido (similar a RISC-V) y un modelo de memoria lineal, que cualquier runtime — Firefox, Chrome, Safari, Node, edge devices, hasta un frigorifico inteligente — sabe ejecutar sin reinterpretar. Tu modelo ONNX, serializado desde PyTorch o TensorFlow, se compila una sola vez y ese binario corre donde sea.</p>
-<p>Lo importante: WASM no nacio pensando en ML. Existia desde 2017 para llevar C++ y Rust al navegador. Lo que cambio la ecuacion fue cuando ONNX Runtime libero su backend WebAssembly (~2020) y empezaron a aterrizar SIMD dentro del navegador. Hoy ejecutar un <code>matmul</code> de 768x768 en WASM esta entre 2x y 5x mas rapido que en JS puro, y con WebGPU encima sube otro orden de magnitud.</p>
+<p>WebAssembly es ese contenedor, pero para codigo. Es un formato binario estandarizado (<code>.wasm</code>), con un set de instrucciones compacto (una maquina de pila) y un modelo de memoria lineal, que cualquier runtime — Firefox, Chrome, Safari, Node, edge devices, hasta un frigorifico inteligente — sabe ejecutar sin reinterpretar. Tu modelo ONNX, serializado desde PyTorch o TensorFlow, se compila una sola vez y ese binario corre donde sea.</p>
+<p>Lo importante: WASM no nacio pensando en ML. Existia desde 2017 para llevar C++ y Rust al navegador. Lo que cambio la ecuacion fue cuando ONNX Runtime libero su backend WebAssembly (~2020) y empezaron a aterrizar SIMD dentro del navegador. Hoy ejecutar un <code>matmul</code> de 768x768 en WASM suele estar entre 2x y 5x mas rapido que en JS puro (orden de magnitud esperado), y con WebGPU encima puede subir otro orden de magnitud.</p>
 <h3>1.2 La matematica formal: que estamos moviendo, en bytes y en FLOPs</h3>
 <p>Un transformer encoder de tamano <code>bert-base</code> (L=12 capas, d=768, H=12 cabezas de atencion) tiene una operacion dominante por capa: la proyeccion QKV.</p>
 $$
@@ -145,13 +145,13 @@ $$
 $$
 3 \cdot 2 \cdot 128 \cdot 768^2 = 6 \cdot 128 \cdot 589824 \approx 4.53 \times 10^8 \text{ FLOPs}
 $$
-<p>Solo en la proyeccion QKV. Sumale la atencion $O(S^2 \cdot d)$ y la feed-forward $O(S \cdot d^2 \cdot 4)$, y una pasada forward por capa completa da aproximadamente $1.7 \times 10^9$ FLOPs. Para las 12 capas, esto es $\approx 2 \times 10^{10}$ FLOPs por inferencia.</p>
-<p>Ahora bien: ejecutar eso en WASM tiene un costo de memoria que importa mas que el FLOPs, porque los transformers son bandwidth-bound, no compute-bound, en inferencia con $S$ pequenos. El tensor $W \in \mathbb{R}^{d \times d}$ en FP32 pesa $768^2 \cdot 4 = 2.36$ MB. Multiplicado por todas las capas y matrices intermedias, un forward de bert-base con batch=1 y seq=128 mueve entre 250 y 400 MB de datos a memoria. Cualquier optimizacion decente empieza por ahi: cuantizar $W$ a INT8 lo reduce a ~590 KB por matriz, con un costo de precision menor al 1% en classification tasks tipicos.</p>
+<p>Solo en la proyeccion QKV. Sumale la atencion $O(S^2 \cdot d)$ y la feed-forward $O(S \cdot d^2 \cdot 4)$, y una pasada forward por capa completa da aproximadamente $1.9 \times 10^9$ FLOPs. Para las 12 capas, esto es $\approx 2.2 \times 10^{10}$ FLOPs por inferencia.</p>
+<p>Ahora bien: ejecutar eso en WASM tiene un costo de memoria que importa mas que el FLOPs, porque los transformers son bandwidth-bound, no compute-bound, en inferencia con $S$ pequenos. El tensor $W \in \mathbb{R}^{d \times d}$ en FP32 pesa $768^2 \cdot 4 = 2.36$ MB. Multiplicado por todas las capas y matrices intermedias, un forward de bert-base con batch=1 y seq=128 mueve entre 250 y 400 MB de datos a memoria. Cualquier optimizacion decente empieza por ahi: cuantizar $W$ a INT8 lo reduce a ~590 KB por matriz, con un costo de precision que suele ser pequeno en classification tasks (mide en tu tarea).</p>
 <p>Formula de cuantizacion estatica post-training:</p>
 $$
 q = \text{round}\!\left(\frac{x}{s}\right) + z, \quad \tilde{x} = (q - z) \cdot s
 $$
-<p>donde $s$ es la escala (escalar por canal) y $z$ el zero-point (entero). Eso es lo que wasm ejecuta nativamente cuando pediste <code>--quantize int8</code> al exportar desde PyTorch.</p>
+<p>donde $s$ es la escala (escalar por canal) y $z$ el zero-point (entero). Eso es lo que aplica el cuantizador al exportar el modelo; despues el runtime WASM ejecuta kernels INT8.</p>
 <h2>2. Mecanismo interno: como llega tu modelo al sandbox</h2>
 <pre><code class="language-text">+--------------+      +----------------+      +----------------+
 | PyTorch / TF | ---&gt; | ONNX exporter  | ---&gt; |  model.onnx    |
@@ -179,13 +179,13 @@ $$
 <ul>
   <li><strong>WASM EP</strong>: el unico que corre siempre, en cualquier navegador. Usa SIMD128 cuando el navegador lo soporta y SharedArrayBuffer para multihilo. Velocidad de referencia: 1x.</li>
   <li><strong>WebGL EP</strong>: reusa el pipeline grafico del navegador para simular shader kernels. 3x-8x sobre WASM puro, pero con caveat: float16 obligatorio en algunas GPUs y la precision a veces se resbala.</li>
-  <li><strong>WebGPU EP</strong>: la nueva frontera. Acceso a compute shaders reales via Dawn (Chrome) o wgpu (Firefox/Safari). Hasta 30x sobre WASM para modelos grandes. Limitacion: todavia no es estable en Safari, y el costo de subida del shader compila en runtime.</li>
+  <li><strong>WebGPU EP</strong>: la nueva frontera. Acceso a compute shaders reales via Dawn (Chrome), wgpu (Firefox) o la implementacion de WebKit (Safari). Hasta 30x sobre WASM para modelos grandes. Limitacion: no esta disponible en todos los navegadores y versiones, y los shaders se compilan en runtime.</li>
 </ul>
-<p>La eleccion NO es tuya como developer — ONNX Runtime Web negocia automaticamente segun disponibilidad, en este orden:</p>
-<pre><code class="language-javascript">const ep = ort.env.webgpu?.enabled ? 'webgpu'
-         : ort.env.webgl?.enabled   ? 'webgl'
-         : 'wasm';</code></pre>
-<p>Tu unica configuracion es decidir el orden de preferencia en <code>executionProviders</code>.</p>
+<p>Los multiplicadores son ordenes de magnitud esperados, no garantias: dependen del modelo, la GPU y el navegador.</p>
+<p>La eleccion la haces tu con la lista <code>executionProviders</code>: ONNX Runtime Web usa el primero disponible y cae al siguiente si falla:</p>
+<pre><code class="language-javascript">const session = await ort.InferenceSession.create(modelUrl, {
+  executionProviders: ['webgpu', 'webgl', 'wasm'], // el primero disponible gana
+});</code></pre>
 <h2>3. Uso directo: cuando vale la pena y cuando es un disparo al pie</h2>
 <p>Vale la pena si:</p>
 <ul>
@@ -214,13 +214,13 @@ interface SentimentResult {
 
 interface InferenceOptions {
   readonly modelId: string;
-  readonly quantized: boolean;
+  readonly dtype: 'q8' | 'fp16' | 'fp32';
   readonly device: 'wasm' | 'webgpu' | 'webgl';
 }
 
 const DEFAULT_OPTIONS: InferenceOptions = {
   modelId: 'Xenova/distilbert-base-uncased-finetuned-sst-2-english',
-  quantized: true,
+  dtype: 'q8',
   device: 'wasm',
 };
 
@@ -267,7 +267,7 @@ async function loadSession(modelUrl: string): Promise&lt;ort.InferenceSession&gt
   async evict(modelUrl: string): Promise&lt;void&gt; {
     const session = await this.sessions.get(modelUrl);
     if (session) {
-      session.release();
+      await session.release();
       this.sessions.delete(modelUrl);
     }
   }
@@ -279,13 +279,13 @@ async function loadSession(modelUrl: string): Promise&lt;ort.InferenceSession&gt
 const classifier = await pipeline(
   'sentiment-analysis',
   'Xenova/distilbert-base-uncased-finetuned-sst-2-english',
-  { quantized: true }
+  { dtype: 'q8' }
 );
 
 const result = await classifier('este articulo me salvo tres dias de debugging');
 console.log(result);
 // [{ label: 'POSITIVE', score: 0.9987 }]</code></pre>
-<p>Lo que esta pasando por debajo: <code>transformers.js</code> descarga el modelo del Hugging Face Hub (~67 MB cuantizado), compila su grafo ONNX, carga el tokenizer BPE, y cachea ambos en IndexedDB via Cache API. Segunda invocacion en el mismo dispositivo: <50 ms de latencia inicial.</p>
+<p>Lo que esta pasando por debajo: <code>transformers.js</code> descarga el modelo del Hugging Face Hub (~67 MB cuantizado), compila su grafo ONNX, carga el tokenizer BPE, y los cachea con la Cache API del navegador. Segunda invocacion en el mismo dispositivo: sin descarga, solo queda compilar el grafo.</p>
 <h3>Ejemplo 2: pipeline custom con ONNX Runtime Web directo</h3>
 <pre><code class="language-typescript">import * as ort from 'onnxruntime-web';
 
@@ -326,7 +326,7 @@ async function classifyText(text: string): Promise&lt;readonly number[]&gt; {
 <h2>6. Debugging: cuando el navegador se niega a cooperar</h2>
 <p>Los seis errores que he visto, todos en produccion:</p>
 <ol>
-  <li><strong><code>SharedArrayBuffer is not defined</code></strong>: tu pagina no esta cross-origin isolated. Necesitas enviar los headers <code>COOP: same-origin</code> y <code>COEP: require-corp</code>, o los threads no funcionan y caes a single-threaded WASM.</li>
+  <li><strong><code>SharedArrayBuffer is not defined</code></strong>: tu pagina no esta cross-origin isolated. Necesitas enviar los headers <code>Cross-Origin-Opener-Policy: same-origin</code> y <code>Cross-Origin-Embedder-Policy: require-corp</code>, o los threads no funcionan y caes a single-threaded WASM.</li>
 </ol>
 <ol>
   <li><strong><code>module is not a WebAssembly module</code></strong>: dist mal servido. El archivo <code>.wasm</code> necesita <code>Content-Type: application/wasm</code>. Sirve desde un CDN que respete eso o configura nginx a mano.</li>
@@ -350,9 +350,13 @@ async function classifyText(text: string): Promise&lt;readonly number[]&gt; {
 <pre><code class="language-bash">optimum-cli export onnx \
   --task text-classification \
   --model mi-modelo \
-  --quantize int8 \
-  ./out</code></pre>
-<p>Baja 3-4x tamano y 1.5-2x latencia en WASM.</p>
+  ./out
+
+optimum-cli onnxruntime quantize \
+  --onnx_model ./out \
+  --avx2 \
+  -o ./out-int8</code></pre>
+<p>Baja el tamano unas 4x y suele bajar la latencia en WASM (mide cuanto en tu modelo).</p>
 <ul>
   <li><strong>Recorta <code>seq_len</code></strong>. La mayoria de clasificadores toleran <code>seq_len=64</code> sin degradacion medible. Si tu dataset promedio son titulos, evalua en 32.</li>
   <li><strong>Pre-carga en <code>requestIdleCallback</code></strong>. No bloquees el primer input del usuario con la descarga del modelo.</li>
@@ -362,8 +366,8 @@ async function classifyText(text: string): Promise&lt;readonly number[]&gt; {
 });</code></pre>
 <ul>
   <li><strong>WebGPU cuando este disponible</strong>. Mide con A/B; a veces WebGL gana en modelos chicos por el costo de compilacion del shader.</li>
-  <li><strong>Cachea el binario WASM del runtime</strong>. El runtime pesa 1.2 MB gzipped; sirve <code>Cache-Control: public, max-age=31536000, immutable</code> porque el hash ya esta en el nombre del archivo.</li>
-  <li><strong>Usa <code>enableCpuMemArena</code> y <code>enableMemPattern</code></strong>. Estos dos flags preasignan memoria siguiendo los patrones del modelo; bajan fragmentacion en sesiones largas en un 40% medible.</li>
+  <li><strong>Cachea el binario WASM del runtime</strong>. El runtime WASM pesa varios MB; sirve <code>Cache-Control: public, max-age=31536000, immutable</code> porque la version ya esta en la URL.</li>
+  <li><strong>Usa <code>enableCpuMemArena</code> y <code>enableMemPattern</code></strong>. Estos dos flags preasignan memoria siguiendo los patrones del modelo; bajan fragmentacion en sesiones largas (mide cuanto en tu caso).</li>
 </ul>
 <h2>Conclusion</h2>
 <p>Mover inferencia al navegador dejo de ser una curiosidad y se volvio una decision tecnica rentable. ONNX Runtime Web + transformers.js te dan 80% del camino recorrido, pero el 20% restante — entender cuanto cuesta cada FLOP, cuanto pesa cada tensor, donde falla cada execution provider — se gana quemandose en produccion.</p>

@@ -128,17 +128,17 @@ nav {
 <p>Si te quedaste en "RAG sobre la conversacion", este articulo es para vos. Vamos a desmontar los tres niveles (core, archival, recall), el costo real por decision de recall y donde cada framework sirve y donde sobra.</p>
 <h2>1. Anatomia de la memoria en un LLM</h2>
 <h3>1.1 La analogia cotidiana: el operador de XM en turno nocturno</h3>
-<p>Pensalo asi. El operador de energia en Bogota durante la madrugada tiene tres frentes.</p>
+<p>Pensalo asi. El operador del sistema electrico en Medellin durante la madrugada tiene tres frentes.</p>
 <p>Primero, el "escritorio activo": la pantalla SCADA con las alarmas en vivo, el navegador con el incidente abierto y dos o tres ventanas con datos que esta cruzando mentalmente. Eso es el contexto del LLM (working memory). Cambia rapido, tiene capacidad limitada y, si se llena, se cae al piso.</p>
 <p>Segundo, el "cuaderno de turno": ahi apunta a mano decisiones, numeros telefonicos, hipotesis pendientes. Es almacenamiento estructurado, persistente pero limitado en tamano (memoria core o "main memory" en el modelo de MemGPT).</p>
 <p>Tercero, el "archivo historico": anos de eventos en el data warehouse de XM, indexado por subestacion, fecha y tipo de falla. Recupera info bajo demanda, pero cada consulta cuesta tiempo (memoria archival y de recall).</p>
-<p>Cuando el operador termina el turno, hace una "consolidacion": lee su cuaderno, lo reescribe dejando solo lo importante, lo cruza con el archivo y se lo entrega al companero como resumen. Eso -- literalmente -- es lo que MemGPT original llamaba <code>memory_compaction()</code> y la razon por la que el contexto del agente no crece de forma lineal y sin control.</p>
+<p>Cuando el operador termina el turno, hace una "consolidacion": lee su cuaderno, lo reescribe dejando solo lo importante, lo cruza con el archivo y se lo entrega al companero como resumen. Eso es, en esencia, lo que MemGPT resuelve con su aviso de "memory pressure" y el resumen recursivo del historial: la razon por la que el contexto del agente no crece de forma lineal y sin control.</p>
 <h3>1.2 Modelo formal</h3>
 <p>Asumimos tres niveles de almacenamiento con costo y capacidad medibles:</p>
 <ul>
   <li>Working memory $W$: capacidad fija $C_W$ tokens, acceso $O(1)$ por inferencia.</li>
-  <li>Core memory $M_c$: capacidad $C_c \gg C_W$, persistente, modificable por el agente via tool calls.</li>
-  <li>Archival memory $M_a$: capacidad $C_a \to \infty$, persistente, modificable solo por el host.</li>
+  <li>Core memory $M_c$: capacidad $C_c &lt; C_W$ (son pocos bloques pequenos que viven dentro del contexto), persistente, modificable por el agente via tool calls.</li>
+  <li>Archival memory $M_a$: capacidad $C_a \to \infty$, persistente, fuera del contexto; el agente escribe con <code>archival_memory_insert</code> y lee por retrieval.</li>
 </ul>
 <p>El costo por turno $t$ del agente se descompone como:</p>
 $$ L_{t} = \alpha \cdot |W_{t}| + \beta \cdot \mathbb{1}_{\text{recall}} \cdot k + \gamma \cdot \mathbb{1}_{\text{evict}} \cdot \ell + \delta \cdot |S_{t}| $$
@@ -155,8 +155,8 @@ $$ \min_{p} \sum_{t=1}^{T} L_t \quad \text{s.t.} \quad R_{T} \geq R_{\min} $$
 <h2>2. Mecanismo interno: como Letta y mem0 distribuyen los bits</h2>
 <p><code>Letta</code> (fork open-source de MemGPT, mantenido por buena parte del equipo original) implementa el modelo jerarquico con tres primitivas:</p>
 <ol>
-  <li><code>core_memory_replace(block, value)</code>: reescribe un bloque de core memory (<code>persona</code>, <code>user</code>, contexto) via una tool call.</li>
-  <li><code>archival_memory_insert(text)</code>: empuja informacion de largo plazo a un store vectorial.</li>
+  <li><code>core_memory_replace(label, old_content, new_content)</code>: reescribe un fragmento de un bloque de core memory (<code>persona</code>, <code>human</code>, contexto) via una tool call.</li>
+  <li><code>archival_memory_insert(content)</code>: empuja informacion de largo plazo a un store vectorial.</li>
   <li><code>conversation_search(query)</code>: recupera $k$ resultados del historial completo.</li>
 </ol>
 <p>El truco -- y aqui es donde mucho junior se confunde -- es que el LLM decide cuando invocar cada tool. Esto significa que tu politica de eviction y consolidacion es codigo + prompt, no solo codigo. Si el system prompt no le dice explicitamente al modelo "despues de cada 5 turnos reescribe <code>core_memory.user_profile</code> con la informacion util", el agente no lo hara. A eso me refiero con "memoria no es magia".</p>
@@ -178,7 +178,7 @@ $$ \min_{p} \sum_{t=1}^{T} L_t \quad \text{s.t.} \quad R_{T} \geq R_{\min} $$
   <li>Multi-usuario con hechos atomicos simples -- <code>mem0</code> gana en costo y simplicidad. Ejemplo: "el usuario odia los audios", "el usuario prefiere espanol", "el usuario vive en Bogota".</li>
   <li>Agentes que llaman tools y modifican su propio estado -- sin duda <code>Letta</code>. <code>mem0</code> no expone tools al modelo.</li>
 </ol>
-<p>Si todavia estas en "le concateno todo el historial al prompt", eso es el antipatron. Lo se porque he migrado tres sistemas asi a jerarquia y el ahorro de costo llega al 70% sin perdida medible de recall.</p>
+<p>Si todavia estas en "le concateno todo el historial al prompt", eso es el antipatron. Lo se porque he migrado tres sistemas asi a jerarquia y el ahorro de costo puede ser enorme (orden de magnitud esperado: hasta ~70% segun el caso) siempre que midas el recall contra un golden set.</p>
 <h2>4. Implementacion production-ready</h2>
 <h3>4.1 Tipos de memoria (los tres reales)</h3>
 <table>
@@ -201,7 +201,7 @@ $$ \min_{p} \sum_{t=1}^{T} L_t \quad \text{s.t.} \quad R_{T} \geq R_{\min} $$
 </tr>
 <tr>
   <td>Core $M_c$</td>
-  <td>$C_c$ bloques (~5-10)</td>
+  <td>$C_c &lt; C_W$ (~5-10 bloques pequenos, dentro del contexto)</td>
   <td>Persistente</td>
   <td>Tool calls</td>
   <td><code>user_profile</code>, <code>current_task</code></td>
@@ -266,26 +266,25 @@ def on_turn_complete(agent_id: str, turn_index: int) -&gt; None:
         )</code></pre>
 <h3>5.2 <code>mem0</code> con Qdrant como backing store</h3>
 <pre><code class="language-python">from mem0 import Memory
-from qdrant_client import QdrantClient
 
-qdrant = QdrantClient(url="http://localhost:6333")
-
-m = Memory(
-    vector_store="qdrant",
-    config={
-        "collection": "user_facts",
-        "embedding_model": "text-embedding-3-small",
-        "top_k": 5,
-        "dedup_threshold": 0.85,
+config = {
+    "vector_store": {
+        "provider": "qdrant",
+        "config": {"host": "localhost", "port": 6333, "collection_name": "user_facts"},
     },
-)
+    "embedder": {
+        "provider": "openai",
+        "config": {"model": "text-embedding-3-small"},
+    },
+}
+m = Memory.from_config(config)
 
 m.add(
     messages=[{"role": "user", "content": "Odio que me manden audios en WhatsApp."}],
     user_id="usr_42",
 )
 
-result = m.search(query="como quiere que le escriba?", user_id="usr_42")
+result = m.search(query="como quiere que le escriba?", user_id="usr_42", limit=5)
 for fact in result["results"][:3]:
     print(fact["memory"], fact["score"])</code></pre>
 <h3>5.3 Politica de eviction propia para contexto sin framework</h3>
@@ -305,6 +304,7 @@ for fact in result["results"][:3]:
         half = len(self.turns) // 2
         block = self.turns[:half]
         self.summary += "\n" + " | ".join(t["content"][:80] for t in block)
+        self.summary = self.summary[-1500:]  # acota el resumen o el presupuesto nunca alcanza
         self.turns = self.turns[half:]
 
     def render(self) -&gt; str:
@@ -313,21 +313,21 @@ for fact in result["results"][:3]:
 
     def estimated_tokens(self) -&gt; int:
         return len(self.render()) // 4  # swap por tiktoken real en prod</code></pre>
-<p>No es MemGPT, pero respeta el presupuesto y evita el desplome silencioso del contexto cuando tu framework no llega a tiempo.</p>
+<p>Es una version cruda (en produccion, un LLM chico resume el bloque en vez de truncarlo). No es MemGPT, pero respeta el presupuesto y evita el desplome silencioso del contexto cuando tu framework no llega a tiempo.</p>
 <h2>6. Debugging: cuando el agente olvida cosas raras</h2>
 <p>Sintomas clasicos que he atendido en produccion:</p>
 <ul>
   <li>"No, yo nunca dije eso" pero si lo dijo hace 8 turnos. Probable causa: tu <code>Buffer(last_n)</code> esta muy corto o tu eviction borra contexto util antes de consolidar. Solucion: baja el umbral de compaction de 0.85 a 0.70.</li>
-  <li>"Recuerda" cosas que nunca pasaron. Tu retrieval Top-K esta demasiado permisivo, o <code>dedup_threshold</code> esta muy bajo. Sube el umbral a 0.9 o activa MMR.</li>
+  <li>"Recuerda" cosas que nunca pasaron. Tu retrieval Top-K esta demasiado permisivo (<code>limit</code> alto, sin score minimo). Baja el <code>limit</code>, filtra por score minimo o activa MMR.</li>
   <li>Latencia salta de 1s a 12s. El retrieval esta pegando al vector store sin cache, o el <code>k</code> se descontrolo. Limita <code>k</code> a 8 y agrega cache por <code>user_id</code>.</li>
   <li>El agente deja de lado un tema que tu prompt le exigia. Core memory fue sobreescrito por una compaction no intencional. Logs, logs, logs.</li>
 </ul>
 <p>Para diagnosticar bien, instrumenta <code>memory_op</code> como evento y guarda <code>{op, tokens_before, tokens_after, recall_score}</code> en cada turno. Sin eso, adivinar.</p>
 <h2>7. Optimizaciones que mueven la aguja</h2>
-<p>Tres que probe en sistemas reales y midieron contra golden set:</p>
+<p>Tres que probe en sistemas reales (las cifras son ordenes de magnitud esperados; mide las tuyas contra un golden set):</p>
 <ol>
-  <li><strong>Adaptive k</strong>: empieza con $k=3$, sube a $k=8$ solo si la query del usuario es larga (>40 tokens) o si el score del Top-1 cae bajo 0.6. Ahorra ~30% del costo de retrieval sin perder recall medible.</li>
-  <li><strong>Prefilter en archival</strong>: un clasificador chico (incluso un <code>LogisticRegression</code> sobre embeddings baratos) determina si la query amerita retrieval antes de pegarle al vector store. Corta el 40% de las llamadas innecesarias.</li>
+  <li><strong>Adaptive k</strong>: empieza con $k=3$, sube a $k=8$ solo si la query del usuario es larga (>40 tokens) o si el score del Top-1 cae bajo 0.6. Se espera un ahorro de decenas de puntos porcentuales del costo de retrieval (orden de magnitud: ~30%) sin perder recall; verificalo.</li>
+  <li><strong>Prefilter en archival</strong>: un clasificador chico (incluso un <code>LogisticRegression</code> sobre embeddings baratos) determina si la query amerita retrieval antes de pegarle al vector store. Corta una fraccion grande de las llamadas innecesarias (orden de magnitud esperado: ~40%, segun tu trafico).</li>
   <li><strong>Compaction asincrona</strong>: la compaction corre en un job paralelo, no bloquea el turno del usuario. Se dispara cuando $\Delta t > 5\text{ min}$ o el working set excede $0.85 \cdot C_W$. Reduce P95 de latencia en turnos largos sin tocar el modelo.</li>
 </ol>
 <p>Y un consejo que pocos frameworks te dan: mide el <code>recall@k</code> con un golden set anotado a mano (200 ejemplos minimo). No hay otra verdad. Si no mides, estas afinando parametros a ciegas y celebrando wins que no son wins.</p>

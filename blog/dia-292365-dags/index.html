@@ -143,7 +143,7 @@ $$ L = \lambda \cdot W $$
 </ul>
 <p>La condicion de estabilidad del sistema es:</p>
 $$ \lambda_{\text{llm}} \leq \lambda_{\text{cliente}} + \frac{B}{W_{\text{burst}}} $$
-<p>Si $\lambda_{\text{llm}} > \lambda_{\text{cliente}}$ de forma sostenida, el buffer crece sin importar su tamano. Sin backpressure, esto significa OOM en minutos. La unica salvaguarda es una de tres cosas: (a) reducir la tasa del productor, (b) aumentar la tasa del consumidor, o (c) tirar trabajo. <code>asyncio.Queue</code> implementa (a) bloqueando al productor cuando el buffer llega a <code>maxsize</code>. Esa senal se propaga aguas arriba: cuando el productor se bloquea en <code>await queue.put()</code>, deja de leer del socket, el socket del provider se llena, y el provider deja de computar. Cadena causal completa de un solo <code>await</code>.</p>
+<p>Si $\lambda_{\text{llm}} > \lambda_{\text{cliente}}$ de forma sostenida, el buffer crece sin importar su tamano. Sin backpressure, esto significa OOM en minutos. La unica salvaguarda es una de tres cosas: (a) reducir la tasa del productor, (b) aumentar la tasa del consumidor, o (c) tirar trabajo. <code>asyncio.Queue</code> implementa (a) bloqueando al productor cuando el buffer llega a <code>maxsize</code>. Esa senal se propaga aguas arriba: cuando el productor se bloquea en <code>await queue.put()</code>, deja de leer del socket, el socket del provider se llena y el provider no puede enviar mas (segun su implementacion, frena la generacion o corta la conexion por timeout). Cadena causal completa de un solo <code>await</code>.</p>
 <p>El umbral tipico para activar la senal de backpressure en sistemas reactivos esta entre:</p>
 $$ \alpha \in [0.7, 0.9] \quad \text{con} \quad q_{\text{size}} \geq \alpha \cdot B $$
 <p>Esto deja margen entre la senal y el bloqueo total, evitando ping-pong cerca del limite.</p>
@@ -239,7 +239,7 @@ class StreamEvent:
     @classmethod
     def error(cls, message: str, seq: int) -&gt; "StreamEvent":
         return cls(type="error", payload={"message": message}, seq=seq)</code></pre>
-<p><code>__slots__</code> + <code>frozen=True</code> reduce el footprint por evento. Importante cuando $B \cdot |\text{evento}|$ mide memoria en MB. Para una cola de 64 tokens con payloads de ~200B JSON, ahorras ~30% de RAM vs un dataclass normal. Multiplicado por N instancias concurrentes en el mismo proceso, la diferencia duele.</p>
+<p><code>__slots__</code> + <code>frozen=True</code> reduce el footprint por evento. Importante cuando $B \cdot |\text{evento}|$ mide memoria en MB. Para una cola de 64 tokens con payloads de ~200B JSON, ahorras una fraccion apreciable de RAM vs un dataclass normal (mide con <code>tracemalloc</code>). Multiplicado por N instancias concurrentes en el mismo proceso, la diferencia duele.</p>
 <h3>4.2 Motor: la cola acotada y el protocolo productor/consumidor</h3>
 <pre><code class="language-python">import asyncio
 import contextlib
@@ -270,22 +270,14 @@ class BoundedStream:
         try:
             yield b": connected\n\n"
             while True:
-                get_task = asyncio.create_task(
-                    self._queue.get(), name="queue-get"
-                )
-                heartbeat_task = asyncio.create_task(
-                    asyncio.sleep(self._heartbeat_s), name="heartbeat"
-                )
-                done, _ = await asyncio.wait(
-                    {get_task, heartbeat_task},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-
-                if heartbeat_task in done and not get_task.done():
+                try:
+                    # wait_for cancela el get() si vence el heartbeat, sin perder eventos
+                    event = await asyncio.wait_for(
+                        self._queue.get(), timeout=self._heartbeat_s
+                    )
+                except asyncio.TimeoutError:
                     yield b": ping\n\n"
                     continue
-
-                event = get_task.result()
                 self._queue.task_done()
 
                 if event.type == "done":
@@ -297,7 +289,7 @@ class BoundedStream:
             producer_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await producer_task</code></pre>
-<p>Pilas con esto: el truco del <code>asyncio.wait</code> con dos tasks (get y heartbeat) es lo que te da SSE "vivo" sin quemar CPU con un sleep loop y sin matar conexiones idle por timeouts de proxies. Siempre que un cliente cierre, el <code>finally</code> cancela al productor; siempre que el productor termine, el <code>yield</code> final del <code>done</code> cierra el stream limpiamente. Dos caminos al mismo cleanup, sin leaks.</p>
+<p>Pilas con esto: el truco del <code>asyncio.wait_for</code> con el heartbeat como timeout es lo que te da SSE "vivo" sin quemar CPU con un sleep loop y sin matar conexiones idle por timeouts de proxies. (Evita crear una task de <code>get()</code> por iteracion: si no la cancelas, quedan getters huerfanos que se llevan eventos.) Siempre que un cliente cierre, el <code>finally</code> cancela al productor; siempre que el productor termine, el <code>yield</code> final del <code>done</code> cierra el stream limpiamente. Dos caminos al mismo cleanup, sin leaks.</p>
 <h3>4.3 Utilidades: producer real con httpx y cancelacion limpia</h3>
 <pre><code class="language-python">from typing import Any
 import httpx
@@ -323,12 +315,11 @@ async def llm_producer(
                     evt = _parse_sse_line(line, next_seq())
                     if evt is not None:
                         await queue.put(evt)  # AQUI vive el backpressure real
-        except asyncio.CancelledError:
-            raise  # propaga cancelacion limpia
         except httpx.HTTPError as e:
             await queue.put(StreamEvent.error(f"upstream: {e!s}", next_seq()))
-        finally:
-            await queue.put(StreamEvent.done(next_seq()))
+        # Sin finally: si nos cancelan con la cola llena, un put() aqui colgaria
+        # la cancelacion (y el finally de BoundedStream.run esperaria para siempre).
+        await queue.put(StreamEvent.done(next_seq()))
 
 
 def _parse_sse_line(line: str, seq: int) -&gt; StreamEvent | None:
@@ -388,20 +379,20 @@ async def chat(req: ChatRequest) -&gt; StreamingResponse:
         },
     )</code></pre>
 <h2>5. Ejemplos: caso real, no toy</h2>
-<p>Caso: un cliente movil en 3G con 800 tokens de contexto que crece a 4000. Sin backpressure, eso son ~16KB por token serializado promedio -> ~1GB acumulado si la cola crece a 64000 eventos durante un minuto de pausa. Con <code>buffer_size=64</code> y payload promedio 200B: ~13KB maximo en memoria, acotado por las leyes de la cola y nada mas.</p>
+<p>Caso: un cliente movil en 3G que se queda sin drenar durante un minuto. Sin backpressure, a ~80 tokens/s y ~200B por evento son ~5.000 eventos (~1MB) por conexion; con 1.000 conexiones concurrentes asi, ~1GB acumulado. Con <code>buffer_size=64</code> y payload promedio 200B: ~13KB maximo en memoria, acotado por las leyes de la cola y nada mas.</p>
 <p>Trace de un happy path operacional:</p>
 <ol>
   <li>Cliente conecta, recibe <code>: connected\n\n</code>. Productor arranca.</li>
   <li>LLM emite <code>data: {...token1...}\n\n</code> cada ~12ms.</li>
   <li>Productor: <code>await queue.put(evt)</code>. Consumidor vacia cada 15ms. Cola oscila en 1-3 elementos.</li>
-  <li>Cliente se vuelve lento (300ms por procesar UI, pasa a 4G congestionada): cola crece a 20, luego 40, luego se acerca a 64. Productor se bloquea en <code>put</code>. httpx para de pedirle chunks al provider. Provider deja de facturar computo.</li>
+  <li>Cliente se vuelve lento (300ms por procesar UI, pasa a 4G congestionada): cola crece a 20, luego 40, luego se acerca a 64. Productor se bloquea en <code>put</code>. httpx para de pedirle chunks al provider. El provider no puede enviar mas (y puede frenar su generacion).</li>
   <li>Cliente acelera: cola drena en decenas de ms. Productor desbloquea. Stream continua sin un solo byte perdido en el cliente.</li>
 </ol>
 <p>Si el cliente cierra a mitad de respuesta, el <code>generator</code> retorna, el <code>finally</code> corre, <code>producer_task.cancel()</code> mata al task de httpx, y el <code>async with</code> cierra el socket. Cero facturacion residual.</p>
 <h2>6. Debugging: cuando el stream se atasca</h2>
 <p><strong>Sintoma</strong>: cliente reporta "conexion se cierra despues del primer token".</p>
 <ul>
-  <li><strong>Causa 1 - Nginx buffering</strong>: <code>$</code> proxy_buffering off; <code>$</code> en el <code>location</code> correspondiente. Si no, anade <code>X-Accel-Buffering: no</code> en la respuesta (ya lo pusimos arriba). Olvidas esto y Nginx te buffereara toda la respuesta antes de enviarla - nunca llega a ser stream.</li>
+  <li><strong>Causa 1 - Nginx buffering</strong>: <code>proxy_buffering off;</code> en el <code>location</code> correspondiente. Si no, anade <code>X-Accel-Buffering: no</code> en la respuesta (ya lo pusimos arriba). Olvidas esto y Nginx te buffereara toda la respuesta antes de enviarla - nunca llega a ser stream.</li>
 </ul>
 <ul>
   <li><strong>Causa 2 - Heartbeat no enviado</strong>: proxies intermedios (Cloudflare, AWS ALB, GCP Load Balancer) matan conexiones idle a los 60-120s. Si tu <code>heartbeat_s</code> es mayor, aparecen cierres fantasmas. Bajalo a 15s si desconfias del proxy.</li>
@@ -425,7 +416,7 @@ async def chat(req: ChatRequest) -&gt; StreamingResponse:
 <p><strong>1. Tamanos asimetricos por peso, no por evento</strong>. No todos los tokens pesan igual. Un chunk de <code>tool_call</code> con JSON de 4KB satura la cola distinto a un caracter de 1 byte. Considera un contador de bytes ademas de la cola, o usa pesos por evento. Un <code>Queue</code> simple no lo soporta nativamente; toca envolverlo con un <code>Semaphore(max_bytes)</code> o dos colas coordinadas.</p>
 <p><strong>2. Pre-buffering intencional para el TTFT</strong>. Para los primeros N tokens, quieres amortiguarlos para que el cliente vea "respuesta arrancando" aunque el TTFT del provider sea alto. Esto es un productor que prefiere <code>maxsize=128</code> durante la fase cold-start y baja a <code>maxsize=32</code> despues del primer chunk. No hay primitiva built-in en asyncio; implementalo con un <code>asyncio.Semaphore</code> que se libere despues del primer ack del cliente.</p>
 <p><strong>3. Cancelacion por timeout duro</strong>. Si el LLM tarda >60s en TTFT, no esperes infinito. Un <code>asyncio.wait_for(producer_task, timeout=X)</code> + <code>producer_task.cancel()</code> cierra la conexion con un <code>StreamEvent.error</code> claro al cliente. No degrades silenciosamente; dile al cliente "no respondi" y dejalo decidir.</p>
-<p><strong>4. Connection coalescing</strong>. Si tu endpoint recibe multiples requests al mismo modelo/prompt en una ventana de 500ms, considera multiplexar en una sola conexion upstream. Esto reduce facturacion de los "minimum billing increments" del provider (muchos cobran 100ms minimos por peticion). No abuses: la deduplicacion por prompt exacto rara vez vale la pena en produccion real.</p>
+<p><strong>4. Connection coalescing</strong>. Si tu endpoint recibe multiples requests al mismo modelo/prompt en una ventana de 500ms, considera multiplexar en una sola conexion upstream. Esto reduce llamadas upstream y la presion sobre los rate limits del provider. No abuses: la deduplicacion por prompt exacto rara vez vale la pena en produccion real.</p>
 <p><strong>5. Observabilidad obligatoria</strong>. Loguea en cada peticion: <code>buffer_size</code>, <code>current_qsize</code>, <code>ttft_ms</code>, <code>total_tokens</code>, <code>duration_ms</code>, <code>cancelled</code>. Sin estos cinco numeros por request, cualquier optimizacion que hagas despues es apuesta ciega. Si puedes meter un histograma de <code>qsize</code> cada 100ms durante el stream, mejor.</p>
 <h2>Conclusion</h2>
 <p>El streaming LLM sin backpressure es unica y exclusivamente una decision de quien escribe el codigo. El LLM provider no te va a proteger, asyncio no te va a proteger, FastAPI no te va a proteger. Lo que te protege es entender Little's Law, ponerle un techo a la cola, y conectar el ciclo de vida del productor con el del consumidor.</p>

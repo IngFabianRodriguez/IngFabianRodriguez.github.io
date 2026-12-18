@@ -134,7 +134,7 @@ nav {
 <p>Definamos los terminos sin poesia:</p>
 <p><strong>Reproducibilidad</strong>: dado un seed $s$, un input $x$ y un hardware $h$, existe una funcion $f$ tal que $f(s, x, h) = y$ produce el mismo $y$ en ejecuciones consecutivas.</p>
 <p><strong>Determinismo</strong>: $f$ no depende de $h$. Es decir, $f(s, x, h_1) = f(s, x, h_2)$ para todo par de hardwares.</p>
-<p>El 99% de los equipos asume que con <code>temperature=0</code> y <code>seed=42</code> ya estan en el caso determinista. Grave error.</p>
+<p>La mayoria de los equipos asume que con <code>temperature=0</code> y <code>seed=42</code> ya estan en el caso determinista. Grave error.</p>
 <p>El muestreo autoregresivo de un LLM, cuando la temperatura $T > 0$, computa:</p>
 $$P(t_i | t_{&lt;i}) = \frac{\exp(z_i / T)}{\sum_{j=1}^{V} \exp(z_j / T)}$$
 <p>donde $z_i$ es el logit del token $i$ y $V$ es el tamano del vocabulario. La suma del denominador es una reduccion sobre $V$ elementos, que en GPU se hace con un patron tree-reduction. Ese patron depende de:</p>
@@ -184,17 +184,17 @@ $$|\hat{y} - y| \leq (n - 1) \cdot \epsilon_{mach} \cdot \sum_{i=1}^{n} |x_i|$$
 <ol>
   <li><strong>Algoritmo de reduccion</strong>: una suma de $N$ elementos puede hacerse en $\log_2(N)$ pasos con arbol binario, pero la forma del arbol cambia segun el numero de threads activos y como el scheduler los agrupa.</li>
   <li><strong>Algoritmo de matmul</strong>: cuBLAS escoge entre multiples kernels segun el tamano de la matriz. A100, H100 y RTX 4090 tienen setpoints de cuBLAS diferentes. La misma operacion en hardware distinto usa codigo distinto.</li>
-  <li><strong>TF32 vs FP32</strong>: en Ampere en adelante, el matmul por defecto usa TF32 (truncando la mantisa a 10 bits), y eso cambia el resultado numerico de cada llamada. TF32 fue introducido como aceleracion, no como precision estable.</li>
+  <li><strong>TF32 vs FP32</strong>: en Ampere en adelante TF32 esta disponible (mantisa de 10 bits) y cambia el resultado numerico de cada llamada. En PyTorch el matmul lo trae apagado por defecto desde la 1.12, pero cuDNN lo permite por defecto y muchos stacks de serving lo activan. TF32 fue introducido como aceleracion, no como precision estable.</li>
   <li><strong>Batch size</strong>: cambia la ocupacion de los SMs, cambia el algoritmo de reduccion elegido por cuBLAS/cuDNN. Un batch de 1 vs un batch de 32 puede terminar en kernels completamente diferentes.</li>
 </ol>
 <p>Hagale pues, ya con esto claro, vamos a lo que el vendor te cuenta vs la realidad en produccion.</p>
 <h2>3. Uso directo: lo que el vendor te dice vs la realidad</h2>
 <p>El contrato implicito de <code>model.generate()</code> de HuggingFace es: pasame <code>do_sample=False</code> con un <code>seed</code> fijo y obtengo el mismo output. En la practica, ese contrato se cumple <strong>dentro del mismo proceso, mismo hardware, misma version de CUDA, mismo batch size, mismo modo de atencion</strong>. Cambia una sola variable y se rompe.</p>
 <p>vLLM expone <code>seed</code> como parametro de la peticion HTTP y su documentacion dice "resultados reproducibles para el mismo seed". Lo que no te dice es que vLLM sirve multiples requests concurrentes en el mismo batch dinamico, y el batch size efectivo cambia la reduccion. Si tu endpoint sirve 1 request a la vez, la reduccion se hace en un chunk serializado; si el burst sube a 32 requests concurrentes, la reduccion se vectoriza de forma diferente y los logits finales divergen.</p>
-<p>OpenAI API: nunca prometen determinismo. Si haces el mismo prompt dos veces, puedes (y sueles) obtener respuestas diferentes, incluso con <code>temperature=0</code>. Su lanzamiento de "structured outputs" y el parametro <code>seed</code> en 2024 solo prometen reproducibilidad "best effort" sin garantia cross-deployment.</p>
+<p>OpenAI API: nunca prometen determinismo. Si haces el mismo prompt dos veces, puedes (y sueles) obtener respuestas diferentes, incluso con <code>temperature=0</code>. El parametro <code>seed</code> (que introdujeron a finales de 2023, junto con <code>system_fingerprint</code>) solo promete reproducibilidad "best effort" sin garantia cross-deployment.</p>
 <p>Las tres reglas que aplican en produccion, las quieras o no:</p>
 <ol>
-  <li><strong>El seed solo funciona dentro del mismo proceso</strong>. Si reinicias el servidor, el estado interno del RNG de CUDA se resetea aunque tu seed sea identico, y la secuencia de numeros pseudoaleatorios consumidos durante el warm-up del allocator puede ser distinta.</li>
+  <li><strong>El seed fija el RNG, no la numerica</strong>. Si reinicias el servidor o cambias de nodo, el RNG vuelve al mismo estado, pero puede cambiar el kernel que eligen cuBLAS/cuDNN (autotuning, version, GPU) y con el, el resultado numerico.</li>
   <li><strong><code>temperature=0</code> no es determinismo, es cuasi-determinismo</strong>. Los logits que estan muy cerca se defienden a si mismos.</li>
   <li><strong>El batch size rompe la reproducibilidad</strong>. Si entrenas/eval con batch=1 y sirves con dynamic batching, los logits finales no van a coincidir aunque uses el mismo seed y el mismo modelo.</li>
 </ol>
@@ -358,20 +358,19 @@ print("hash:", hash_generation(out_a[0].tolist()))</code></pre>
 torch.manual_seed(0)
 logits = torch.randn(1, 32_000, dtype=torch.float32, device="cuda")
 
-# Batch 1: reduccion serializada en un solo thread
-single = logits.softmax(dim=-1)
+# La misma fila, calculada sola (batch=1) y dentro de un batch de 32.
+# El kernel que elige cuBLAS depende de la forma de la matriz.
+W = torch.randn(4096, 32_000, dtype=torch.bfloat16, device="cuda")
+x = torch.randn(1, 4096, dtype=torch.bfloat16, device="cuda")
 
-# Batch 32: misma operacion, vectorizada diferente
-batch = logits.repeat(32, 1).softmax(dim=-1)
+single = x @ W
+batch = x.repeat(32, 1) @ W
 
-argmax_single = single.argmax(dim=-1)
-argmax_batch = batch.argmax(dim=-1)
-
-# El argmax deberia coincidir...
-agreement = (argmax_single == argmax_batch[0]).float().mean().item()
-print(f"Agreement batch=1 vs batch=32: {agreement:.4f}")
-# Tipicamente 0.95-0.99. Ese 1-5% que NO coincide
-# es exactamente la franja donde tu A/B test va a fallar en produccion.</code></pre>
+max_diff = (single[0] - batch[0]).abs().max().item()
+print(f"max |logit(batch=1) - logit(batch=32)|: {max_diff:.3e}")
+# Segun la GPU y la version de cuBLAS puede dar 0.0 o una diferencia en el ultimo
+# bit. Si da > 0, dos tokens con logits casi empatados pueden desempatar distinto:
+# ahi se rompe tu A/B test en produccion.</code></pre>
 <h3>5.3 El test que deberia correr en tu CI</h3>
 <pre><code class="language-python">def test_seed_reproducibility_within_process():
     request = GenerationRequest(
@@ -396,27 +395,27 @@ print(f"Agreement batch=1 vs batch=32: {agreement:.4f}")
     assert len(expected) == 64  # SHA-256 hex length</code></pre>
 <h2>6. Debugging: cuando tu seed "no funciona"</h2>
 <p>Sintoma clasico en Slack: "setee seed=42, los outputs no coinciden". Diagnostico en orden de probabilidad:</p>
-<p><strong>Pregunta 1</strong>: estan los dos runs en el mismo proceso? Si reiniciaste Python, el estado de CUDA se resetea aunque tu seed sea identico. Solucion: usa <code>verify_reproducibility</code> dentro del mismo proceso, o reinicia todo entre runs cargando el mismo <code>SeedBundle</code>.</p>
+<p><strong>Pregunta 1</strong>: estan los dos runs en el mismo proceso? Si reiniciaste Python, el RNG vuelve al estado del seed, pero el autotuning y la eleccion de kernels pueden cambiar entre procesos. Solucion: usa <code>verify_reproducibility</code> dentro del mismo proceso, o reinicia todo entre runs cargando el mismo <code>SeedBundle</code>.</p>
 <p><strong>Pregunta 2</strong>: que hay corriendo al lado en la GPU? Otro tenant, otra inferencia, otro entrenamiento, deja residuos en el allocator de CUDA. El kernel de atencion puede variar segun la fragmentacion. Solucion: <code>CUDA_VISIBLE_DEVICES=0</code> exclusivo, y <code>torch.cuda.empty_cache()</code> antes de cada run critico.</p>
-<p><strong>Pregunta 3</strong>: TF32 esta prendido? El 90% de las configs de PyTorch nuevas lo activan por default. Apagalo explicitamente: <code>torch.backends.cuda.matmul.allow_tf32 = False</code>.</p>
+<p><strong>Pregunta 3</strong>: TF32 esta prendido? En PyTorch el matmul lo trae apagado por defecto, pero cuDNN lo permite y muchos frameworks de serving lo activan. No lo asumas; apagalo explicitamente: <code>torch.backends.cuda.matmul.allow_tf32 = False</code>.</p>
 <p><strong>Pregunta 4</strong>: el batch size es el mismo? Si tu eval corre con batch=1 y tu servidor de prod corre con dynamic batching, los logits divergen aunque el seed sea identico. Solucion: corre eval con el mismo patron de batching que produccion, o migra a kernels batch-invariant.</p>
 <p><strong>Pregunta 5</strong>: la version del kernel cambio? <code>transformers==4.36.0</code> vs <code>4.36.1</code> puede traer kernels de atencion diferentes. Pinnea versiones con <code>pip freeze | grep -E "torch|transformers|vllm"</code> y congela el environment.</p>
 <p><strong>Pregunta 6</strong>: hay dropout activado? El modo <code>model.eval()</code> deberia apagarlo. Verifica con <code>model.eval()</code> y luego comprueba que ningun modulo custom reactivo dropout despues.</p>
 <p>La pista mas fiable cuando algo no se reproduce: corre <code>torch.use_deterministic_algorithms(True, warn_only=True)</code> y mira las warnings. Cada operacion de <code>cuDNN</code> no-determinista se queja explicitamente con un mensaje tipo <code>UserWarning: nondeterministic operation selected</code>.</p>
 <h2>7. Optimizaciones: como lograr determinismo REAL sin matar el throughput</h2>
-<p>El enfoque publicado por varios laboratorios grandes (Anthropic entre ellos, en su blog de inference economics de 2024) fue usar <strong>kernels batch-invariant</strong>: operaciones de matmul, attention y reduction reescritas a mano para que el resultado numerico no dependa del batch size. Es costoso de escribir pero elimina la principal fuente de no-determinismo en serving.</p>
+<p>El enfoque que publico Thinking Machines Lab en 2025 ("Defeating Nondeterminism in LLM Inference") fue usar <strong>kernels batch-invariant</strong>: operaciones de matmul, attention y reduction reescritas a mano para que el resultado numerico no dependa del batch size. Es costoso de escribir pero elimina la principal fuente de no-determinismo en serving.</p>
 <p>Si no quieres llegar a tanto, hay un menu incremental, cada nivel con su costo y su cobertura:</p>
 <ol>
-  <li><strong>Nivel 0 - reproducibilidad basica</strong>: setear los 4 seeds (python, numpy, torch, cuda) antes de cada generacion. Barato, funciona solo dentro del mismo proceso. Cubre el 60% de los casos (toda la parte de sampling y tokenizacion).</li>
+  <li><strong>Nivel 0 - reproducibilidad basica</strong>: setear los 4 seeds (python, numpy, torch, cuda) antes de cada generacion. Barato, y cubre sampling y tokenizacion, pero no la numerica de la GPU.</li>
 </ol>
 <ol>
-  <li><strong>Nivel 1 - determinismo de GPU</strong>: agregar <code>torch.use_deterministic_algorithms(True)</code> y <code>CUBLAS_WORKSPACE_CONFIG=:4096:8</code>. Cuesta 10-20% de throughput pero te cubre el 85% de los casos (tambien matmul y attention).</li>
+  <li><strong>Nivel 1 - determinismo de GPU</strong>: agregar <code>torch.use_deterministic_algorithms(True)</code> y <code>CUBLAS_WORKSPACE_CONFIG=:4096:8</code>. Cuesta una fraccion de throughput (orden de magnitud esperado: 10-20%) y cubre tambien matmul y attention en el mismo hardware y con el mismo batch size.</li>
 </ol>
 <ol>
-  <li><strong>Nivel 2 - kernels batch-invariant</strong>: reescribir attention y softmax con reducciones deterministas. Cuesta 2-4 semanas de ingenieria y un 5-15% de throughput permanente. Cubre el 99% de los casos, incluido el problema de dynamic batching.</li>
+  <li><strong>Nivel 2 - kernels batch-invariant</strong>: reescribir attention y softmax con reducciones deterministas. Cuesta semanas de ingenieria y algo de throughput permanente (orden de magnitud esperado: 5-15%). Cubre tambien el problema de dynamic batching.</li>
 </ol>
 <ol>
-  <li><strong>Nivel 3 - full determinism cross-hardware</strong>: forzar FP32 en todo (no TF32, no BF16), desactivar todas las optimizaciones heuristicas de cuBLAS. Cuesta 40-60% de throughput. Cubre el 100% de los casos, y por eso casi nadie lo hace en produccion salvo auditoria regulatoria.</li>
+  <li><strong>Nivel 3 - full determinism cross-hardware</strong>: forzar FP32 en todo (no TF32, no BF16), desactivar todas las optimizaciones heuristicas de cuBLAS. Cuesta mucho throughput (orden de magnitud esperado: 40-60%). Es lo mas cerca de bit-exacto que vas a estar, aunque entre arquitecturas de GPU distintas ni eso esta garantizado, y por eso casi nadie lo hace en produccion salvo auditoria regulatoria.</li>
 </ol>
 <p>Pilas con esto: subir de nivel 0 a nivel 1 es trivial, son 5 lineas de codigo y lo tienes en el <code>determinism_context</code> que te deje arriba. Subir de nivel 1 a nivel 2 requiere entender tu stack a fondo y probablemente forkear parte del codigo de vLLM o transformers. Subir de nivel 3 es usualmente una mala idea salvo que estes auditando un modelo regulado por una entidad externa.</p>
 <p>Y aqui viene el plot twist que nadie quiere escuchar: si lo que necesitas no es determinismo absoluto sino <strong>comparabilidad estadistica</strong> (mi A/B test tiene que medir diferencias reales, no ruido), entonces olvida el determinismo y enfocate en:</p>
@@ -433,7 +432,7 @@ print(f"Agreement batch=1 vs batch=32: {agreement:.4f}")
 <ol>
   <li>Reproducibilidad dentro del mismo proceso, mismo hardware, misma version: trivial, son 5 lineas de codigo.</li>
   <li>Determinismo GPU con costo de performance: viable, bien documentado, hay que pagarlo y justificarlo ante el equipo de plataforma.</li>
-  <li>Kernels batch-invariant para serving en produccion: caro pero posible, lo estan haciendo los grandes labs y vale la pena si tu SLA depende de eval estable.</li>
+  <li>Kernels batch-invariant para serving en produccion: caro pero posible, lo estan explorando laboratorios grandes y motores de serving, y vale la pena si tu SLA depende de eval estable.</li>
   <li>Comparabilidad estadistica sin determinismo: lo que deberias estar haciendo el 90% del tiempo en lugar de pelearte con cuBLAS.</li>
 </ol>
 <p>No confundas los cuatro. Y la proxima vez que alguien en tu equipo mande el clasico "le puse seed y no me da igual", ya sabes donde mirar primero: <code>torch.backends.cuda.matmul.allow_tf32</code>, batch size, y version de CUDA. En ese orden.</p>

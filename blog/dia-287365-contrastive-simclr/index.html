@@ -125,7 +125,7 @@ nav {
 <h2>Introduccion: el bocado que le da un infarto al modelo</h2>
 <p>Mira, te voy a contar un dolor real y muy colombiano de la ingenieria de IA. Le metes un PDF de 400 paginas a tu pipeline RAG, lo trozas en pedazos de 512 tokens "porque asi lo hace el tutorial", y cuando el usuario pregunta "cual es la clausula de penalizacion por incumplimiento del contrato de marzo 2023?", el retriever le devuelve tres pedazos random: uno del indice, otro de los anexos, y un tercero con la respuesta real pero truncada. El LLM entonces inventa, mezcla, alucina, y tu chatbot queda diciendo Pergamino. Brutal el deterioro.</p>
 <p>El origen del problema es casi siempre el mismo: el chunking es tratado como un detalle de plumbing cuando en realidad es la decision mas importante de toda la arquitectura RAG. Un chunk mal cortado destruye la cohesion semantica, rompe las dependencias logicas entre frases, y mete ruido en el embedding space que el retriever despues premia con un cosine score alto pero vacio de informacion util.</p>
-<p>Pilas con esto: cambiar de <code>chunk_size=512</code> a una estrategia consciente del documento puede subir la precision de recuperacion de 0.42 a 0.78 sin tocar el modelo, sin tocar el vector store, y casi sin gastar un peso extra. En este articulo vamos a desmontar el problema matematicamente, vamos a ver como LangChain lo implementa por dentro, y vamos a construir un splitter production-ready con seleccion dinamica segun el tipo de documento.</p>
+<p>Pilas con esto: cambiar de <code>chunk_size=512</code> a una estrategia consciente del documento puede subir la precision de recuperacion de forma notable (mide el salto en tu golden set) sin tocar el modelo, sin tocar el vector store, y casi sin gastar un peso extra. En este articulo vamos a desmontar el problema matematicamente, vamos a ver como LangChain lo implementa por dentro, y vamos a construir un splitter production-ready con seleccion dinamica segun el tipo de documento.</p>
 <h2>1. Que es RAG Chunking y por que importa</h2>
 <h3>1.1 La analogia cotidiana</h3>
 <p>Piense en un carnicero experto de Plaza de Mercado, el tipo que lleva 30 años cortando res. El no coge la pierna y la pica en cubitos de 5 cm porque si. El mira donde estan las fibras, donde estan las capas de grasa que separan musculo de musculo, donde estan los tendones. Corta siguiendo las lineas naturales de la carne. Asi saca el solomito entero, la babilla completa, el muchacho limpio. Si usted le dice "corteme 20 pedazos iguales sin importar donde", el carnicero se rife y le dice "de una le saco 20 trozos pero ninguno sirve para un buen sudado".</p>
@@ -135,10 +135,10 @@ nav {
 $$C: T \mapsto \{c_1, c_2, \dots, c_k\}$$
 <p>donde cada $c_i$ es un subconjunto contiguo de tokens y la reunion cubre (con posible solapamiento) el documento original. La condicion de no-trivialidad es:</p>
 $$k \cdot \bar{|c|} \approx n, \quad \bar{|c|} \in [\ell_{\min}, \ell_{\max}]$$
-<p>donde $\bar{|c|}$ es el tamano promedio del chunk en tokens, acotado por limites inferiores y superiores impuestos por el modelo de embedding (ej. $\ell_{\max}=512$ para <code>text-embedding-3-small</code>, $\ell_{\max}=8192$ para <code>text-embedding-3-large</code>).</p>
+<p>donde $\bar{|c|}$ es el tamano promedio del chunk en tokens, acotado por limites inferiores y superiores impuestos por el modelo de embedding (ej. $\ell_{\max}=512$ en muchos modelos open-source tipo BERT, $\ell_{\max}=8191$ en <code>text-embedding-3-small</code> y <code>text-embedding-3-large</code>).</p>
 <p>La estrategia de ventana deslizante (la mas simple) se define como:</p>
 $$C_i = T[i \cdot s \;:\; i \cdot s + L]$$
-<p>donde $L$ es la longitud del chunk (chunk_size) y $s$ es el stride. El solapamiento es $L - s$. Hagale pues aqui hay que notar que si $s = L$ no hay solapamiento (chunks disjuntos), y si $s \ll L$ se genera redundancia. La mayoria de implementaciones usan $s = L - \alpha L$ con $\alpha \in [0.1, 0.25]$, es decir 10-25% de overlap.</p>
+<p>donde $L$ es la longitud del chunk (chunk_size) y $s$ es el stride. El solapamiento es $L - s$. Hay que notar que si $s = L$ no hay solapamiento (chunks disjuntos), y si $s \ll L$ se genera redundancia. La mayoria de implementaciones usan $s = L - \alpha L$ con $\alpha \in [0.1, 0.25]$, es decir 10-25% de overlap.</p>
 <p>Para chunking semantico, la idea es minimizar la varianza semantica intra-chunk. Definimos la similitud coseno entre embeddings consecutivos:</p>
 $$\cos(\theta_i) = \frac{\vec{e}_i \cdot \vec{e}_{i+1}}{||\vec{e}_i|| \cdot ||\vec{e}_{i+1}||}$$
 <p>donde $\vec{e}_i$ es el embedding de la oracion $i$. Una caida fuerte en $\cos(\theta_i)$ (cercana a un umbral $\tau$) marca una frontera de chunk:</p>
@@ -146,7 +146,7 @@ $$\text{BreakPoint}(i) = \mathbb{1}\left[\cos(\theta_i) < \tau\right]$$
 <p>LangChain implementa esto en <code>SemanticChunker</code> usando percentiles o desviacion estandar sobre la distribucion de similitudes. La eleccion de $\tau$ controla la granularidad: percentil 50 produce chunks finos, percentil 90 produce chunks gruesos.</p>
 <p>La metrica teorica de calidad del chunking se puede modelar como:</p>
 $$Q(C) = \frac{1}{k} \sum_{i=1}^{k} \text{cohesion}(c_i) - \lambda \cdot \text{redundancy}(C)$$
-<p>donde cohesion mide similitud semantica intra-chunk y redundancy mide cuanto se solapan los chunks. Maximizar $Q(C)$ es un problema combinatorial NP-hard, por eso en la practica usamos heuristicas (recursive splitting, semantic breaks, hierarchical merging).</p>
+<p>donde cohesion mide similitud semantica intra-chunk y redundancy mide cuanto se solapan los chunks. Maximizar $Q(C)$ es un problema combinatorio (el numero de segmentaciones posibles crece exponencialmente con $n$), por eso en la practica usamos heuristicas (recursive splitting, semantic breaks, hierarchical merging).</p>
 <h2>2. Mecanismo interno de los splitters en LangChain</h2>
 <p>LangChain expone una familia de splitters que comparten una interfaz comun: <code>split_text(text: str) -> List[str]</code>. Por dentro, todos siguen el mismo patron de tres fases:</p>
 <pre><code class="language-text">+---------------------------+
@@ -178,17 +178,17 @@ $$Q(C) = \frac{1}{k} \sum_{i=1}^{k} \text{cohesion}(c_i) - \lambda \cdot \text{r
 <p>La fase 3 es donde vive la inteligencia. El <code>RecursiveCharacterTextSplitter</code> mantiene una jerarquia de separadores <code>["\n\n", "\n", ". ", " ", ""]</code> y va probando desde el mas semanticamente denso (doble salto de linea = parrafo) hasta el menos denso (caracter individual). Esto garantiza que si puede cortar entre parrafos, lo hace; si no, corta entre oraciones; y solo en ultimo caso corta por caracter.</p>
 <p>El <code>SemanticChunker</code> es diferente: no usa separadores sino que embebe cada oracion, calcula la similitud coseno entre consecutivas, y agrupa aquellas cuya similitud supera el umbral. Internamente usa <code>langchain_experimental</code> y admite tres modos de threshold: <code>percentile</code>, <code>standard_deviation</code>, <code>interquartile</code>. El modo <code>percentile</code> es el mas estable porque se adapta a la distribucion de cada documento automaticamente.</p>
 <p>El <code>MarkdownHeaderTextSplitter</code> parsea headers <code>#</code>, <code>##</code>, etc., y construye chunks que respetan la jerarquia, anadiendo los headers como metadata. Esto es brutal para documentos tecnicos donde la estructura ya esta senalada.</p>
-<p>Para codigo fuente, <code>RecursiveCharacterTextSplitter.from_language(Language.PYTHON, ...)</code> usa el tokenizer de tree-sitter para cortar a nivel de funciones y clases, no a nivel de caracteres. Esto evita el clasico error de partir una <code>def</code> a la mitad.</p>
+<p>Para codigo fuente, <code>RecursiveCharacterTextSplitter.from_language(Language.PYTHON, ...)</code> usa separadores propios del lenguaje (el inicio de <code>class</code>, de <code>def</code>, etc.) para cortar de preferencia en clases y funciones, no a nivel de caracteres. Esto evita el clasico error de partir una <code>def</code> a la mitad.</p>
 <h2>3. Uso directo: cuando usar cual</h2>
 <p>De una, regla de oro que sirve para el 80% de los casos:</p>
 <ol>
   <li><strong>Markdown, Notion, docs estructurados</strong> -> <code>MarkdownHeaderTextSplitter</code> + <code>RecursiveCharacterTextSplitter</code> encadenados.</li>
-  <li><strong>PDFscientificos, contratos, libros</strong> -> <code>RecursiveCharacterTextSplitter</code> con <code>chunk_size=800</code>, <code>chunk_overlap=150</code>, encoding <code>cl100k_base</code>.</li>
+  <li><strong>PDFs cientificos, contratos, libros</strong> -> <code>RecursiveCharacterTextSplitter</code> con <code>chunk_size=800</code>, <code>chunk_overlap=150</code> (por defecto cuenta caracteres; si quieres contar tokens usa <code>from_tiktoken_encoder(encoding_name="cl100k_base", ...)</code>).</li>
   <li><strong>Codigo fuente</strong> -> <code>RecursiveCharacterTextSplitter.from_language(Language.PYTHON)</code>.</li>
   <li><strong>Chat logs, conversaciones, dialogos</strong> -> splitter custom que corta por turno (turn-based).</li>
   <li><strong>Documentos heterogeneos</strong> -> <code>SemanticChunker</code> con threshold <code>percentile=70</code>.</li>
 </ol>
-<p>No use <code>CharacterTextSplitter</code> puro. Esta deprecated en la practica desde 2024. Tampoco use el chunk_size por defecto de 1000 sin medir, porque ese numero viene de una epoca donde los modelos no miraban mas alla de 512 tokens.</p>
+<p>Evite <code>CharacterTextSplitter</code> puro: solo parte por un unico separador y no baja a unidades mas chicas cuando el trozo sigue siendo grande. Tampoco use el chunk_size por defecto de LangChain (4000 caracteres) ni el 1000 de los tutoriales sin medir, porque esos numeros no salen de su corpus.</p>
 <h2>4. Implementacion production-ready</h2>
 <h3>4.1 Tipos de splitter y su rol</h3>
 <p><code>RecursiveCharacterTextSplitter</code> es el caballito de batalla. <code>SemanticChunker</code> es la mejora cualitativa. <code>MarkdownHeaderTextSplitter</code> es el especialista. <code>TokenTextSplitter</code> cuenta tiktoken directo (util cuando necesitas precision byte-perfect). <code>SentenceTransformersTokenTextSplitter</code> preserva la tokenizacion del modelo de embedding que vas a usar despues, lo cual es clave para evitar tokens cortados a la mitad que el embedder no sabra interpretar.</p>
@@ -198,10 +198,9 @@ $$Q(C) = \frac{1}{k} \sum_{i=1}^{k} \text{cohesion}(c_i) - \lambda \cdot \text{r
 from typing import List
 from langchain_core.documents import Document
 from langchain_text_splitters import (
-    RecursiveCharacterTextSplitter,
+    Language,
     MarkdownHeaderTextSplitter,
-    SemanticChunker,
-    SentenceTransformersTokenTextSplitter,
+    RecursiveCharacterTextSplitter,
 )
 from langchain_openai import OpenAIEmbeddings
 from langchain_experimental.text_splitter import SemanticChunker
@@ -237,7 +236,7 @@ def detect_document_kind(text: str) -&gt; str:
         chunk_size=config.chunk_size,
         chunk_overlap=config.chunk_overlap,
         separators=list(config.separators),
-        length_function=len,
+        length_function=len,  # mide en caracteres
         is_separator_regex=False,
     )
     raw_chunks = splitter.create_documents([text])
@@ -246,7 +245,7 @@ def detect_document_kind(text: str) -&gt; str:
         content = doc.page_content.strip()
         if len(content) &lt; 50:
             continue
-        if content.endswith((" y ", " de ", " la ", " el ")):
+        if content.endswith((" y", " de", " la", " el")):
             content = content.rsplit(" ", 1)[0]
         doc.page_content = content
         cleaned.append(doc)
@@ -360,48 +359,21 @@ def chunking_quality_report(chunks: List[Document]) -&gt; dict:
 <p>Un coeficiente de variacion (<code>cv</code>) mayor a 0.5 senala chunks muy desbalanceados, que es donde vive el dolor.</p>
 <h2>7. Optimizaciones: hierarchical, late y adaptive chunking</h2>
 <p><strong>Hierarchical chunking</strong> mantiene dos niveles: chunks grandes para contexto y chunks pequenos para retrieval. El retriever devuelve el pequeno y el LLM recibe un resumen del grande como contexto adicional. Esto preserva localizacion sin perder coherencia global.</p>
-<p><strong>Late chunking</strong> (propuesto por Anthropic en 2024) es brillante: embebes el documento completo de una vez, luego aplicas el splitting sobre los embeddings, no sobre los tokens. Cada token tiene un embedding contextualizado por todo el documento, asi cuando cortas un chunk sus embeddings ya saben del resto. Requiere un modelo que soporte long context (>= 8192 tokens) y un poquito de codigo custom:</p>
+<p><strong>Late chunking</strong> (propuesto por Jina AI en 2024) es brillante: embebes el documento completo de una vez, luego aplicas el splitting sobre los embeddings, no sobre los tokens. Cada token tiene un embedding contextualizado por todo el documento, asi cuando cortas un chunk sus embeddings ya saben del resto. Requiere un modelo que soporte long context (>= 8192 tokens) y que exponga los embeddings por token (la API de OpenAI solo devuelve un vector por texto, asi que no sirve; usa un modelo local, por ejemplo de Jina, via transformers). El nucleo es el pooling por span:</p>
 <pre><code class="language-python">import numpy as np
-from typing import List
-from langchain_core.documents import Document
-from langchain_openai import OpenAIEmbeddings
 
 
-def late_chunking(
-    full_text: str,
-    boundaries: List[int],
-    embeddings: OpenAIEmbeddings,
-) -&gt; List[Document]:
-    token_embeddings = embeddings.embed_documents(
-        [full_text[i:j] for i, j in zip(boundaries[:-1], boundaries[1:])]
-    )
-    arr = np.array(token_embeddings)
-    out: List[Document] = []
-    cursor = 0
-    chunk_start = 0
-    chunk_vecs = []
-    for i, b in enumerate(boundaries[1:]):
-        chunk_vecs.append(arr[i])
-        if b - chunk_start &gt;= 800 or i == len(boundaries) - 2:
-            mean_vec = np.mean(chunk_vecs, axis=0)
-            chunk_text = full_text[chunk_start:b]
-            doc = Document(
-                page_content=chunk_text,
-                metadata={
-                    "embedding": mean_vec.tolist(),
-                    "char_start": chunk_start,
-                    "char_end": b,
-                },
-            )
-            out.append(doc)
-            chunk_start = b
-            chunk_vecs = []
-    return out</code></pre>
+def late_chunk_pool(
+    token_embeddings: np.ndarray,   # (n_tokens, d), de UNA sola pasada sobre el documento completo
+    spans: list[tuple[int, int]],   # (inicio, fin) de cada chunk, en indices de token
+) -&gt; list[list[float]]:
+    """Un vector por chunk: promedio de los embeddings de sus tokens, ya contextualizados."""
+    return [token_embeddings[s:e].mean(axis=0).tolist() for s, e in spans]</code></pre>
 <p><strong>Adaptive chunking</strong> mide la dificultad del documento (densidad de entities, longitud de oraciones, varianza lexical) y ajusta <code>chunk_size</code> por seccion. Esto es overkill para el 80% pero brutal para legal y medicina donde la densidad cambia mucho entre secciones.</p>
 <h2>Conclusion</h2>
 <p>Parce, el chunking no es plumbing. Es la decision arquitectonica que define el techo de calidad de tu sistema RAG. Cambiar de <code>chunk_size=512</code> a un pipeline que detecta el tipo de documento, elige el splitter correcto, deduplica y mide la calidad de cada chunk es la diferencia entre un demo con alucinaciones y un sistema que responde bien en produccion.</p>
 <p>La formula mental que te recomiendo es esta: primero mide con <code>chunking_quality_report</code>, despues elige splitter segun el tipo, despues valida con un golden set de preguntas-respuestas donde mides si el chunk esperado aparece en el top-k. Si no aparece, el problema no es el embedding, es el chunk. Ahi si toca volver a la mesa de diseno y cambiar la estrategia.</p>
-<p>Para manana, dia 288, vamos a meternos con <strong>RAG HyDE (Hypothetical Document Embeddings)</strong> y por que generar una respuesta hipotetica antes de recuperar mejora el recall en busquedas conversacionales. Nos vemos.</p>
+<p>Para manana, dia 288, vamos a meternos con la <strong>seleccion de modelos de embeddings</strong> y por que el mismo texto, proyectado por modelos distintos, da mapas distintos para tu retriever. Nos vemos.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-286365-self-supervised/">Anterior</a>
