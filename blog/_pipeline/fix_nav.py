@@ -14,7 +14,7 @@ blog (217 of the 289 articles that had a nav):
       <a class="nav-next" href="/blog/dia-109365-.../" data-date="2026-04-19">Siguiente</a>
     </nav>
 
-``data-date`` is the publication date of the next day (2026-01-01 + N days);
+``data-date`` is the publication date of the next day (2027-01-01 + N days);
 the existing inline script hides ``.nav-next`` while that date is in the future.
 
 Existing nav blocks are rewritten in place (extra duplicates are removed). If an
@@ -32,7 +32,7 @@ import sys
 from pathlib import Path
 
 BLOG = Path(__file__).resolve().parent.parent
-BASE_DATE = datetime.date(2026, 1, 1)
+BASE_DATE = datetime.date(2027, 1, 1)
 TOTAL = 365
 
 NAV_RE = re.compile(
