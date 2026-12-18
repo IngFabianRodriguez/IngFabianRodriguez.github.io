@@ -8,9 +8,9 @@ For day N the nav links to day N-1 (prev) and N+1 (next) by number; day 1 has
 no prev and day 365 has no next. The markup is the most common one in the
 blog (217 of the 289 articles that had a nav):
 
-    <nav class="article-nav" aria-label="Navegacion entre articulos">
+    <nav class="article-nav" aria-label="Navegación entre artículos">
       <a class="nav-prev" href="/blog/dia-107365-ssd/">Anterior</a>
-      <a href="/blog/">Todos los articulos</a>
+      <a href="/blog/">Todos los artículos</a>
       <a class="nav-next" href="/blog/dia-109365-.../" data-date="2026-04-19">Siguiente</a>
     </nav>
 
@@ -60,10 +60,10 @@ def load_days():
 
 def build_nav(n, days, indent, eol):
     inner = indent + "  "
-    lines = [f'<nav class="article-nav" aria-label="Navegacion entre articulos">']
+    lines = [f'<nav class="article-nav" aria-label="Navegación entre artículos">']
     if n > 1:
         lines.append(f'{inner}<a class="nav-prev" href="/blog/{days[n - 1]}/">Anterior</a>')
-    lines.append(f'{inner}<a href="/blog/">Todos los articulos</a>')
+    lines.append(f'{inner}<a href="/blog/">Todos los artículos</a>')
     if n < TOTAL:
         date = (BASE_DATE + datetime.timedelta(days=n)).isoformat()
         lines.append(
