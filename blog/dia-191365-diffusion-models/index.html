@@ -191,18 +191,17 @@ $$\mu_\theta(x_t, t) = \frac{1}{\sqrt{\alpha_t}}\!\left(x_t - \frac{\beta_t}{\sq
 </tr>
 </tbody>
 </table>
-<p>El scheduler es la pieza que de verdad controla el comportamiento del sampling. <code>diffusers</code> viene con DDPM, DDIM, EulerDiscrete, DPMSolverMultistep, PNDMScheduler, entre otros. Reentrenar el modelo con DDIM te da determinismo y menos pasos; cambiar de scheduler en inferencia no toca pesos. Esa es la palanca de optimizacion que la gente ignora.</p>
+<p>El scheduler es la pieza que de verdad controla el comportamiento del sampling. <code>diffusers</code> viene con DDPM, DDIM, EulerDiscrete, DPMSolverMultistep, PNDMScheduler, entre otros. Usar DDIM te da determinismo (con eta=0) y menos pasos sin reentrenar nada: cambiar de scheduler en inferencia no toca pesos. Esa es la palanca de optimizacion que la gente ignora.</p>
 <p>Flujo canonico, simplificado:</p>
 <ol>
   <li>Encode prompt con CLIP a $(B, 77, 768)$.</li>
   <li>Sample $x_T \sim \mathcal{N}(0, I)$ en el espacio latente del VAE.</li>
-  <li>Loop sobre los timesteps $t = T, \ldots, 1$:</li>
-</ol>
+  <li>Loop sobre los timesteps $t = T, \ldots, 1$:
 <ul>
   <li>UNet predice $\epsilon_\theta(x_t, t, \text{emb})$.</li>
   <li>Scheduler produce $x_{t-1}$ usando la formulacion de su algoritmo.</li>
 </ul>
-<ol>
+</li>
   <li>VAE decodea $x_0$ latente a pixeles.</li>
   <li>Postproceso con <code>safety_checker</code> y conversion a PIL.</li>
 </ol>
@@ -267,7 +266,7 @@ image = (image / 2 + 0.5).clamp(0, 1).cpu().permute(0, 2, 3, 1).numpy()[0]</code
 <h2>4. Implementacion Production-Ready</h2>
 <h3>4.1 Tipos y protocolos</h3>
 <pre><code class="language-python">from __future__ import annotations
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 from PIL import Image
 import numpy as np
@@ -282,7 +281,7 @@ class GenerationRequest:
     height: int = 512
     width: int = 512
     seed: int | None = None
-    batch_size: int = field(default=1, ge=1, le=4)
+    batch_size: int = 1  # se valida en generate(): entre 1 y 4
 
 
 @dataclass(frozen=True)
@@ -345,6 +344,8 @@ class StableDiffusionGenerator:
             raise ValueError("prompt cannot be empty")
         if req.height % 8 or req.width % 8:
             raise ValueError("height/width must be multiples of 8")
+        if not 1 <= req.batch_size <= 4:
+            raise ValueError("batch_size must be between 1 and 4")
 
         gen = torch.Generator(device=self._device)
         if req.seed is not None:
@@ -393,10 +394,13 @@ class StableDiffusionGenerator:
     mean_diff = float(np.abs(a1 - a3).mean())
     assert mean_diff &gt; 1.0, f"seed not propagating: mean_diff={mean_diff}"
     print(f"OK: repro max_diff={max_diff:.6f}, seed_effect mean_diff={mean_diff:.3f}")</code></pre>
-<p>Los umbrales numericos no son magia: <code>< 1e-3</code> para reproducibilidad porque el ruido Gumbel-asignado de xformers puede dar jitter sub-pixel; <code>> 1.0</code> para el efecto del seed, contraste fuerte para descartar "outputs casi identicos".</p>
+<p>Los umbrales numericos no son magia, y las imagenes son uint8 (0-255): <code>&lt; 1e-3</code> exige salida pixel-identica con la misma seed; si tu kernel de atencion (xformers en fp16) no es bit a bit determinista y te da jitter de un nivel de gris, relajalo a <code>&lt;= 1.0</code>. <code>&gt; 1.0</code> para el efecto del seed es un contraste fuerte para descartar "outputs casi identicos".</p>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <p><strong>Caso 1 — Latency-optimized thumnbails (batch alto, baja calidad).</strong></p>
-<pre><code class="language-python">def thumbnail_batch(prompts: list[str], gen: ImageGenerator) -&gt; list[GenerationResult]:
+<pre><code class="language-python">import zlib
+
+
+def thumbnail_batch(prompts: list[str], gen: ImageGenerator) -&gt; list[GenerationResult]:
     reqs = [
         GenerationRequest(
             prompt=p,
@@ -404,13 +408,13 @@ class StableDiffusionGenerator:
             guidance_scale=5.0,
             height=384,
             width=384,
-            seed=hash(p) &amp; 0xFFFF,
+            seed=zlib.crc32(p.encode()) &amp; 0xFFFF,  # hash(str) cambia entre procesos: no reproducible
         )
         for p in prompts
     ]
     # Cada request se serializa; para paralelizar de verdad usa CUDA graphs.
     return [gen.generate(r) for r in reqs]</code></pre>
-<p>Nota: la calidad cae a partir de 8 pasos. Para thumbnails donde el usuario va a hacer click y generar una version HD, es un trade-off valido (latency ~3x mejor con DPM-Solver + 8 steps vs DDIM + 30 steps).</p>
+<p>Nota: la calidad cae por debajo de 8 pasos. Para thumbnails donde el usuario va a hacer click y generar una version HD, es un trade-off valido (orden de magnitud esperado: ~3-4x menos llamadas al UNet con DPM-Solver + 8 steps vs DDIM + 30 steps, y la latencia baja casi en proporcion).</p>
 <p><strong>Caso 2 — Reproducibilidad para A/B testing de prompts.</strong></p>
 <pre><code class="language-python">def ab_prompt(prompt_a: str, prompt_b: str, gen: ImageGenerator, seed: int = 42) -&gt; tuple[float, float]:
     r_a = gen.generate(GenerationRequest(prompt=prompt_a, seed=seed))
@@ -424,10 +428,19 @@ class StableDiffusionGenerator:
 # pero la seed fija garantiza que cualquier diferencia es 100% del cambio de prompt,
 # no de ruido estocastico.</code></pre>
 <p><strong>Caso 3 — Service wrapper para FastAPI / gRPC.</strong></p>
-<pre><code class="language-python">from fastapi import FastAPI, HTTPException
+<pre><code class="language-python">import base64
+import io
+
+from fastapi import FastAPI, HTTPException
 
 app = FastAPI()
 generator = StableDiffusionGenerator()
+
+
+def img_to_base64(im) -&gt; str:
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode()
 
 
 @app.post("/v1/generate")
@@ -444,7 +457,7 @@ def generate(req: GenerationRequest) -&gt; dict:
     }</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <p><strong>Problema 1 — Imagen completamente negra o saturada con <code>torch.float16</code>.</strong></p>
-<p>Que pasa: NaNs en los latentes porque xformers + fp16 + scheduler con schedule agresivo satura <code>latents *= scheduler.init_noise_sigma</code>. Deteccion numerica:</p>
+<p>Que pasa: NaN/Inf en los latentes (o en el decode del VAE) por overflow de activaciones en fp16, a veces agravado por un <code>guidance_scale</code> alto o un kernel de atencion que no compila limpio. Deteccion numerica:</p>
 <pre><code class="language-python">def diagnose_latents(pipe: StableDiffusionPipeline, prompt: str) -&gt; None:
     pipe.scheduler.set_timesteps(20)
     latents = torch.randn((1, 4, 64, 64), device="cuda", dtype=torch.float16)
@@ -454,7 +467,7 @@ def generate(req: GenerationRequest) -&gt; dict:
             noise = pipe.unet(
                 pipe.scheduler.scale_model_input(torch.cat([latents, latents]), t),
                 t,
-                encoder_hidden_states=torch.cat([embeds[1], embeds[0]]),
+                encoder_hidden_states=embeds,  # (2, 77, 768): [uncond, cond]
             ).sample
         if torch.isnan(noise).any() or torch.isinf(noise).any():
             print(f"NaN/Inf detectado en t={t.item()}")
@@ -467,29 +480,30 @@ def generate(req: GenerationRequest) -&gt; dict:
 <p><strong>Problema 2 — CUDA OOM con <code>batch_size=4</code>.</strong></p>
 <p>Deteccion: <code>torch.cuda.OutOfMemoryError: CUDA out of memory.</code> Confirmacion: <code>print(torch.cuda.memory_allocated() / 1e9)</code>. Soluciones:</p>
 <pre><code class="language-python"># Opcion A: slicing de atencion
-pipe.enable_attention_slicing(max_slice_size=1)
+pipe.enable_attention_slicing(slice_size=1)
 # Opcion B: tiling del VAE (mas barato en memoria, algo mas lento)
 pipe.enable_vae_tiling()
 # Opcion C: xformers, preferible si compila
 pipe.enable_xformers_memory_efficient_attention()
 # Opcion D: bajar batch a 2 o batch=1 + paralelizar a nivel request</code></pre>
-<p>La combinacion B + C (VAE tiling + xformers) suele liberar entre 2 y 4 GB de VRAM. Eso es la diferencia entre un A10G 24GB y un L4 24GB.</p>
+<p>La combinacion B + C (VAE tiling + xformers) suele liberar varios GB de VRAM (orden de magnitud esperado; depende de la resolucion y del batch). Eso es lo que decide si <code>batch_size=4</code> cabe en tu GPU.</p>
 <p><strong>Problema 3 — Outputs "casi identicos" pese a seeds distintas.</strong></p>
-<p>No hay fiesta con esto: la causa tipica es que el <code>generator</code> no se esta pasando a <code>pipe.scheduler.step()</code>. Verifica que cada llamada pase su propio <code>torch.Generator(device=...).manual_seed(seed)</code> y que el valor este fresco. Test: corre la seccion 4.3, si <code>mean_diff < 1.0</code> tienes un bug.</p>
+<p>No hay fiesta con esto: la causa tipica es que el <code>generator</code> no llega a <code>pipe(...)</code> (con el se sortea el latente inicial) o que se recrea siempre con la misma seed. Verifica que cada llamada pase su propio <code>torch.Generator(device=...).manual_seed(seed)</code> y que el valor este fresco. Test: corre la seccion 4.3, si <code>mean_diff &lt; 1.0</code> tienes un bug.</p>
 <p><strong>Problema 4 — Latency P99 == 30s cuando deberia ser 5s.</strong></p>
-<p>Causa: estas usando el scheduler default (DDPMScheduler, $T=1000$) o PNDM con muchos pasos. La fix es de una:</p>
+<p>Causa: estas usando el scheduler que trae el checkpoint (PNDM con 50 pasos en SD 1.5) o DDPM con muchos pasos (hasta $T=1000$). La fix es de una:</p>
 <pre><code class="language-python">from diffusers import DPMSolverMultistepScheduler
 pipe.scheduler = DPMSolverMultistepScheduler.from_config(pipe.scheduler.config)
-# Ahora pipe(num_inference_steps=20) en lugar de 50 es indistinguible visualmente</code></pre>
-<p>DPM-Solver convergio en ~10-20 pasos vs los 50-100 de DDIM. Eso solo cambia tu P99 de generacion.</p>
+# Ahora pipe(num_inference_steps=20) en lugar de 50 suele verse muy parecido</code></pre>
+<p>DPM-Solver converge en ~10-20 pasos vs los 50-100 de DDIM. Eso solo cambia tu P99 de generacion.</p>
 <h2>7. Optimizaciones de Produccion</h2>
-<p><strong>Optimizacion 1 — DPM-Solver + reduce VRAM: latencia 3x, misma calidad.</strong></p>
+<p><strong>Optimizacion 1 — DPM-Solver + reduce VRAM: latencia ~3x menor, calidad comparable.</strong></p>
+<p>Los tiempos de la tabla son ilustrativos (orden de magnitud esperado en una A10G), no una medicion: medilos en tu hardware.</p>
 <table>
 <thead>
 <tr>
   <th>Scheduler</th>
   <th>Pasos</th>
-  <th>Latency A10G 512x512</th>
+  <th>Latencia ilustrativa A10G 512x512</th>
   <th>Calidad visual</th>
 </tr>
 </thead>
@@ -510,33 +524,35 @@ pipe.scheduler = DPMSolverMultistepScheduler.from_config(pipe.scheduler.config)
   <td>EulerDiscrete</td>
   <td>30</td>
   <td>3.4 s</td>
-  <td>+5% nitidez</td>
+  <td>Comparable</td>
 </tr>
 <tr>
   <td>DPMSolverMultistep</td>
   <td>20</td>
   <td>2.1 s</td>
-  <td>+3% nitidez</td>
+  <td>Comparable</td>
 </tr>
 </tbody>
 </table>
 <p>Trade-off: DPMSolverMultistep a 10 pasos ya da calidad aceptable, pero empieza a perder coherencia en prompts largos. Para produccion, 20 pasos con DPMSolver es el sweet spot.</p>
 <p><strong>Optimizacion 2 — <code>torch.compile</code> del UNet.</strong></p>
 <pre><code class="language-python">pipe.unet = torch.compile(pipe.unet, mode="reduce-overhead", fullgraph=False)</code></pre>
-<p>Costo: ~30 segundos extra en el primer forward por recompilacion. Beneficio: 20-35% menos latencia en generaciones siguientes. Trade-off real: cambia el grafo de ejecucion y a veces rompe con schedulers que tienen control flow data-dependiente. Si la recompilacion falla, capturalo y degradar con elegancia.</p>
-<pre><code class="language-python">try:
-    pipe.unet = torch.compile(pipe.unet, mode="reduce-overhead")
-    pipe.unet.forward = torch._dynamo.optimize("inductor")(pipe.unet.forward)
+<p>Costo: decenas de segundos extra en el primer forward por la compilacion. Beneficio: menos latencia en las generaciones siguientes (orden de magnitud esperado: decenas de puntos porcentuales; medilo en tu hardware). Trade-off real: cambia el grafo de ejecucion y a veces rompe con schedulers que tienen control flow data-dependiente. La compilacion ocurre en el primer forward, no en la llamada a <code>torch.compile</code>: si falla, capturalo ahi y degrada con elegancia.</p>
+<pre><code class="language-python">unet_eager = pipe.unet
+try:
+    pipe.unet = torch.compile(unet_eager, mode="reduce-overhead")
+    pipe("warmup", num_inference_steps=1)  # aqui se compila de verdad
 except Exception as exc:
-    logger.warning("torch.compile failed, continuing eager: %s", exc)</code></pre>
+    logger.warning("torch.compile failed, continuing eager: %s", exc)
+    pipe.unet = unet_eager</code></pre>
 <p>Aplica <code>torch.compile</code> solo al UNet, no al pipeline completo. El VAE y el text encoder no son cuello de botella.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Lo que tenes que llevarte al lunes:</p>
 <ul>
   <li>La loss en los diffusion models NO entrena la imagen: entrena <strong>la prediccion del ruido</strong>. Esa es la formulacion estable.</li>
   <li>Forward es trivial; reverse es donde esta la complejidad, y la red aprende solo el reverse.</li>
-  <li><code>diffusers</code> separa scheduler de modelo: cambiar scheduler no toca pesos. Esa palanca sola te baja el P99 de 6s a 2s sin reentrenar.</li>
-  <li><code>xformers</code> + <code>vae_tiling</code> + <code>torch.compile</code> en el UNet es lo que te deja correr batch_size=1 en GPUs de 16GB.</li>
+  <li><code>diffusers</code> separa scheduler de modelo: cambiar scheduler no toca pesos. Esa palanca sola te baja el P99 de ~6s a ~2s (orden de magnitud ilustrativo) sin reentrenar.</li>
+  <li><code>xformers</code> + <code>vae_tiling</code> (y <code>torch.compile</code> en el UNet para la latencia) es lo que te deja subir el batch_size en GPUs de 16GB.</li>
 </ul>
 <p>Mini-checklist antes de mandar a produccion:</p>
 <ul>
@@ -548,8 +564,6 @@ except Exception as exc:
   <li>[ ] Logging estructurado de <code>seed + steps + elapsed</code> por request.</li>
 </ul>
 <p>Al toque: implementa esto, perfilalo en tu hardware real (no en el A100 de Hugging Face) y vas a ver por que tanta gente termina abandonando DDPM por samplers de pocos pasos. Y eso, parce, te lo contare en detalle otro dia.</p>
-<hr>
-<p>Archivo guardado en C:\Users\mccra\AppData\Local\Temp\opencode\day-191-agent-output.md</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-190365-gans/">Anterior</a>

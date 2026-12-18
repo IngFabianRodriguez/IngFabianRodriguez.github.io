@@ -136,13 +136,13 @@ $$q(\mathbf{x}_t | \mathbf{x}_{t-1}) = \mathcal{N}(\mathbf{x}_t; \sqrt{1-\beta_t
 <p>Donde cada simbolo significa:</p>
 <ul>
   <li>$q(\mathbf{x}_t | \mathbf{x}_{t-1})$ es la distribucion condicional del paso ruidoso $\mathbf{x}_t$ dado el anterior $\mathbf{x}_{t-1}$</li>
-  <li>$\beta_t$ es la varianza de ruido en el paso $t$, siguiendo un schedule $\beta_1 < \beta_2 < \ldots < \beta_T$ (tipicamente lineal o coseno)</li>
+  <li>$\beta_t$ es la varianza de ruido en el paso $t$, siguiendo un schedule $\beta_1 &lt; \beta_2 &lt; \ldots &lt; \beta_T$ (tipicamente lineal o coseno)</li>
   <li>$\mathbf{I}$ es la matriz identidad: el ruido es isotropico (misma varianza en todas las direcciones)</li>
   <li>$\sqrt{1-\beta_t}$ es la escala que preserva varianza marginal esperada tras la transicion</li>
 </ul>
 <p>El truco computacional brutal — y esto lo que vuelve DDPM entrenable — es que podes saltar directo a cualquier paso $t$ sin iterar los $t-1$ pasos anteriores:</p>
 $$\mathbf{x}_t = \sqrt{\bar{\alpha}_t}\,\mathbf{x}_0 + \sqrt{1-\bar{\alpha}_t}\,\boldsymbol{\epsilon}, \quad \boldsymbol{\epsilon} \sim \mathcal{N}(\mathbf{0},\mathbf{I})$$
-<p>Donde $\bar{\alpha}_t = \prod_{s=1}^{t}(1-\beta_s)$ es la varianza acumulada hasta el paso $t$. Esta reparametrizacion es la que hace eficiente el entrenamiento y la que te permite muestrear en 20-50 pasos en vez de los 1000 originales. Sin ella, DDPM seria inutilizable.</p>
+<p>Donde $\bar{\alpha}_t = \prod_{s=1}^{t}(1-\beta_s)$ es la fraccion acumulada de senal que sobrevive hasta el paso $t$. Esta reparametrizacion es la que hace eficiente el entrenamiento; el muestreo en 20-50 pasos en vez de los 1000 originales viene de samplers como DDIM o DPM-Solver, que se apoyan en la misma formula. Sin ella, DDPM seria inutilizable.</p>
 <p>El modelo aprende el proceso inverso $p_{\boldsymbol{\theta}}(\mathbf{x}_{t-1} | \mathbf{x}_t)$, que es una distribucion normal con media y covarianza predichas por una red neuronal (la UNet):</p>
 $$p_{\boldsymbol{\theta}}(\mathbf{x}_{t-1} | \mathbf{x}_t) = \mathcal{N}(\mathbf{x}_{t-1}; \boldsymbol{\mu}_{\boldsymbol{\theta}}(\mathbf{x}_t, t),\,\boldsymbol{\Sigma}_{\boldsymbol{\theta}}(\mathbf{x}_t, t))$$
 <p>La funcion de perdida colapsa magicamente a predecir el ruido $\boldsymbol{\epsilon}$ en vez de la media $\boldsymbol{\mu}$:</p>
@@ -150,7 +150,7 @@ $$\mathcal{L} = \mathbb{E}_{t, \mathbf{x}_0, \boldsymbol{\epsilon}}\left[\|\bold
 <p>Donde $\boldsymbol{\epsilon}_{\boldsymbol{\theta}}(\mathbf{x}_t, t)$ es una UNet con parametros $\boldsymbol{\theta}$ que toma la imagen ruidosa y el timestep embebido como condicion, y devuelve una prediccion del ruido original.</p>
 <p>Lo que hace Stable Diffusion propiamente (Rombach et al., CVPR 2022, "High-Resolution Image Synthesis with Latent Diffusion Models") es mover todo esto al <strong>espacio latente</strong> de un VAE preentrenado. En vez de hacer difusion sobre pixeles $512 \times 512 \times 3$ (786,432 dimensiones), la hace sobre $64 \times 64 \times 4$ (16,384 dimensiones). Por eso corre en GPUs de 8GB y no necesita un cluster.</p>
 <p>Finalmente, el <strong>classifier-free guidance</strong> es la perilla que controla cuanto se "obedece" al prompt:</p>
-$$\tilde{\boldsymbol{\epsilon}} = \boldsymbol{\epsilon}_{\boldsymbol{\theta}}(\mathbf{z}_t, t, \mathbf{c}) + w \cdot \left(\boldsymbol{\epsilon}_{\boldsymbol{\theta}}(\mathbf{z}_t, t, \mathbf{c}) - \boldsymbol{\epsilon}_{\boldsymbol{\theta}}(\mathbf{z}_t, t, \emptyset)\right)$$
+$$\tilde{\boldsymbol{\epsilon}} = \boldsymbol{\epsilon}_{\boldsymbol{\theta}}(\mathbf{z}_t, t, \emptyset) + w \cdot \left(\boldsymbol{\epsilon}_{\boldsymbol{\theta}}(\mathbf{z}_t, t, \mathbf{c}) - \boldsymbol{\epsilon}_{\boldsymbol{\theta}}(\mathbf{z}_t, t, \emptyset)\right)$$
 <p>Donde $\mathbf{c}$ es el embedding textual del prompt, $\emptyset$ es el embedding "nulo" (prompt vacio), y $w$ es el guidance scale. Con $w=1$ no hay amplificacion; con $w=7.5$ (default de SD) el modelo amplifica 7.5x la diferencia entre "condicionado" y "no condicionado". Por eso a valores altos las imagenes son mas "limpias" pero menos diversas.</p>
 <h2>2. Como diffusers.StableDiffusionPipeline resuelve esto por vos</h2>
 <p>El pipeline de HuggingFace es una caja negra intencionalmente bien diseñada. Cuando llamas <code>pipe(prompt)</code>, esto pasa por debajo:</p>
@@ -270,6 +270,7 @@ from diffusers import (
     DDIMScheduler,
     DPMSolverMultistepScheduler,
     EulerAncestralDiscreteScheduler,
+    EulerDiscreteScheduler,
     StableDiffusionPipeline,
 )
 
@@ -277,7 +278,7 @@ from .types import GenerationRequest, GenerationResult, SamplerType
 
 
 SCHEDULER_MAP = {
-    SamplerType.EULER: EulerAncestralDiscreteScheduler,
+    SamplerType.EULER: EulerDiscreteScheduler,
     SamplerType.EULER_ANCESTRAL: EulerAncestralDiscreteScheduler,
     SamplerType.DPM_SOLVER: DPMSolverMultistepScheduler,
     SamplerType.DDIM: DDIMScheduler,
@@ -294,7 +295,7 @@ class SDEngine:
             requires_safety_checker=False,
         ).to(device)
         self.pipe.enable_xformers_memory_efficient_attention()
-        self._active_lora: str | None = None
+        self._active_lora: tuple[str, float] | None = None
 
     def _set_sampler(self, sampler: SamplerType) -&gt; None:
         scheduler_cls = SCHEDULER_MAP[sampler]
@@ -303,15 +304,14 @@ class SDEngine:
         )
 
     def load_lora(self, lora_path: str, scale: float = 0.75) -&gt; None:
-        if self._active_lora == lora_path:
-            self.pipe.fuse_lora(lora_scale=scale)
-            return
+        if self._active_lora == (lora_path, scale):
+            return  # ya fusionada con esa escala: no la recargues en cada request
         if self._active_lora is not None:
             self.pipe.unfuse_lora()
             self.pipe.unload_lora_weights()
         self.pipe.load_lora_weights(lora_path)
         self.pipe.fuse_lora(lora_scale=scale)
-        self._active_lora = lora_path
+        self._active_lora = (lora_path, scale)
 
     @torch.inference_mode()
     def generate(self, req: GenerationRequest) -&gt; GenerationResult:
@@ -321,11 +321,11 @@ class SDEngine:
         if req.lora_path:
             self.load_lora(req.lora_path, req.lora_scale)
 
-        gen = (
-            torch.Generator(self.device).manual_seed(req.seed)
-            if req.seed is not None
-            else torch.Generator(self.device)
-        )
+        gen = torch.Generator(self.device)
+        if req.seed is not None:
+            gen.manual_seed(req.seed)
+        else:
+            gen.seed()  # semilla no determinista; queda en gen.initial_seed()
 
         start = time.perf_counter()
         result = self.pipe(
@@ -345,7 +345,7 @@ class SDEngine:
 
         return GenerationResult(
             image_bytes=buf.getvalue(),
-            seed=req.seed or gen.initial_seed(),
+            seed=gen.initial_seed(),
             inference_time_ms=elapsed_ms,
             vram_peak_mb=peak_mb,
         )</code></pre>
@@ -358,7 +358,7 @@ from PIL import Image
 
 
 def image_diversity_check(images: list[Image.Image], threshold: float = 0.05) -&gt; dict:
-    """Detecta colpaso de modo: imagenes demasiado parecidas entre si."""
+    """Detecta colapso de modo: imagenes demasiado parecidas entre si."""
     arrs = [
         np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
         for img in images
@@ -407,7 +407,7 @@ for i in range(4):
     results.append(r)
     print(f"seed={r.seed} time={r.inference_time_ms:.1f}ms vram={r.vram_peak_mb:.0f}MB")
 
-# Verificacion numerica esperada en RTX 3090 / A100:
+# Orden de magnitud esperado (ilustrativo, no medido aqui; mide en tu hardware) en RTX 3090 / A100:
 # time ~1500-2500ms, vram ~4500-5200MB para 512x512 + DPM-Solver 25 pasos
 # Si time &gt; 4000ms, hay cuello de botella en data transfer (CPU offload activo)
 # Si vram &gt; 6500MB en 8GB GPU, vas a reventar con batches largos</code></pre>
@@ -427,45 +427,48 @@ result = engine.generate(brand_req)
 with open("brand_coffee.png", "wb") as f:
     f.write(result.image_bytes)
 
-# Verificacion: con lora_scale=0.85 esperas adherence al estilo ~85%
+# Verificacion: lora_scale multiplica el delta de la LoRA (1.0 = efecto completo); no es un % de adherencia
 # Si lora_scale &gt; 1.0, artefactos; si &lt; 0.5, casi no se nota el estilo</code></pre>
-<p><strong>Caso 3: detector de colpaso de modo en pipeline A/B de schedulers</strong></p>
+<p><strong>Caso 3: detector de colapso de modo en pipeline A/B de schedulers</strong></p>
 <pre><code class="language-python"># Caso: comparar diversidad entre DPM-Solver y DDIM con mismo prompt
 import io
+from PIL import Image
 from sd_service.engine import SDEngine
 from sd_service.metrics import image_diversity_check
 from sd_service.types import GenerationRequest, SamplerType
 
 
-def ab_diversity(engine: SDEngine, prompt: str, seeds: list[int]) -&gt; dict:
+def ab_diversity(engine: SDEngine, prompt: str, seeds: list[int],
+                 sampler: SamplerType = SamplerType.DPM_SOLVER) -&gt; dict:
     images = []
     for s in seeds:
         r = engine.generate(GenerationRequest(
             prompt=prompt,
             seed=s,
-            sampler=SamplerType.DPM_SOLVER,
+            sampler=sampler,
             num_steps=25,
         ))
         images.append(Image.open(io.BytesIO(r.image_bytes)))
     return image_diversity_check(images, threshold=0.05)
 
 
-# Verificacion: DPM-Solver con 25 pasos suele dar mean_pairwise_mse ~0.10-0.18
-# DDIM con 25 pasos da ~0.05-0.10 (menos diverso, porque es determinista)
-# Si ambos &lt; 0.05, el prompt esta sobresaturando el espacio latente</code></pre>
+# Uso: ab_diversity(engine, prompt, seeds, SamplerType.DPM_SOLVER) vs SamplerType.DDIM
+# Con seeds distintas ambos samplers deben dar diversidad claramente por encima del umbral.
+# Los valores absolutos dependen del prompt: calibra el umbral con tus propios prompts.
+# Si ambos quedan por debajo, sospecha de un guidance_scale muy alto o de un prompt demasiado restrictivo</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
-<p><strong>Problema 1: CUDA Out of Memory con 512x512</strong></p>
+<p><strong>Problema 1: CUDA Out of Memory con 1024x1024</strong></p>
 <pre><code class="language-python"># Reproduccion:
 engine.generate(GenerationRequest(prompt="...", width=1024, height=1024, num_steps=50))
 # RuntimeError: CUDA out of memory. Tried to allocate 1.50 GiB...</code></pre>
 <p><strong>Deteccion numerica</strong>: medi <code>torch.cuda.max_memory_allocated()</code>. Si supera el 90% del total de tu GPU, vas a reventar bajo carga concurrente. No esperes al primer OOM en prod.</p>
 <p><strong>Soluciones en orden de impacto</strong>:</p>
 <pre><code class="language-python"># 1. Sequential offload — mueve componentes a CPU cuando no se usan
-#    Sacrifica ~15-25% de latencia por ~40% menos VRAM pico
+#    Es lo que menos VRAM usa, pero la latencia se multiplica (varias veces); la opcion intermedia es enable_model_cpu_offload()
 engine.pipe.enable_sequential_cpu_offload()
 
 # 2. Attention slicing — divide la atencion en chunks secuenciales
-#    Sacrifica ~10% de latencia por ~20% menos VRAM
+#    Sacrifica algo de latencia a cambio de menos VRAM pico (orden de magnitud: medilo en tu GPU)
 engine.pipe.enable_attention_slicing("max")
 
 # 3. VAE tiling — para imagenes grandes decodea por tiles
@@ -480,19 +483,19 @@ broken_req = GenerationRequest(
     guidance_scale=1.0,   # sin amplificacion, modelo "ignora" el prompt
     negative_prompt="",
 )</code></pre>
-<p><strong>Deteccion</strong>: genera 10 imagenes con mismo seed comparando <code>guidance_scale=1.0</code> vs <code>7.5</code>. Calcula <code>image_diversity_check</code> sobre ambos grupos. Si la entropia perceptual (MSE pairwise) sube drasticamente con guidance alto, el problema era ese. Si no cambia, hay otra cosa (modelo corrupto, VAE mal cargado, scheduler mal configurado).</p>
+<p><strong>Deteccion</strong>: genera 10 imagenes con seeds distintas comparando <code>guidance_scale=1.0</code> vs <code>7.5</code> y revisalas (a mano o con un score de alineacion texto-imagen como CLIP score). <code>image_diversity_check</code> mide diversidad, no calidad: con guidance alto la diversidad deberia bajar, y con guidance bajo la imagen ignora el prompt. Si al subir el guidance las imagenes mejoran, el problema era ese. Si no cambia, hay otra cosa (modelo corrupto, VAE mal cargado, scheduler mal configurado).</p>
 <p><strong>Solucion</strong>:</p>
 <pre><code class="language-python">fixed_req = GenerationRequest(
     prompt="portrait of a person, sharp focus, natural lighting",
     guidance_scale=7.5,
     negative_prompt="deformed, blurry, extra fingers, bad anatomy, watermark, low quality",
 )
-# Verificacion: con guidance 7.5 + negative prompt solido
-# deberias ver ~95% de imagenes anatomicamente correctas
-# Si quedan &lt;80%, hay overfitting en el negative prompt (estas restringiendo demasiado)</code></pre>
+# Verificacion: cuenta cuantas imagenes salen anatomicamente correctas en una muestra
+# revisada a mano; el porcentaje depende del modelo y del prompt (SD 1.5 sigue
+# fallando con manos aun con un buen negative prompt)</code></pre>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>Trade-off 1: xformers vs atencion nativa de PyTorch 2.x (SDPA)</strong></p>
-<p>xformers da ~10-15% menos VRAM y 5-10% mas velocidad. Pero requiere build custom y a veces rompe con CUDA 12+. SDPA viene built-in en PyTorch 2.0+ con performance cercana.</p>
+<p>xformers puede dar algo menos de VRAM y algo mas de velocidad (el orden de magnitud depende de tu GPU y de las versiones: medilo). Pero requiere build custom y a veces rompe con CUDA 12+. SDPA viene built-in en PyTorch 2.0+ con performance cercana.</p>
 <pre><code class="language-python"># Benchmark rapido para TU hardware especifico
 import time
 import torch
@@ -504,8 +507,10 @@ pipe = StableDiffusionPipeline.from_pretrained(
     safety_checker=None,
 ).to("cuda")
 
-pipe.enable_attention_slicing(1)
+# baseline = atencion por defecto de PyTorch 2.x (SDPA), sin attention slicing
+_ = pipe("warmup", num_inference_steps=2)   # el primer run incluye init de CUDA
 torch.cuda.empty_cache()
+torch.cuda.reset_peak_memory_stats()
 gen = torch.Generator("cuda").manual_seed(42)
 start = time.perf_counter()
 _ = pipe("a cat sitting on a chair", num_inference_steps=25, generator=gen).images[0]
@@ -514,7 +519,9 @@ baseline_vram = torch.cuda.max_memory_allocated() / (1024 ** 2)
 torch.cuda.reset_peak_memory_stats()
 
 pipe.enable_xformers_memory_efficient_attention()
+_ = pipe("warmup", num_inference_steps=2)
 torch.cuda.empty_cache()
+torch.cuda.reset_peak_memory_stats()
 gen = torch.Generator("cuda").manual_seed(42)
 start = time.perf_counter()
 _ = pipe("a cat sitting on a chair", num_inference_steps=25, generator=gen).images[0]
@@ -526,11 +533,10 @@ print(f"xformers:       {xformers_ms:.0f}ms, {xformers_vram:.0f}MB")
 print(f"speedup: {(baseline_ms - xformers_ms) / baseline_ms * 100:.1f}%")
 print(f"vram saved: {baseline_vram - xformers_vram:.0f}MB")
 
-# Esperado: xformers ~5-10% mas rapido, ~10-15% menos VRAM que SDPA baseline
-# Si tu GPU es Ampere+ (RTX 30xx/40xx), xformers suele ganar claramente
-# Si es Turing (RTX 20xx), la diferencia es marginal</code></pre>
+# Orden de magnitud esperado (no medido aqui): diferencias de pocos puntos porcentuales
+# entre xformers y SDPA en PyTorch 2.x; el numero real depende de tu GPU y de las versiones</code></pre>
 <p><strong>Trade-off 2: torch.compile() en la UNet</strong></p>
-<p>PyTorch 2.x puede compilar la UNet con speedup del 20-40% despues de un warm-up de 1-2 generaciones. Pero ocupa mas VRAM inicialmente y falla con algunos LoRAs. Pilas con esto si tu cuello de botella es latencia y tenes VRAM de sobra.</p>
+<p>PyTorch 2.x puede compilar la UNet con un speedup de decenas de puntos porcentuales (orden de magnitud esperado; medilo) despues de un warm-up de 1-2 generaciones. Pero ocupa mas VRAM inicialmente y falla con algunos LoRAs. Pilas con esto si tu cuello de botella es latencia y tenes VRAM de sobra.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong>Separation of concerns</strong>: VAE / UNet / CLIP / Scheduler son intercambiables. Eso te permite experimentar sin reentrenar nada.</li>
@@ -545,7 +551,7 @@ print(f"vram saved: {baseline_vram - xformers_vram:.0f}MB")
   <li>[ ] <code>safety_checker</code> resuelto upstream, no en el engine de inferencia</li>
   <li>[ ] Logging de <code>seed</code>, <code>guidance_scale</code>, <code>num_steps</code>, <code>sampler</code> por request</li>
   <li>[ ] Metricas de <code>inference_time_ms</code> y <code>vram_peak_mb</code> exportadas a Prometheus</li>
-  <li>[ ] Detector de colpaso de modo corriendo en shadow mode la primera semana</li>
+  <li>[ ] Detector de colapso de modo corriendo en shadow mode la primera semana</li>
 </ul>
 <p>Si entendes que Stable Diffusion no "crea" sino que destapa una imagen latente quitando ruido, dejas de pelearte con el modelo y empezas a usarlo como la herramienta que es. Esa es la diferencia entre el junior que sube a produccion un endpoint que se cae cada viernes y el senior que entrega algo que no requiere heroics a las 3 AM. Esa vaina no es magia, es estadistica con derivada bien aplicada. 🔥</p>
   </article>

@@ -153,9 +153,9 @@ $$P(t_i \mid q, \mathcal{T}) = \frac{\exp(s_i / \tau)}{\sum_{j=1}^{n} \exp(s_j /
 </ul>
 <p>La herramienta seleccionada es:</p>
 $$\hat{t} = \arg\max_{t \in \mathcal{T}} P(t \mid q, \mathcal{T})$$
-<p>Y los argumentos $\mathbf{a}$ que la acompanian se muestrean de forma autoregresiva de un cabezal adicional entrenado para producir JSON valido segun el esquema $S(\hat{t})$:</p>
+<p>Y los argumentos $\mathbf{a}$ que la acompanian se muestrean de forma autoregresiva (con <code>strict: true</code>, con decodificacion restringida al esquema $S(\hat{t})$ para que el JSON sea valido):</p>
 $$\mathbf{a} \sim \prod_{k=1}^{K} P(a_k \mid a_{&lt;k}, q, \mathcal{T}, \hat{t})$$
-<p>Lo critico: $\tau \to 0$ (temperatura baja, default del API) hace que $\hat{t}$ sea casi deterministico — el modelo elige la herramienta mas probable consistentemente. Por eso en produccion <strong>dejas <code>temperature: 0</code> salvo que quieras caos</strong>.</p>
+<p>Lo critico: $\tau \to 0$ (temperatura baja; ojo, el default del API es 1, no 0) hace que $\hat{t}$ sea casi deterministico — el modelo elige la herramienta mas probable consistentemente. Por eso en produccion <strong>dejas <code>temperature: 0</code> salvo que quieras caos</strong>.</p>
 <h2>2. Como <code>openai</code> resuelve esto por vos</h2>
 <p>El parametro <code>tools</code> en <code>chat.completions.create()</code> es donde vive la magia. Le pasas una lista de definiciones de funciones con su JSON Schema y el modelo:</p>
 <ol>
@@ -181,21 +181,24 @@ $$\mathbf{a} \sim \prod_{k=1}^{K} P(a_k \mid a_{&lt;k}, q, \mathcal{T}, \hat{t})
 <p>Con <code>tool_choice</code> controlas el modo:</p>
 <ul>
   <li><code>"auto"</code> (default): el modelo decide si llamar o no.</li>
-  <li><code>"none"</code>: no lamas jamas (util para A/B testing de alucinacion).</li>
+  <li><code>"none"</code>: no llama tools jamas (util para A/B testing de alucinacion).</li>
   <li><code>"required"</code>: llama si o si (util para forzar un flujo).</li>
   <li><code>{"type": "function", "function": {"name": "mi_tool"}}</code>: forza una herramienta especifica.</li>
 </ul>
 <h2>3. <code>openai</code> y <code>pydantic</code>: Uso Directo y Casos de Control Fino</h2>
 <p>El patron mas limpio en produccion: definir herramientas como funciones Python anotadas, extraer su signature y type hints, convertirlas a JSON Schema, validarlas con pydantic en el boundary. Aca el snippet minimo:</p>
-<pre><code class="language-python">from pydantic import BaseModel, Field
+<pre><code class="language-python">from typing import Literal
+from pydantic import BaseModel, ConfigDict, Field
 from openai import OpenAI
 import json
 
 client = OpenAI()
 
 class GetWeatherArgs(BaseModel):
+    # strict exige additionalProperties: false y TODOS los campos en required
+    model_config = ConfigDict(extra="forbid")
     city: str = Field(..., description="Ciudad, p.ej. 'Bogota'")
-    unit: str = Field("celsius", pattern="^(celsius|fahrenheit)$")
+    unit: Literal["celsius", "fahrenheit"] = Field(..., description="Unidad de temperatura")
 
 def get_weather(city: str, unit: str = "celsius") -&gt; dict:
     """Stub — conecta a tu provider real (OpenWeather, etc.)."""
@@ -227,7 +230,7 @@ if msg.tool_calls:
     print(json.dumps(result, indent=2))</code></pre>
 <p>Tres detalles no obvios:</p>
 <ol>
-  <li><strong><code>strict: True</code></strong> es la diferencia entre "el modelo probablemente devuelve JSON valido" y "el modelo <strong>garantiza</strong> JSON valido segun el schema". Activalo siempre que puedas. Costo: un poco mas de latencia. Beneficio: adhesion estructural medible.</li>
+  <li><strong><code>strict: True</code></strong> es la diferencia entre "el modelo probablemente devuelve JSON valido" y "el modelo <strong>garantiza</strong> JSON valido segun el schema". Activalo siempre que puedas, sabiendo que exige schemas estrictos (<code>additionalProperties: false</code>, todos los campos <code>required</code>, sin defaults: por eso el <code>unit</code> de arriba no tiene default). Costo: un poco mas de latencia en el primer uso de cada schema. Beneficio: adhesion estructural medible.</li>
 </ol>
 <ol>
   <li><strong><code>model_validate_json</code></strong> es el boundary de seguridad. Aunque <code>strict: true</code> ya viene del API, validar localmente evita el clasico bug de "funciona con este prompt pero falla cuando el prompt cambia ligeramente".</li>
@@ -298,7 +301,7 @@ class ToolRouter:
             "function": {
                 "name": t.name,
                 "description": t.description,
-                "parameters": t.schema(),
+                "parameters": t.schema(),  # con extra="forbid" y todo required
                 "strict": True,
             }
         } for t in self._tools]
@@ -408,7 +411,7 @@ class ToolRouter:
             messages=history,
         )
         return final.choices[0].message.content or "", trace</code></pre>
-<p>Fijate en <code>asyncio.gather</code> sobre los <code>tool_calls</code>: OpenAI puede devolver varios a la vez (paralelismo nativo en el turno de salida) y vos podes ejecutarlos en paralelo del lado cliente. <strong>Reduces latencia total del turno a la del tool mas lento, no a la suma</strong>.</p>
+<p>Fijate en <code>asyncio.gather</code> sobre los <code>tool_calls</code>: OpenAI puede devolver varios a la vez (paralelismo nativo en el turno de salida) y vos podes ejecutarlos en paralelo del lado cliente. <strong>Reduces latencia total del turno a la del tool mas lento, no a la suma</strong>. (Ojo: la guia de Structured Outputs de OpenAI indica que <code>strict</code> no es compatible con llamadas paralelas y pide <code>parallel_tool_calls=False</code>; verifica la doc vigente de tu modelo.)</p>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
 <pre><code class="language-python"># tool_router/analytics.py
 from __future__ import annotations
@@ -457,7 +460,7 @@ def cost_report(
 <p>Estas dos funciones te ahorran construir un dashboard desde cero el primer dia en produccion. Alimentalas con <code>response.usage</code> (prompt_tokens, completion_tokens) y la <code>trace</code> del router.</p>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <h3>5.1 Calculadora deterministica para razonamiento matematico</h3>
-<p>Los LLM <strong>se equivocan en aritmetica de varios digitos</strong> — Lewkowycz et al. (2023) muestran que los transformers tienen capacidad limitada para razonamiento algoritmico sobre cadenas largas. La solucion no es rezar: es delegar.</p>
+<p>Los LLM <strong>se equivocan en aritmetica de varios digitos</strong> — un LLM predice digitos plausibles, no ejecuta el algoritmo de la multiplicacion, y el error crece con la cantidad de digitos. La solucion no es rezar: es delegar.</p>
 <pre><code class="language-python">from pydantic import BaseModel, Field
 import math
 
@@ -468,9 +471,9 @@ class CalcArgs(BaseModel):
 
 def calculator(expression: str) -&gt; float:
     allowed = {k: getattr(math, k) for k in dir(math) if not k.startswith("_")}
-    allowed["__builtins__"] = {}  # sandbox con allowlist explicita
+    allowed["__builtins__"] = {}  # OJO: NO es un sandbox real (eval es escapable); en produccion parsea con ast y una allowlist de nodos
     return float(eval(expression, allowed))  # noqa: S307</code></pre>
-<p>Caso de uso: "cuanto es 1735.42 * 928.11 + 4913.05?". Sin calculator, el modelo inventa un numero alrededor de 1.6M con desviacion de $\pm 100k$. Con calculator, el valor es exacto: <strong>1,610,847.5197</strong>. Verificacion manual: $1735.42 \times 928.11 = 1{,}605{,}572.8762$ (etapa 1), $+ 4913.05 = 1{,}610{,}847.5197$ (etapa 2). Punto.</p>
+<p>Caso de uso: "cuanto es 1735.42 * 928.11 + 4913.05?". Sin calculator, el modelo inventa un numero alrededor de 1.6M con desviacion de $\pm 100k$. Con calculator, el valor es exacto: <strong>1,615,573.7062</strong>. Verificacion manual: $1735.42 \times 928.11 = 1{,}610{,}660.6562$ (etapa 1), $+ 4913.05 = 1{,}615{,}573.7062$ (etapa 2). Punto.</p>
 <h3>5.2 SQL seguro contra base de datos de clientes</h3>
 <pre><code class="language-python">import sqlite3
 from pydantic import BaseModel, Field, field_validator
@@ -488,8 +491,19 @@ class QueryArgs(BaseModel):
             raise ValueError(f"table '{v}' no permitida")
         return v
 
+    @field_validator("filters")
+    @classmethod
+    def _safe_columns(cls, v: dict) -&gt; dict:
+        # las CLAVES se interpolan en el SQL (solo los valores van con placeholders):
+        # solo identificadores; mejor aun, una allowlist de columnas por tabla
+        bad = [k for k in v if not k.isidentifier()]
+        if bad:
+            raise ValueError(f"columnas no permitidas: {bad}")
+        return v
+
 def safe_query(table: str, filters: dict, limit: int) -&gt; list[dict]:
-    conn = sqlite3.connect(":memory:")
+    conn = sqlite3.connect("clientes.db")  # tu base real
+    conn.row_factory = sqlite3.Row  # para poder hacer dict(r)
     # WHERE construido con placeholders, nunca string concat
     where = " AND ".join(f"{k}=?" for k in filters)
     sql = (
@@ -499,7 +513,7 @@ def safe_query(table: str, filters: dict, limit: int) -&gt; list[dict]:
     )
     cur = conn.execute(sql, [*filters.values(), limit])
     return [dict(r) for r in cur.fetchall()]</code></pre>
-<p>La allowlist explicita en <code>field_validator</code> previene inyeccion logica: aunque el prompt se inyecte con <code>"; DROP TABLE users;--</code>, el validador rechaza <code>users</code> antes de tocar la base. <strong>La regla: nunca string concat en SQL, siempre placeholders + allowlist antes</strong>.</p>
+<p>La allowlist explicita de tablas y el chequeo de columnas en <code>field_validator</code> previenen inyeccion logica: aunque el prompt se inyecte con <code>"; DROP TABLE users;--</code>, el validador rechaza <code>users</code> antes de tocar la base. <strong>La regla: nunca string concat en SQL, siempre placeholders + allowlist antes</strong>.</p>
 <h3>5.3 RAG liviano: busqueda en indice local</h3>
 <pre><code class="language-python">from sentence_transformers import SentenceTransformer
 import numpy as np
@@ -534,7 +548,7 @@ resp = client.chat.completions.create(
     tools=[{"type": "function", "function": {
         "name": "get_year",
         "description": "fech now",
-        "parameters": {"type": "object", "properties": {}, "strict": True},
+        "parameters": {"type": "object", "properties": {}},
     }}],
 )</code></pre>
 <p><strong>Deteccion</strong>: en <code>analytics.tool_stats</code>, la tasa de invocacion del tool es 0% mientras el modelo responde con valores plausibles (textbook signature of alucinacion).</p>
@@ -546,10 +560,10 @@ resp = client.chat.completions.create(
 </ol>
 <h3>6.2 Problema 2: Argumentos fuera de schema</h3>
 <p>Sintoma: el modelo respeta <code>tool_calls</code> pero <code>function.arguments</code> tiene tipos rotos (<code>"42"</code> en vez de <code>42</code>, campos faltantes, campos extra).</p>
-<p><strong>Deteccion</strong>: en produccion, conta <code>ValidationError</code> por dia. Si pasa >1%, tenes schema mal alienado con la description del tool.</p>
+<p><strong>Deteccion</strong>: en produccion, conta <code>ValidationError</code> por dia. Si pasa &gt;1%, tenes schema mal alineado con la description del tool.</p>
 <p><strong>Soluciones</strong>:</p>
 <ol>
-  <li><strong>Activa <code>strict: True</code></strong> en la tool definition — OpenAI entrena para adhesion estricta cuando ve esta flag.</li>
+  <li><strong>Activa <code>strict: True</code></strong> en la tool definition — OpenAI restringe la decodificacion al schema cuando ve esta flag.</li>
   <li><strong>Mismas descripciones a ambos lados</strong>: el <code>description</code> del campo en pydantic DEBE coincidir con la del JSON Schema. Si divergen, el modelo alucina para llenar vacios.</li>
   <li><strong>Defensa local</strong>: nunca confies solo en <code>strict: True</code> del API. Valida del lado cliente con <code>model_validate_json</code> (como en <code>_execute_one</code>). Costo: ~50µs por llamada. Beneficio: nunca explota en runtime.</li>
 </ol>
@@ -568,7 +582,7 @@ def _is_looping(name: str, args_str: str) -&gt; bool:
 <p>Si el modelo repite, devolves un mensaje sintetico <code>{"error": "looping_prevented"}</code> y dejas que sintetice la respuesta. Sin este guard, una herramienta mal descrita puede consumir todo tu presupuesto de tokens en una sola sesion.</p>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>7.1 Tool pruning dinamico</h3>
-<p>Pasarle 30 herramientas al modelo <strong>encarece el prompt</strong> y <strong>degrada la eleccion</strong>. La ley empirica: la precision en la seleccion cae $\sim 10\%$ al pasar de 10 a 20 tools y $\sim 25\%$ al pasar a 40 (medido en BERTScore contra ToolBench). Podar no es opcional cuando tu catalogo crece.</p>
+<p>Pasarle 30 herramientas al modelo <strong>encarece el prompt</strong> y <strong>degrada la eleccion</strong>. Regla empirica: la precision de seleccion cae a medida que crece el catalogo (cuanto cae depende del modelo y del benchmark: mide la tuya con tu propio catalogo). Podar no es opcional cuando tu catalogo crece.</p>
 <pre><code class="language-python">def prune_tools(
     query: str,
     all_tools: list[ToolDefinition],
@@ -577,21 +591,22 @@ def _is_looping(name: str, args_str: str) -&gt; bool:
 ) -&gt; list[ToolDefinition]:
     """Embedding-based tool retrieval: solo los k mas similares a la query."""
     q = embedder.encode([query], normalize_embeddings=True)
+    # en produccion precalcula descs una sola vez (aqui se recalcula por query)
     descs = embedder.encode(
         [t.description for t in all_tools], normalize_embeddings=True
     )
     scores = (descs @ q.T).ravel()
     idx = np.argsort(-scores)[:top_k]
     return [all_tools[i] for i in idx]</code></pre>
-<p><strong>Trade-off</strong>: ganas en costo de tokens (5-10× menos en el bloque <code>tools</code> del prompt) y en precision de seleccion. Perdes: ~30ms extra por 1 embedding en CPU (MiniLM), y la obligacion de mantener descripciones bien escritas. <strong>Vale la pena si tu catalogo pasa de 10 herramientas</strong> — al toque amortizas con la mejora de eleccion y la reduccion de retries.</p>
+<p><strong>Trade-off</strong>: ganas en costo de tokens (con 40 tools y <code>top_k=8</code>, 5× menos en el bloque <code>tools</code> del prompt) y en precision de seleccion. Perdes: decenas de ms extra en CPU (MiniLM) por el embedding de la query si precalculas las descripciones, y la obligacion de mantener descripciones bien escritas. <strong>Vale la pena si tu catalogo pasa de 10 herramientas</strong> — al toque amortizas con la mejora de eleccion y la reduccion de retries.</p>
 <h3>7.2 Cache de tool calls idempotentes</h3>
-<p>Si un tool no tiene efectos secundarios y sus argumentos son hasheables, cachea. Mas util de lo que parece: en RAG, el 30% de las queries en produccion repiten embeddings identicos al hacer follow-ups sobre la misma conversacion.</p>
+<p>Si un tool no tiene efectos secundarios y sus argumentos son hasheables, cachea. Mas util de lo que parece: en RAG, muchas queries en produccion repiten embeddings identicos al hacer follow-ups sobre la misma conversacion (el porcentaje depende de tu trafico: mide tu hit rate).</p>
 <pre><code class="language-python">import hashlib
 from functools import lru_cache
 
 @lru_cache(maxsize=2048)
 def cached_search(query: str, top_k: int) -&gt; tuple:
-    # tuple porque lru_cache requiere tipos hashables en el return
+    # tuple (no list) para que el caller no mute el resultado cacheado
     return tuple(
         {"text": d["text"], "score": d["score"]}
         for d in search(query=query, top_k=top_k)
@@ -610,10 +625,10 @@ def cached_search(query: str, top_k: int) -&gt; tuple:
 <ul>
   <li>[ ] <code>strict: True</code> activado en la definicion de cada tool</li>
   <li>[ ] <code>model_validate_json</code> en el boundary cliente, no solo en el modelo</li>
-  <li>[ ] <code>max_iterations <= 8</code> y loop-detection por <code>(name, args)</code> repetido</li>
+  <li>[ ] <code>max_iterations &lt;= 8</code> y loop-detection por <code>(name, args)</code> repetido</li>
   <li>[ ] Timeout de 5-15s por tool, no global</li>
   <li>[ ] Tracing con <code>ToolCallRecord</code> serializado a tu store (Loki, BigQuery, lo que tengas)</li>
-  <li>[ ] Alertas en <code>error_rate > 5%</code> por tool y <code>p95_ms > 2 * SLO</code> definido</li>
+  <li>[ ] Alertas en <code>error_rate &gt; 5%</code> por tool y <code>p95_ms &gt; 2 * SLO</code> definido</li>
   <li>[ ] Allowlist explicita en cualquier tool que toque datos sensibles (SQL, filesystem, IAM)</li>
   <li>[ ] <code>tool_choice</code> fijado en <code>"required"</code> o un tool especifico en flujos criticos</li>
 </ul>

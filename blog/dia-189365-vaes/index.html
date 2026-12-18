@@ -153,7 +153,7 @@ $$
 <ul>
   <li>$\mu_j$ es la $j$-esima dimension del vector de medias producido por el encoder</li>
   <li>$\sigma_j^2$ es la $j$-esima dimension de la varianza (parametrizada como $\log \sigma^2$ en la red por estabilidad numerica)</li>
-  <li>$d$ es la dimension del espacio latente (en Stable Diffusion = 4 para <code>AutoencoderKL</code>)</li>
+  <li>$d$ es la dimension del espacio latente (en SD 1.x/SDXL el latente tiene 4 canales: para una imagen de $512{\times}512$, $d = 4 \cdot 64 \cdot 64 = 16{,}384$)</li>
   <li>El $-1$ y la suma $\sum$ agregan las contribuciones por dimension</li>
   <li>Los terminos $\mu_j^2$ y $\sigma_j^2$ penalizan que la distribucion se aleje del prior estandar</li>
 </ul>
@@ -166,8 +166,8 @@ $$
 <h2>2. Como diffusers.AutoencoderKL resuelve esto por vos</h2>
 <p><code>diffusers.AutoencoderKL</code> es la implementacion concreta que usa Stable Diffusion v1.5, SDXL, SD3, y la mayoria de modelos de difusion publicos. Su arquitectura es:</p>
 <ul>
-  <li><strong>Encoder</strong>: 4 bloques downsampling (cada uno /2) -> vector latente de 4 canales</li>
-  <li><strong>Decoder</strong>: espejo del encoder, con 4 bloques upsampling</li>
+  <li><strong>Encoder</strong>: 4 bloques, 3 de ellos con downsampling /2 ($2^3 = 8$x en total) -> latente de 4 canales (SD 1.x/SDXL; 16 en SD3 y FLUX)</li>
+  <li><strong>Decoder</strong>: espejo del encoder, con 3 upsamplings</li>
   <li><strong>Bottleneck</strong>: convoluciones residuales + self-attention en resoluciones bajas</li>
   <li><strong>Factor de compresion espacial</strong>: 8x. Una imagen de 512x512x3 se vuelve 64x64x4 en latente</li>
   <li><strong>Scale factor</strong>: 0.18215 (constante magica de SD v1.5 que escala el latente a una magnitud razonable para el UNet)</li>
@@ -180,8 +180,8 @@ $$
   <li>La distribucion diagonal gaussiana $q_\phi(z|x)$ (clase <code>DiagonalGaussianDistribution</code>)</li>
   <li>El truco de reparameterizacion</li>
   <li>El decoder $p_\theta(x|z)$</li>
-  <li>La perdida de reconstruccion en su entrenamiento</li>
-  <li>El scale factor 0.18215 aplicado automaticamente</li>
+  <li>El valor del scale factor guardado en <code>vae.config.scaling_factor</code> (0.18215 en SD 1.x). Ojo: <strong>no lo aplica solo</strong>, lo aplican los pipelines por fuera del VAE.</li>
+  <li>Lo que <strong>no</strong> trae: la perdida de entrenamiento (L1 + LPIPS + adversarial + KL) vive fuera de <code>diffusers</code>; si reentrenas, la escribes tu.</li>
 </ol>
 <p>Lo que tu tienes que hacer correctamente: las precondiciones de entrada (normalizacion a $[-1, 1]$), la aplicacion/remoción explicita del scale factor cuando operas manualmente fuera del pipeline de Stable Diffusion, y entender la diferencia entre <code>latent_dist.sample()</code> y <code>latent_dist.mode()</code> (el primero inyecta ruido, el segundo no).</p>
 <h2>3. diffusers.AutoencoderKL: Uso Directo y Casos de Control Fino</h2>
@@ -192,7 +192,7 @@ from torchvision import transforms
 
 # Carga del modelo
 vae = AutoencoderKL.from_pretrained(
-    "runwayml/stable-diffusion-v1-5",
+    "stable-diffusion-v1-5/stable-diffusion-v1-5",
     subfolder="vae",
     torch_dtype=torch.float16,
 ).to("cuda")
@@ -226,10 +226,10 @@ out = transforms.ToPILImage()(recon[0].cpu().float())
 out.save("recon.png")</code></pre>
 <p>Casos donde necesitas control fino:</p>
 <ul>
-  <li><strong>SDXL / SD3 / FLUX</strong>: el <code>scaling_factor</code> cambia. SDXL usa 0.13025, FLUX usa 0.3611.</li>
+  <li><strong>SDXL / SD3 / FLUX</strong>: el <code>scaling_factor</code> cambia. SDXL usa 0.13025; SD3 usa 1.5305 (con <code>shift_factor</code> 0.0609) y FLUX 0.3611 (con <code>shift_factor</code> 0.1159): ahi el latente se normaliza como $(z - \text{shift}) \cdot \text{scale}$.</li>
   <li><strong>Fine-tuning</strong>: si reentrenas el VAE, no asumas el scale factor constante.</li>
   <li><strong>Inpainting</strong>: algunas versiones usan VAEs distintos por checkpoint.</li>
-  <li><strong>Cuantizacion</strong>: <code>torch_dtype=torch.float16</code> ahorra VRAM pero degrada detalles finos en imagenes > 1024x1024.</li>
+  <li><strong>Cuantizacion</strong>: <code>torch_dtype=torch.float16</code> ahorra VRAM, pero en algunos VAEs (el de SDXL) las activaciones desbordan fp16 y dan NaN o imagenes negras (ver Problema 2).</li>
 </ul>
 <h2>4. Implementacion Production-Ready: VAEEncoderService</h2>
 <h3>4.1 Tipos y protocolos</h3>
@@ -344,8 +344,8 @@ class VAEEncoderService:
             )
         mean = latent.mean().item()
         std = latent.std().item()
-        # Despues de aplicar scaling_factor, magnitudes razonables en [-5, 5]
-        if abs(mean) &gt; 1.0 or std &lt; 0.1 or std &gt; 50.0:
+        # Despues de aplicar scaling_factor, el latente tiene std ~ 1
+        if abs(mean) &gt; 1.0 or std &lt; 0.5 or std &gt; 5.0:
             raise ValueError(
                 f"Latente con magnitudes sospechosas: mean={mean:.4f}, std={std:.4f}. "
                 f"Esperado: mean~0, std entre 0.5 y 5.0"
@@ -369,9 +369,10 @@ def kl_divergence_standard_normal(
 
     Verificacion numerica:
         - Si mu=0, logvar=0 -&gt; KL = 0  (distribucion identica al prior)
-        - Si mu=0, logvar=log(2) -&gt; KL por elem = 0.5 * log(2) = 0.3466
+        - Si mu=0, logvar=log(2) -&gt; KL por elem = 0.5 * (1 - log(2)) = 0.1534
     """
-    return -0.5 * torch.sum(1 + logvar - mu.pow(2) - logvar.exp(), dim=[1, 2, 3])
+    dims = list(range(1, mu.dim()))  # todas menos batch
+    return -0.5 * torch.sum(1 + logvar - mu.pow(2) - logvar.exp(), dim=dims)
 
 
 def latent_collapse_score(latents: torch.Tensor) -&gt; float:
@@ -394,7 +395,7 @@ if __name__ == "__main__":
     log2 = float(torch.log(torch.tensor(2.0)).item())
     logvar = torch.full((1, 4, 8, 8), log2)
     kl = kl_divergence_standard_normal(mu, logvar)
-    expected = 0.5 * 4 * 8 * 8 * log2  # = 11.0903
+    expected = 0.5 * (1.0 - log2) * 4 * 8 * 8  # = 39.2772 (0.1534 por elemento x 256)
     assert abs(kl.item() - expected) &lt; 1e-3, f"KL esperado {expected}, got {kl}"
     print("OK: verificacion numerica KL pasa")</code></pre>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
@@ -424,7 +425,7 @@ class ImageDataset(Dataset):
 
 def precompute_latents(image_dir: Path, output_dir: Path) -&gt; None:
     config = VAEConfig(
-        model_id="runwayml/stable-diffusion-v1-5",
+        model_id="stable-diffusion-v1-5/stable-diffusion-v1-5",
         subfolder="vae",
         revision="main",
         dtype=torch.float16,
@@ -436,15 +437,16 @@ def precompute_latents(image_dir: Path, output_dir: Path) -&gt; None:
 
     paths = sorted(image_dir.glob("*.jpg"))
     dataset = ImageDataset(paths)
-    loader = DataLoader(dataset, batch_size=1, num_workers=4)
+    # batch_size=None: sin collate (el default no sabe juntar imagenes PIL)
+    loader = DataLoader(dataset, batch_size=None, num_workers=4)
 
-    for i, img in enumerate(loader):
-        pil = transforms.ToPILImage()(img[0])
+    for i, pil in enumerate(loader):
         latent = service.encode(pil, mode=VAEMode.MODE)  # determinista
         service.validate_latent(latent)
 
-        # Guardamos como int8 comprimido (~ 32x mas chico que float32)
-        out = (latent[0].cpu().float().numpy() * 100).clip(-127, 127).astype("int8")
+        # float16: la mitad que float32 (int8 exige cuantizar con cuidado:
+        # el latente escalado llega a +-4 o +-5 y se satura facil)
+        out = latent[0].cpu().float().numpy().astype("float16")
         np.save(output_dir / f"{paths[i].stem}.npy", out)
 
         if i % 1000 == 0:
@@ -460,17 +462,16 @@ def precompute_latents(image_dir: Path, output_dir: Path) -&gt; None:
     z_a = service.encode(img_a, mode=VAEMode.MODE)
     z_b = service.encode(img_b, mode=VAEMode.MODE)
 
-    # Normalizar a la hiperesfera unitaria
-    z_a = z_a / z_a.norm(dim=1, keepdim=True)
-    z_b = z_b / z_b.norm(dim=1, keepdim=True)
-
-    dot = (z_a * z_b).sum(dim=1, keepdim=True).clamp(-1, 1)
+    # Angulo entre los dos latentes completos (aplanados); se interpolan los
+    # latentes ORIGINALES para no destruir su escala
+    a, b = z_a.flatten(), z_b.flatten()
+    dot = torch.dot(a / a.norm(), b / b.norm()).clamp(-1, 1)
     omega = torch.acos(dot)
     sin_omega = torch.sin(omega)
 
     result = []
     for t in torch.linspace(0, 1, steps):
-        # SLERP: la trayectoria queda sobre la hiperesfera
+        # SLERP: la norma se conserva aproximadamente a lo largo de la trayectoria
         z = (
             torch.sin((1 - t) * omega) / sin_omega * z_a
             + torch.sin(t * omega) / sin_omega * z_b
@@ -499,7 +500,7 @@ def precompute_latents(image_dir: Path, output_dir: Path) -&gt; None:
 </ol>
 <h3>Problema 2: NaN en el latente despues de unas pocas iteraciones</h3>
 <p><strong>Sintoma</strong>: <code>torch.isnan(latent).any()</code> devuelve True. Comienza con valores correctos y luego degenera.</p>
-<p><strong>Causa comun</strong>: precision mixta (fp16) sin safeguards. El producto <code>mu * epsilon</code> puede overflow-ear en fp16 cuando <code>mu</code> o <code>sigma</code> crecen mas alla de $\pm 65504$.</p>
+<p><strong>Causa comun</strong>: precision mixta (fp16) sin safeguards. Las activaciones internas del VAE (el decoder de SDXL es el caso famoso) pueden desbordar el rango de fp16 (maximo $65504$) y producir Inf/NaN.</p>
 <p><strong>Deteccion</strong>:</p>
 <pre><code class="language-python">def check_nan_inf(latent: torch.Tensor) -&gt; None:
     if torch.isnan(latent).any():
@@ -527,15 +528,15 @@ def precompute_latents(image_dir: Path, output_dir: Path) -&gt; None:
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>7.1 VAE tiling para imagenes grandes</h3>
-<p>Si necesitas codificar una imagen 2048x2048, el encoder la reduce a 256x256x4 en latente, pero el costo de VRAM del decoder es el problema. <code>enable_tiling()</code> divide el decode en tiles y los une. Costo: 20-30% mas tiempo. Beneficio: podes correr imagenes 4K en GPUs con 8GB sin que reviente la VRAM.</p>
+<p>Si necesitas codificar una imagen 2048x2048, el encoder la reduce a 256x256x4 en latente, pero el costo de VRAM del decoder es el problema. <code>enable_tiling()</code> divide el decode en tiles y los une. Costo: algo mas de tiempo (mide cuanto). Beneficio: podes correr imagenes de varios megapixeles en GPUs con pocos GB sin que reviente la VRAM.</p>
 <pre><code class="language-python"># Para imagenes &gt; 1024x1024, el tiling es obligatorio
 vae.enable_tiling()
 vae.enable_slicing()  # idem para encode en batch</code></pre>
 <h3>7.2 Precomputo de latentes + almacenamiento en disco</h3>
-<p>El truco que mas impacta entrenamiento: nunca entrenes tu diffusion model sobre imagenes RGB directas. Precomputa los latentes con el VAE congelado una vez, y entrena el UNet sobre el espacio latente. Ahorras el costo del VAE en cada iteracion de training y reduces el dataset 48x en espacio en disco.</p>
-<p><strong>Trade-off</strong>: pierdes flexibilidad para data augmentation geometrica despues del encode (rotaciones grandes, crops agresivos). Pero rotaciones pequenas (< 5 grados) y flips horizontales si funcionan porque son operaciones aproximadamente lineales en el espacio latente.</p>
+<p>El truco que mas impacta entrenamiento: nunca entrenes tu diffusion model sobre imagenes RGB directas. Precomputa los latentes con el VAE congelado una vez, y entrena el UNet sobre el espacio latente. Ahorras el costo del VAE en cada iteracion de training y reduces 48x el numero de valores por imagen (ojo: contra un JPEG comprimido el latente no ocupa menos en disco; el ahorro real es de computo).</p>
+<p><strong>Trade-off</strong>: pierdes flexibilidad para data augmentation geometrica despues del encode (rotaciones grandes, crops agresivos). Los flips horizontales suelen funcionar porque el latente conserva la estructura espacial (decodificar el latente volteado da aproximadamente la imagen volteada); las rotaciones, validalas visualmente antes de confiar.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
-<p>El <code>AutoencoderKL</code> no es "el VAE" teorico del paper de Kingma & Welling. Es una bestia concreta con quirks especificos: un scale factor magico, una precondicion $[-1, 1]$, un factor de compresion 8x, y exactamente 4 canales latentes. Si no entiendes eso, lo que entrenes va a ser un misterio que rompe de formas no obvias.</p>
+<p>El <code>AutoencoderKL</code> no es "el VAE" teorico del paper de Kingma & Welling. Es una bestia concreta con quirks especificos: un scale factor magico, una precondicion $[-1, 1]$, un factor de compresion 8x, y 4 canales latentes (SD 1.x/SDXL; 16 en SD3 y FLUX). Si no entiendes eso, lo que entrenes va a ser un misterio que rompe de formas no obvias.</p>
 <p>Mini-checklist antes de poner un VAE en produccion:</p>
 <ul>
   <li>Verificar el <code>scaling_factor</code> correcto para tu modelo especifico (no hardcodear 0.18215 a ciegas)</li>

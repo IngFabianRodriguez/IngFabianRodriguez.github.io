@@ -124,7 +124,7 @@ nav {
   <article class="article-body">
 <h2>Introduccion: cuando el prompt escrito ya no alcanza</h2>
 <p>parce, hay un dolor muy puntual en produccion que todos hemos vivido. Llevas tres horas ajustando un prompt de Stable Diffusion para que el personaje salga con la cara correcta. Le metes "round face, dark brown hair, slim build, middle-aged latin woman". Pruebas "photograph, 35mm, canon eos r5, soft light". Subes CFG, lo bajas, cambias el seed, nada. Lo que sale es "casi correcto" — el modelo entendio la idea general pero la cara, el estilo, la composicion, ninguno coincide con lo que vos necesitas para entregar.</p>
-<p>Aqui aparecen dos salidas conocidas: entrenar un LoRA (toma horas, requiere dataset curado, hay que afinar hiperparametros hasta que el sujeto no se "comieron" el modelo) o lanzar ControlNet (buenisimo para pose, mediocre para estilo o identidad facial). Lo que muchos seniors pasamos por alto por demasiado tiempo es una tercera via que lleva en produccion desde 2023: <strong>IP-Adapter</strong> (Ye et al., Tencent ARC Lab). Esa vaina te permite darle al modelo una imagen de referencia al lado del texto y el modelo integra ambas senales en inference time, sin reentrenar nada, sin dataset, sin espera.</p>
+<p>Aqui aparecen dos salidas conocidas: entrenar un LoRA (toma horas, requiere dataset curado, hay que afinar hiperparametros hasta que el sujeto no se "comieron" el modelo) o lanzar ControlNet (buenisimo para pose, mediocre para estilo o identidad facial). Lo que muchos seniors pasamos por alto por demasiado tiempo es una tercera via que lleva en produccion desde 2023: <strong>IP-Adapter</strong> (Ye et al., Tencent AI Lab). Esa vaina te permite darle al modelo una imagen de referencia al lado del texto y el modelo integra ambas senales en inference time, sin reentrenar nada, sin dataset, sin espera.</p>
 <p>Este articulo abre la caja negra: la matematica del decoupled cross-attention (la innovacion real del paper), el camino del tensor desde el JPEG de referencia hasta el UNet, y codigo production-grade que podes copiar hoy a tu pipeline. Pensa en el deploy de un feature de generacion consistente de personajes o de catalogo de e-commerce.</p>
 <h2>1. Que es IP-Adapter? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana: el tatuador del barrio</h3>
@@ -140,7 +140,7 @@ $$Z_{\text{text}} = \text{softmax}\left(\frac{Q \cdot K_{\text{text}}^T}{\sqrt{d
   <li>$Q \in \mathbb{R}^{N \times d}$ es la matriz de queries, proyectada desde los features latentes del UNet via $Q = W^Q \cdot z$, donde $z$ es el feature map del paso de denoising actual.</li>
   <li>$K_{\text{text}} \in \mathbb{R}^{L_t \times d}$ es la matriz de keys del texto, donde $L_t$ es el numero de tokens del prompt. Se calcula como $K_{\text{text}} = W^K_{\text{text}} \cdot c_{\text{text}}$, con $c_{\text{text}}$ siendo los embeddings de texto del CLIP text encoder del modelo.</li>
   <li>$V_{\text{text}} \in \mathbb{R}^{L_t \times d}$ es la matriz de values del texto, $V_{\text{text}} = W^V_{\text{text}} \cdot c_{\text{text}}$.</li>
-  <li>$d$ es la dimension del espacio latente (768 en SD 1.5, 1280 en SDXL).</li>
+  <li>$d$ es la dimension de queries y keys por cabeza de atencion (los embeddings de texto de entrada tienen dimension 768 en SD 1.5 y 2048 en SDXL).</li>
   <li>El softmax es a lo largo del eje de tokens (la ultima dimension).</li>
 </ul>
 <p>La innovacion del paper de IP-Adapter es desacoplar esta atencion en dos pathways que comparten queries pero tienen K y V distintos:</p>
@@ -148,7 +148,7 @@ $$Z_{\text{new}} = \underbrace{\text{softmax}\left(\frac{Q K_{\text{text}}^T}{\s
 <p>Donde:</p>
 <ul>
   <li>$K_{\text{image}}, V_{\text{image}}$ vienen de proyecciones NUEVAS $W^K_{\text{image}}, W^V_{\text{image}}$ entrenadas en paralelo con un image encoder.</li>
-  <li>$\lambda$ es el peso (en produccion entre 0.0 y 1.0, default 0.5–0.6 para SDXL).</li>
+  <li>$\lambda$ es el peso (en produccion entre 0.0 y 1.0; el default de <code>diffusers</code> es 1.0 y para SDXL suele bajarse a 0.5-0.6).</li>
   <li>$Q$ se comparte entre ambos pathways. Esto es lo que llaman <em>decoupled</em>: solo cambian las K y V, nunca la consulta.</li>
   <li>El text pathway queda <strong>congelado</strong>, no se toca durante el entrenamiento del adapter. Por eso el modelo no olvida como seguir instrucciones.</li>
 </ul>
@@ -156,7 +156,7 @@ $$Z_{\text{new}} = \underbrace{\text{softmax}\left(\frac{Q K_{\text{text}}^T}{\s
 <h2>2. Como IP-Adapter resuelve esto por vos</h2>
 <p>El pipeline tiene cinco componentes, los pongo en linea porque es importante que sepas en que punto el tensor es que cosa:</p>
 <pre><code class="language-text">+-----------------+      +-------------------+      +-------------------+
-|  Reference PIL  | ---&gt; |  CLIP ViT-L/14    | ---&gt; |  Image Projection |
+|  Reference PIL  | ---&gt; |  CLIP ViT-H/14    | ---&gt; |  Image Projection |
 |  Image (H,W,3)  |      |  (image encoder)  |      |  (trainable MLP)  |
 +-----------------+      +-------------------+      +-------------------+
                                                               |
@@ -172,8 +172,8 @@ $$Z_{\text{new}} = \underbrace{\text{softmax}\left(\frac{Q K_{\text{text}}^T}{\s
         +-------------------+      |  (suma con lambda al pathway    |
                                     |   de texto en cada UNet block)  |
                                     +---------------------------------+</code></pre>
-<p>Cuatro tokens es lo minimo viable (vanilla IP-Adapter). La variante PLUS proyecta a 16 tokens usando un image encoder mas grande (ViT-H o ViT-bigG), lo cual preserva detalles finos de composicion y estilo. La variante Face usa los mismos 16 tokens pero entrenada adicionalmente con un dataset de caras, lo cual mejora la fidelidad de identidad.</p>
-<p><strong>Como se entrena</strong>: el image encoder (CLIP ViT-L/14) va congelado. Solo se entrenan las proyecciones $W^K_{\text{image}}, W^V_{\text{image}}$ y la red de proyeccion. Esto es lo que hace que el adaptador pese ~740 MB para SDXL y no gigabytes.</p>
+<p>Cuatro tokens es lo minimo viable (vanilla IP-Adapter: un embedding global de la imagen proyectado a 4 tokens). La variante PLUS parte de los patch embeddings del encoder (OpenCLIP ViT-H/14) y los resume en 16 tokens con un bloque tipo Perceiver Resampler, lo cual preserva detalles finos de composicion y estilo. La variante Face usa esa misma arquitectura PLUS pero esta pensada para recortes de cara, lo cual mejora la fidelidad de identidad.</p>
+<p><strong>Como se entrena</strong>: el image encoder (OpenCLIP ViT-H/14 o ViT-bigG/14, segun la variante) va congelado. Solo se entrenan las proyecciones $W^K_{\text{image}}, W^V_{\text{image}}$ y la red de proyeccion. Esto es lo que hace que el adaptador pese del orden de 0.7 GB para SDXL (mucho menos en SD 1.5) y no decenas de gigabytes.</p>
 <p><strong>Como se usa en inference</strong>: por defecto, el image encoder corre una sola vez por generacion (no en cada paso de denoising). Los tokens proyectados se reutilizan en los 30 pasos del scheduler. Esto es importante para latencia.</p>
 <h2>3. IP-Adapter: Uso Directo y Casos de Control Fino</h2>
 <p>El camino minimo viable con diffusers actuales (>= 0.30):</p>
@@ -222,31 +222,31 @@ image.save("output.png")</code></pre>
 <tbody>
 <tr>
   <td><code>ip-adapter_sdxl.bin</code></td>
-  <td>CLIP ViT-L/14</td>
+  <td>OpenCLIP ViT-bigG/14</td>
   <td>4</td>
-  <td>Estilo general, base</td>
-  <td>~230 MB</td>
+  <td>Estilo general, base (requiere <code>image_encoder_folder="sdxl_models/image_encoder"</code> en <code>load_ip_adapter</code>)</td>
+  <td>~0.7 GB</td>
 </tr>
 <tr>
   <td><code>ip-adapter_sdxl_vit-h.bin</code></td>
   <td>CLIP ViT-H/14</td>
   <td>4</td>
   <td>Mejor fidelidad, mismo costo</td>
-  <td>~810 MB</td>
+  <td>~0.7 GB</td>
 </tr>
 <tr>
   <td><code>ip-adapter-plus_sdxl_vit-h.bin</code></td>
   <td>CLIP ViT-H/14</td>
   <td>16</td>
   <td>Composicion detallada</td>
-  <td>~810 MB</td>
+  <td>~0.85 GB</td>
 </tr>
 <tr>
   <td><code>ip-adapter-plus-face_sdxl_vit-h.bin</code></td>
   <td>CLIP ViT-H/14</td>
   <td>16</td>
   <td>Identidad facial humana</td>
-  <td>~810 MB</td>
+  <td>~0.85 GB</td>
 </tr>
 <tr>
   <td><code>ip-adapter-faceid</code> (repo aparte)</td>
@@ -308,6 +308,9 @@ class IPAdapterEngine:
             self._current_slots = []
             return
 
+        if self._current_slots:  # recarga limpia: evita apilar adapters
+            self.pipe.unload_ip_adapter()
+
         # diffusers &gt;= 0.30 acepta listas en load_ip_adapter
         repos, subfolders, weights = zip(*(s.resolve() for s in slots))
         # El zip puede tener None en subfolders (FaceID no usa subfolder),
@@ -319,8 +322,8 @@ class IPAdapterEngine:
             subfolder=list(subfolders),
             weight_name=list(weights),
         )
-        # set_ip_adapter_scale espera una lista por batch
-        scales = [[s.scale for s in slots]]
+        # set_ip_adapter_scale: un float, o una lista con una escala por adapter
+        scales = [s.scale for s in slots]
         self.pipe.set_ip_adapter_scale(scales)
         self._current_slots = list(slots)
 
@@ -353,7 +356,7 @@ class IPAdapterEngine:
             **kwargs,
         )
         return result.images[0]</code></pre>
-<p><strong>Verificacion numerica (comentada en el codigo de abajo)</strong>: para el caso comun con <code>ip-adapter_sdxl.bin</code> y un ref de 512x512, el <code>load_ip_adapter</code> agrega ~230 MB de VRAM al modelo base SDXL FP16 (~6.9 GB). En una A100 de 40 GB o una 4090 de 24 GB te quedan ~28 GB libres para batch.</p>
+<p><strong>Orden de magnitud</strong> (ilustrativo, no medido aqui): el IP-Adapter agrega al modelo base SDXL FP16 (~7 GB) los pesos del adapter (cientos de MB) y el image encoder CLIP (del orden de GB). En una 4090 de 24 GB queda bastante menos margen para batch que en una A100 de 40 GB. Mide el pico real con <code>torch.cuda.max_memory_allocated()</code>.</p>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
 <p>Tres utilidades concretas que metimos a nuestro stack en produccion para evitar regresiones silenciosas:</p>
 <pre><code class="language-python">import numpy as np
@@ -377,9 +380,9 @@ class IPAdapterVerifier:
         return embeds / embeds.norm(dim=-1, keepdim=True)
 
     def cosine(self, generated: Image.Image, reference: Image.Image) -&gt; float:
-        # Similitud coseno en el espacio CLIP. &gt;0.78 sugiere buena
-        # preservacion de contenido. &lt;0.55 indica que el modelo ignoro
-        # la imagen de referencia.
+        # Similitud coseno en el espacio CLIP. Umbrales orientativos (calibralos
+        # con tu caso): valores altos sugieren buena preservacion de contenido;
+        # valores bajos, que el modelo ignoro la imagen de referencia.
         g = self.encode(generated)
         r = self.encode(reference)
         return float((g @ r.T).item())
@@ -397,8 +400,8 @@ class IPAdapterVerifier:
         g = self.encode(generated)
         sim_text = float((g @ text_emb.T).item())
         return {
-            "ip_similarity": round(sim_image, 4),       # tipico: 0.65-0.85
-            "text_alignment": round(sim_text, 4),       # tipico: 0.25-0.35
+            "ip_similarity": round(sim_image, 4),       # orientativo (no medido aqui): 0.65-0.85
+            "text_alignment": round(sim_text, 4),       # orientativo (no medido aqui): 0.25-0.35
             "scale_health": "ok" if sim_image &gt; 0.65 else "too_low_or_ignoring",
         }
 
@@ -435,14 +438,13 @@ for i, scene in enumerate(scenes):  # 20 prompts distintos
     report = verifier.render_quality_report(scene, img, ref)
     # Regla: si ip_similarity &lt; 0.60 reintentamos con scale=0.65
     if report["ip_similarity"] &lt; 0.60:
-        engine.configure([
-            IPAdapterSlot(IPAdapterVariant.SDXL_PLUS_FACE_VITH, scale=0.65),
-        ])
+        engine.pipe.set_ip_adapter_scale(0.65)  # no recarga los pesos
         img = engine.generate(prompt=scene, ip_adapter_image=ref, seed=42 + i)
+        engine.pipe.set_ip_adapter_scale(0.55)  # vuelve a la escala base
         report = verifier.render_quality_report(scene, img, ref)
     img.save(f"output_{i:02d}.png")
     print(f"[{i:02d}] {report}")  # Loggeo para audit</code></pre>
-<p>Esto te da 20 imagenes consistentes de personaje en <5 min en una 4090, sin entrenar un LoRA.</p>
+<p>Esto te da 20 imagenes con la misma referencia de personaje, en el orden de pocos minutos en una 4090 (estimacion, no medicion) y sin entrenar un LoRA.</p>
 <p><strong>5.2 Style transfer con control fino</strong></p>
 <pre><code class="language-python"># Combinamos un adapter de estilo + uno de contenido
 engine.configure([
@@ -454,8 +456,8 @@ result = engine.generate(
     ip_adapter_image=[style_ref, composition_ref],
     num_inference_steps=35,
 )</code></pre>
-<p>Las escalas actuan como perillas independientes. Es una composicion ponderada de dos senales que la nueva cross-attention aprende a balancear.</p>
-<p><strong>5.3 Verificacion numerica manual</strong>: con los adapters de arriba y un style_ref + composition_ref bien elegidos, las similitudes tipicas son:</p>
+<p>Las escalas actuan como perillas independientes. Es una suma ponderada de dos senales: cada adapter aporta su pathway de imagen a la cross-attention con su propia escala (en inferencia no hay nada que aprender).</p>
+<p><strong>5.3 Verificacion numerica manual</strong>: con los adapters de arriba y un style_ref + composition_ref bien elegidos, los rangos orientativos (no medidos aqui, calibralos con tu caso) son:</p>
 <ul>
   <li><code>cosine(generated, style_ref)</code> -> 0.70 a 0.82</li>
   <li><code>cosine(generated, composition_ref)</code> -> 0.62 a 0.74</li>
@@ -469,15 +471,15 @@ result = engine.generate(
 <p>Soluciones:</p>
 <ol>
   <li>Bajamos <code>scale</code> a 0.45-0.55 y reintentamos.</li>
-  <li>Si la imagen de referencia tiene composicion fuerte, cambiar a la variante PLUS que distribuye mejor la influencia sobre 16 tokens en lugar de 4.</li>
+  <li>Si solo queres estilo y la imagen de referencia tiene composicion fuerte, usa la variante base (4 tokens): transmite menos detalle que PLUS (16 tokens), que sigue la referencia mas de cerca.</li>
   <li>Subimos <code>guidance_scale</code> a 6.5-7.5 para que el texto pese mas relativo a la imagen.</li>
 </ol>
 <p><strong>Problema 2 — "Identidad drift" en rostros</strong></p>
 <p>Sintoma: subi la variante Plus-Face y aun asi la cara cambia entre generaciones.</p>
-<p>Reproduccion: corres el mismo prompt 5 veces con <code>seed=42</code> y <code>scale=0.6</code>, las 5 caras son similares pero no identicas. Esto pasa porque el dataset de entrenamiento de Plus-Face es WebFace y tiene bias hacia rasgos asiaticos.</p>
+<p>Reproduccion: corres el mismo prompt 5 veces con seeds distintas y <code>scale=0.6</code>, las 5 caras son similares pero no identicas. Esto pasa porque IP-Adapter condiciona con un embedding CLIP semantico, no con un embedding de identidad: captura el parecido general, no la identidad exacta.</p>
 <p>Soluciones:</p>
 <ol>
-  <li>Cambiar a la variante FaceID (<code>IPAdapterVariant.FACEID</code>) que usa InsightFace ArcFace para el embedding. Para identidad rigurosa, es la unica opcion.</li>
+  <li>Cambiar a la variante FaceID (<code>IPAdapterVariant.FACEID</code>) que usa InsightFace ArcFace para el embedding. Esta pensada para identidad rigurosa, y requiere pasar los embeddings de InsightFace como <code>ip_adapter_image_embeds</code>, no una imagen.</li>
   <li>Limpiamos el peso: corres <code>image_encoder</code> standalone sobre <code>ref</code> y verificamos que el embedding sea estable (<code>l2_norm</code> constante en multiples pasadas).</li>
   <li>Si la cara se parece a la referencia pero no es la misma, sube <code>scale</code> de Plus-Face a 0.7 y desactiva cualquier LoRA activo en el UNet.</li>
 </ol>
@@ -488,14 +490,17 @@ result = engine.generate(
 <ol>
   <li>Verifica que <code>set_ip_adapter_scale</code> recibio una lista con el mismo largo que la cantidad de adapters. Si escalas son un float y no una lista, diffusers lo broadcast y todos los adapters reciben el mismo peso (escala compartida).</li>
   <li>Cambia el orden en <code>load_ip_adapter</code>: el orden de las listas debe coincidir 1:1 con <code>set_ip_adapter_scale</code>. El bug tipico aqui es que FaceID necesita subfolder vacio pero el resto usa subfolder real, y la indexacion se desincroniza.</li>
-  <li>Si el adapter conflictivo es el PLUS, prueba cargar primero el Face y luego el PLUS: el orden cambia ligeramente el balance en atencion concurrente.</li>
+  <li>Si el adapter conflictivo es el PLUS, probalo solo y comparalo; despues bajale la escala al que domina.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>7.1 Cache de image embeddings entre generaciones</strong></p>
 <p>El image encoder corre una vez por llamada. Si tenes un mismo ref para 100 prompts, eso son 100 pasadas CLIP. La optimizacion es cachearlo por hash de la imagen:</p>
 <pre><code class="language-python">import hashlib
 from pathlib import Path
+
+import numpy as np
 import torch
+from PIL import Image
 
 class EmbeddingCache:
     def __init__(self, engine: IPAdapterEngine, cache_dir: str = "./emb_cache"):
@@ -509,30 +514,24 @@ class EmbeddingCache:
 
     @torch.no_grad()
     def get_embeds(self, image: Image.Image) -&gt; list:
-        """Devuelve [negative_embeds, positive_embeds] en el formato que
-        diffusers espera para ip_adapter_image_embeds."""
+        """Embeddings listos para ip_adapter_image_embeds (uno por adapter, con el
+        embedding negativo ya concatenado para classifier-free guidance). La clave
+        del cache deberia incluir tambien los adapters cargados."""
         h = self._hash(image)
         path = self.cache_dir / f"{h}.pt"
         if path.exists():
             data = torch.load(path, map_location=self.engine.device)
             return [d.to(self.engine.dtype) for d in data]
 
-        # Calculamos via el image encoder interno del pipe
-        from transformers import CLIPImageProcessor
-        processor = CLIPImageProcessor.from_pretrained(
-            "h94/IP-Adapter", subfolder="image_processor"
+        embeds = self.engine.pipe.prepare_ip_adapter_image_embeds(
+            ip_adapter_image=image,
+            ip_adapter_image_embeds=None,
+            device=self.engine.device,
+            num_images_per_prompt=1,
+            do_classifier_free_guidance=True,
         )
-        pixel = processor(image, return_tensors="pt").pixel_values.to(
-            self.engine.device, dtype=self.engine.dtype,
-        )
-        pos = self.engine.pipe.image_encoder(pixel).image_embeds
-        # El "negative" se computa con una imagen en blanco. Esto es una
-        # simplificacion: la convencion del paper es pasar un embedding
-        # neutro o el del unconditional prompt. Para uso real, computalo
-        # una vez sobre una imagen 1x1 negra.
-        neg = torch.zeros_like(pos)
-        torch.save([neg.cpu(), pos.cpu()], path)
-        return [neg, pos]
+        torch.save([e.cpu() for e in embeds], path)
+        return embeds
 
 # Uso:
 cache = EmbeddingCache(engine)
@@ -543,15 +542,15 @@ for prompt in prompts:
         ip_adapter_image_embeds=embeds,  # salta el image encoder
         seed=42,
     )</code></pre>
-<p>Trade-off honesto: ahorras ~80 ms por generacion (la pasada CLIP), pero introduces un disco lookup y un poco de complejidad. Si tu volumen es >50 generaciones por minuto con el mismo ref, vale la pena. Si son 5 generaciones por hora, no.</p>
+<p>Trade-off honesto: ahorras una pasada del image encoder por generacion (poco frente a los pasos del UNet: medilo en tu hardware), pero introduces un disco lookup y un poco de complejidad. Si tu volumen es alto con el mismo ref, puede valer la pena. Si son 5 generaciones por hora, no.</p>
 <p><strong>7.2 Multi-IP-Adapter con mascaras regionales</strong></p>
-<p>Si queres que el adapter A influya solo en una region (cara, producto) y el adapter B en otra (fondo, estilo), la combinacion directa no lo hace. Necesitas regional prompting manual o un ControlNet adicional con mascara. Esto excede el alcance de IP-Adapter puro pero es el siguiente paso natural cuando llegas al limite de la herramienta.</p>
+<p>Si queres que el adapter A influya solo en una region (cara, producto) y el adapter B en otra (fondo, estilo), diffusers lo soporta con mascaras por adapter: las preprocesas con <code>IPAdapterMaskProcessor</code> y las pasas en <code>cross_attention_kwargs={"ip_adapter_masks": masks}</code> (una mascara por adapter). Sin mascaras, cada adapter influye en toda la imagen. Verifica la firma exacta en la version de <code>diffusers</code> que uses.</p>
 <h2>Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
-  <li><strong>IP-Adapter NO reentrena el modelo</strong>. Es un adapter: ~740 MB de parametros entrenados, el resto del modelo queda congelado. Tu LoRA sigue funcionando encima.</li>
+  <li><strong>IP-Adapter NO reentrena el modelo</strong>. Es un adapter: del orden de 0.7 GB de pesos entrenados (SDXL), el resto del modelo queda congelado. Tu LoRA sigue funcionando encima.</li>
   <li><strong>El truco matematico es decoupled cross-attention</strong>: las mismas Q attending a K,V de texto y K,V de imagen por separado, sumadas con $\lambda$. Por eso no degrada el seguimiento del prompt.</li>
   <li><strong>En produccion lo que importa es el control fino de $\lambda$</strong> (scale 0.4-0.7 sweet spot) y la eleccion de variante (Plus para composicion, Plus-Face o FaceID para identidad, base para todo lo demas).</li>
-  <li><strong>El cache de embeddings</strong> convierte un cuello de ~100 ms en 0 ms por generacion cuando reutilizas la referencia. En un pipeline de 50 imagenes con el mismo ref son 5 segundos recuperados de un plumazo.</li>
+  <li><strong>El cache de embeddings</strong> te ahorra una pasada del image encoder por generacion cuando reutilizas la referencia: es poco frente a los 30 pasos del UNet (medilo en tu hardware), asi que no esperes milagros.</li>
   <li><strong>Mide siempre</strong> con <code>IPAdapterVerifier</code> la similitud coseno. Sin esa metrica, estas tuneando a ciegas y dependes del "ojimetro".</li>
 </ul>
 <p><strong>Mini-checklist antes de poner IP-Adapter en produccion</strong>:</p>
@@ -564,7 +563,6 @@ for prompt in prompts:
   <li>[ ] Si combinas adapters, verificas que <code>set_ip_adapter_scale</code> reciba lista del mismo tamano</li>
 </ul>
 <p>de una, mete esto al pipeline hoy. La proxima vez que un product manager te pida "consistencia de personaje entre 20 imagenes en una hora" le entregas de una sin sudar.</p>
-<p>Archivo guardado en C:\Users\mccra\AppData\Local\Temp\opencode\day-195-agent-output.md</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-194365-controlnet/">Anterior</a>

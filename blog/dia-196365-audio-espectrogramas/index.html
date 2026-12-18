@@ -151,7 +151,7 @@ $$
 $$
 S_{dB}[m, k] = 10 \cdot \log_{10}\left(\frac{S[m, k]}{S_{ref}}\right)
 $$
-<p>Donde $S_{ref}$ es una potencia de referencia. Librosa usa <code>ref=np.max</code> por defecto, lo que significa que el pico maximo del espectrograma queda en 0 dB y el resto es negativo (entre 0 y -80 dB tipicamente). El parametro <code>top_db=80.0</code> recorta todo lo que este 80 dB por debajo del maximo, porque ese ruido de fondo no aporta senal.</p>
+<p>Donde $S_{ref}$ es una potencia de referencia. Librosa usa <code>ref=1.0</code> por defecto; con <code>ref=np.max</code>, que es lo que usamos aqui, el pico maximo del espectrograma queda en 0 dB y el resto es negativo (entre 0 y -80 dB tipicamente). El parametro <code>top_db=80.0</code> recorta todo lo que este 80 dB por debajo del maximo, porque ese ruido de fondo no aporta senal.</p>
 <h2>2. Como <code>librosa.display.specshow</code> resuelve esto por vos</h2>
 <p><code>specshow</code> no calcula el espectrograma — eso lo hace <code>librosa.stft</code> o <code>librosa.feature.melspectrogram</code>. Lo que hace <code>specshow</code> es tomar una matriz 2D de magnitudes y pintarla en un eje de matplotlib con las unidades correctas. El truco que la hace indispensable es la conversion automatica de indices de frame a tiempo y de bins de FFT a frecuencia, respetando el <code>sr</code> y <code>hop_length</code>.</p>
 <pre><code class="language-text">  +-------------------------------------------------------------+
@@ -169,8 +169,8 @@ $$
   |     v                          v                           |
   |  +-------------------+     +---------------------------+    |
   |  | x_axis='time'     |     | y_axis in {linear, log,   |    |
-  |  |   -&gt; sec          |     |   mel, logmel, chroma,    |    |
-  |  | x_axis='s'        |     |   fft_note, fft_semi...}  |    |
+  |  |   -&gt; sec          |     |   mel, chroma, fft_note,  |    |
+  |  | x_axis='samples'  |     |   cqt_hz...}              |    |
   |  |   -&gt; samples      |     +---------------------------+    |
   |  +-------------------+              |                      |
   |                                     v                      |
@@ -202,7 +202,7 @@ img = librosa.display.specshow(
     sr=sr,
     hop_length=512,
     x_axis="time",          # 'time' | 's' | 'ms' | 'frames' | None
-    y_axis="log",           # 'linear' | 'log' | 'mel' | 'logmel'
+    y_axis="log",           # 'linear' | 'log' | 'mel'
     cmap="magma",           # cualquier colormap perceptualmente uniforme
     ax=ax,
     vmin=-80.0,             # piso explicito para reproducibilidad
@@ -217,7 +217,7 @@ plt.tight_layout()</code></pre>
 <ul>
   <li><code>vmin</code> y <code>vmax</code> explicitos. Si no los pones, matplotlib los infiere del min/max del array. Eso hace que dos audios distintos con distinta energia tengan rangos visuales distintos y rompe la comparacion entre batches. Para visualizacion reproducible, fijalos siempre en <code>-80.0</code> y <code>0.0</code>.</li>
   <li><code>cmap="magma"</code> o <code>"viridis"</code>. Son perceptualmente uniformes, a diferencia de <code>jet</code> que es el default historico pero distorsiona la percepcion del dato.</li>
-  <li><code>y_axis="mel"</code> o <code>"logmel"</code>. Si vas a meter el espectrograma a un modelo de deep learning, lo que va a ver la red es el espectrograma Mel. Renderizar en esa misma escala en el plot de debugging hace que lo que vos ves sea lo que ve el modelo.</li>
+  <li><code>y_axis="mel"</code>. Si vas a meter el espectrograma a un modelo de deep learning, lo que va a ver la red es el espectrograma Mel. Renderizar en esa misma escala en el plot de debugging hace que lo que vos ves sea lo que ve el modelo.</li>
 </ul>
 <h2>4. Implementacion Production-Ready: SpectroCache</h2>
 <p>Cuando estas sirviendo un pipeline de audio y necesitas producir visualizaciones reproducibles para auditoria y debugging, lo que NO queres es que cada llamada recalcule el STFT y reescale el plot. Esto es <code>SpectroCache</code>: una clase que precomputa el espectrograma una vez, lo cachea, y expone metodos de visualizacion y verificacion.</p>
@@ -238,7 +238,7 @@ Spectrogram = NewType("Spectrogram", NDArray[np.float32])  # ya en dB
 
 # Ejes soportados por specshow
 XAxis = Literal["time", "s", "ms", "frames"]
-YAxis = Literal["linear", "log", "mel", "logmel"]
+YAxis = Literal["linear", "log", "mel"]
 
 # Configuracion inmutable del pipeline
 @dataclass(frozen=True, slots=True)
@@ -295,6 +295,7 @@ class SpectroCache:
         cfg = self._config
         return (
             f"n{cfg.n_fft}_h{cfg.hop_length}_m{cfg.n_mels}"
+            f"_f{cfg.fmin:g}-{cfg.fmax:g}_t{cfg.top_db:g}"
             f"_sr{self._sr}_d{digest}.npy"
         )
 
@@ -401,6 +402,8 @@ def render(
         cmap="magma",
         vmin=-cfg.top_db,
         vmax=cfg.ref_db,
+        fmin=cfg.fmin,
+        fmax=cfg.fmax,
         ax=ax,
     )
     ax.set_title(title)
@@ -412,6 +415,7 @@ def render(
 <p><strong>Caso 1: Validacion visual antes de entrenar un clasificador.</strong> Esto es lo que SIEMPRE deberias correr antes de meterle 200 horas de audio a una red. Generas un mosaico de 16 espectrogramas aleatorios de tu dataset, lo guardas como PNG, y lo revisas visualmente.</p>
 <pre><code class="language-python">import librosa
 import matplotlib.pyplot as plt
+import numpy as np
 
 cfg = SpectroConfig(n_fft=2048, hop_length=512, n_mels=128)
 engine = SpectroCache(cfg, sr=SampleRate(22050))
@@ -449,7 +453,7 @@ def detect_spectral_anomaly(
 
     e_test = S_test.mean(axis=1)
     e_base = S_base.mean(axis=1)
-    sigma = e_base.std(axis=0) + 1e-9
+    sigma = S_base.std(axis=1) + 1e-9
 
     z = (e_test - e_base) / sigma
     anomaly_bins = np.where(z &gt; threshold_sigma)[0]
@@ -458,7 +462,7 @@ def detect_spectral_anomaly(
     return [(float(freqs[i]), float(e_test[i]), float(z[i])) for i in anomaly_bins]
 
 # Verificacion: para sr=22050, n_fft=4096, un bin = 22050/4096 ~= 5.38 Hz
-# Si devuelve [(7200.0, -25.3, 4.2)], sabes que la anomalia esta en 7.2 kHz con
+# Si devuelve [(7203.0, -25.3, 4.2)], sabes que la anomalia esta en 7.2 kHz con
 # magnitud -25 dB y 4.2 sigmas por encima del baseline. Eso es accionable.</code></pre>
 <p><strong>Caso 3: Comparacion A/B entre dos versiones de un modelo.</strong> Cuando cambias el preprocesamiento (ej: pasas de STFT crudo a Mel), quieres ver si la entrada al modelo cambio materialmente. Grafica ambos espectrogramas lado a lado con la misma escala fija.</p>
 <pre><code class="language-python">fig, axes = plt.subplots(2, 1, figsize=(12, 6), sharex=True)
@@ -467,18 +471,18 @@ render(mel_spec, cfg, SampleRate(22050), title="Mel (dB)", ax=axes[1])
 # vmin=-80 y vmax=0 en ambos garantiza que la barra de color sea comparable
 plt.savefig("preprocessing_ab.png", dpi=120)</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
-<p><strong>Problema 1: NaN en el espectrograma.</strong> Si calculas <code>20 * log10(np.abs(stft))</code> a mano en vez de usar <code>librosa.amplitude_to_db</code> o <code>librosa.power_to_db</code>, y hay un frame completamente silencioso (energia 0), el <code>log10(0)</code> te devuelve <code>-inf</code>, que matplotlib renderiza como blanco sin avisarte. Deteccion numerica: <code>assert not np.isnan(spec).any() and not np.isinf(spec).any()</code>. Soluciones: (a) usar siempre <code>librosa.amplitude_to_db(S, ref=np.max, top_db=80.0)</code> que internamente hace <code>np.maximum(amin, magnitude)</code> con <code>amin=1e-10</code> por defecto; (b) si necesitas control total, pre-clampa con <code>S = np.maximum(S, 1e-10)</code> antes del log; (c) verifica que <code>ref=np.max</code> no sea 0 (audio totalmente silencioso) y rechaza el archivo.</p>
-<p><strong>Problema 2: Eje Y invertido (frecuencias altas abajo).</strong> Causa: pasaste una transpuesta del espectrograma, o tu data viene como <code>(n_frames, n_freqs)</code> por error. <code>specshow</code> no la transpone automaticamente. Deteccion: <code>assert spec.shape[0] < spec.shape[1]</code>, porque la convencion de librosa es filas=frecuencias, columnas=tiempo, y casi siempre <code>n_freqs < n_frames</code>. Si no se cumple, transpone: <code>spec = spec.T</code>.</p>
-<p><strong>Problema 3: Eje X en frames en vez de segundos.</strong> Causa: olvidaste pasar <code>sr=sr</code> o pasaste <code>x_axis="frames"</code> por accidente. <code>specshow</code> sin <code>sr</code> no puede convertir frame index a tiempo. Deteccion: los ticks del eje X son enteros 0, 50, 100, 150... en vez de 0.0, 1.0, 2.0. Solucion: pasa <code>sr=sr</code>, <code>hop_length=hop_length</code> y <code>x_axis="time"</code>.</p>
+<p><strong>Problema 1: NaN en el espectrograma.</strong> Si calculas <code>20 * log10(np.abs(stft))</code> a mano en vez de usar <code>librosa.amplitude_to_db</code> o <code>librosa.power_to_db</code>, y hay un frame completamente silencioso (energia 0), el <code>log10(0)</code> te devuelve <code>-inf</code>, que matplotlib renderiza como blanco sin avisarte. Deteccion numerica: <code>assert not np.isnan(spec).any() and not np.isinf(spec).any()</code>. Soluciones: (a) usar siempre <code>librosa.amplitude_to_db(S, ref=np.max, top_db=80.0)</code> que internamente aplica un piso <code>amin</code> a la magnitud (<code>amin=1e-5</code> por defecto en <code>amplitude_to_db</code>, <code>1e-10</code> en <code>power_to_db</code>); (b) si necesitas control total, pre-clampa con <code>S = np.maximum(S, 1e-10)</code> antes del log; (c) verifica que <code>ref=np.max</code> no sea 0 (audio totalmente silencioso) y rechaza el archivo.</p>
+<p><strong>Problema 2: Eje Y invertido (frecuencias altas abajo).</strong> Causa: pasaste una transpuesta del espectrograma, o tu data viene como <code>(n_frames, n_freqs)</code> por error. <code>specshow</code> no la transpone automaticamente. Deteccion: <code>assert spec.shape[0] in (cfg.n_mels, cfg.n_fft // 2 + 1)</code>, porque la convencion de librosa es filas=frecuencias (<code>n_fft/2 + 1</code> en un STFT, <code>n_mels</code> en un Mel) y columnas=tiempo. Ojo: comparar filas con columnas no sirve, porque un STFT de 5 s a 22050 Hz tiene 1025 filas y 216 columnas. Si no se cumple, transpone: <code>spec = spec.T</code>.</p>
+<p><strong>Problema 3: Eje X en frames en vez de segundos.</strong> Causa: olvidaste pasar <code>sr=sr</code> o pasaste <code>x_axis="frames"</code> por accidente. Si omites <code>sr</code>, <code>specshow</code> no falla: usa <code>sr=22050</code> y <code>hop_length=512</code> por defecto, y el tiempo sale mal sin avisar si tu audio o tu hop son otros. Deteccion: con <code>x_axis="frames"</code> los ticks del eje X son enteros 0, 50, 100, 150... en vez de 0.0, 1.0, 2.0; sin <code>sr</code> correcto la duracion del eje no coincide con <code>len(y)/sr</code>. Solucion: pasa <code>sr=sr</code>, <code>hop_length=hop_length</code> y <code>x_axis="time"</code>.</p>
 <p><strong>Problema 4: Comparaciones entre archivos imposibles por rangos distintos.</strong> Esto es sutil y me ha mordido mas de una vez. Si generas espectrogramas con <code>vmin</code>/<code>vmax</code> automaticos, dos audios de distinta energia tienen rangos visuales distintos y la comparacion visual engana. Solucion: fija siempre <code>vmin=-cfg.top_db</code> y <code>vmax=cfg.ref_db</code> en TODA llamada a <code>specshow</code>. Es el bug que mas facil se cuela en code review.</p>
 <h2>7. Optimizaciones de Produccion</h2>
-<p><strong>Cache en disco con clave por contenido.</strong> Si tu pipeline re-procesa los mismos audios en multiples entrenamientos, precomputar el espectrograma una sola vez y cachearlo por hash del audio ahorra el 80% del tiempo. La clase <code>SpectroCache</code> lo implementa. Trade-off: espacio en disco. Para 200h a sr=22050 con n_mels=128, son ~10 GB. Comprimilo con <code>np.savez_compressed</code> si te duele el SSD.</p>
-<p><strong>Precomputar y serializar a Parquet en vez de recalcular online.</strong> El bottleneck nunca es la red neuronal — es el preprocesamiento. Calcula todos los espectrogramas offline, serializalos en Parquet con compresion snappy, y en entrenamiento lees directamente el tensor precomputado. Trade-off: pierdes augmentations en dominio del audio crudo. Si tus augmentations son post-STFT (masking tiempo/frecuencia), esta optimizacion es gratis.</p>
+<p><strong>Cache en disco con clave por contenido.</strong> Si tu pipeline re-procesa los mismos audios en multiples entrenamientos, precomputar el espectrograma una sola vez y cachearlo por hash del audio ahorra buena parte del tiempo de preprocesamiento (cuanto depende de tu pipeline). La clase <code>SpectroCache</code> lo implementa. Trade-off: espacio en disco. Para 200h a sr=22050 con n_mels=128 en float32, son ~16 GB. Comprimilo con <code>np.savez_compressed</code> si te duele el SSD.</p>
+<p><strong>Precomputar y serializar a Parquet en vez de recalcular online.</strong> El bottleneck muchas veces no es la red neuronal — es el preprocesamiento. Calcula todos los espectrogramas offline, serializalos en Parquet con compresion snappy, y en entrenamiento lees directamente el tensor precomputado. Trade-off: pierdes augmentations en dominio del audio crudo. Si tus augmentations son post-STFT (masking tiempo/frecuencia), esta optimizacion es gratis.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong><code>librosa.display.specshow</code> no calcula el espectrograma — lo renderiza</strong>. El STFT lo hace <code>librosa.stft</code>; el Mel-spec lo hace <code>librosa.feature.melspectrogram</code>. <code>specshow</code> te ahorra la conversion de indices a unidades fisicas en los ejes.</li>
   <li><strong>Tres controles no negociables para visualizacion reproducible</strong>: <code>vmin=-80</code>, <code>vmax=0</code>, <code>cmap="magma"</code> (o cualquier perceptualmente uniforme). Sin ellos, los plots mienten.</li>
-  <li><strong>Siempre verifica antes de graficar</strong>: <code>dynamic_range_ok</code>, <code>frames_ok</code>, ausencia de NaN/Inf, Nyquist respetado. El assert cuesta 5 microsegundos y te ahorra horas de debugging.</li>
+  <li><strong>Siempre verifica antes de graficar</strong>: <code>dynamic_range_ok</code>, <code>frames_ok</code>, ausencia de NaN/Inf, Nyquist respetado. El assert cuesta microsegundos y te ahorra horas de debugging.</li>
   <li><strong>El espectrograma ES la entrada del modelo</strong>. Si lo que ve el modelo no es lo que ves vos en el plot, tu interpretabilidad es teatro. Renderiza siempre en la misma escala que la red consume.</li>
 </ul>
 <p>Mini-checklist antes de production:</p>

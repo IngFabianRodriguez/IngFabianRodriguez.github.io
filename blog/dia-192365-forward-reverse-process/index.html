@@ -124,13 +124,13 @@ nav {
   <article class="article-body">
 <h2>Introduccion: el fresco que se muere y el conservador que lo resucita</h2>
 <p>Cuantas veces te ha pasado: pones tu modelo a generar imagenes, sale una salida decente, pero cuando intentas reproducirla de forma deterministica con misma semilla, mismo scheduler y mismo prompt... el sampler diverge, produce ruido, o te entrega algo completamente distinto a 30 pasos. O peor: tu pipeline tarda 8 segundos por imagen con DDPM ancestral y tu jefe de producto te pregunta "se puede mas rapido, cierto?". El problema nunca es el UNet. El problema es como el <strong>scheduler</strong> esta conduciendo el proceso de difusion. Y para entender al scheduler de verdad, necesitas entender los dos procesos que conecta: el forward (que destruye informacion) y el reverse (que intenta reconstruirla).</p>
-<p>El forward process es la pieza que casi nadie toca — al final del dia es muestrear ruido gaussiano incremental con un schedule predefinido. Pero el reverse process es donde vive toda la ingenieria del scheduler: que tipo de ruido predecir ($\epsilon$, $x_0$ o $v$), cuantos pasos de inferencia correr, cuando skipear pasos, como inyectar estocasticidad. Si elegis mal el scheduler, tu imagen sale con artefactos visibles, pierde coherencia global entre regiones, o simplemente no converge. En Stable Diffusion XL, cambiar de <code>EulerDiscreteScheduler</code> a <code>DPMSolverMultistepScheduler</code> con <code>use_karras_sigmas=True</code> puede significar la diferencia entre un FID de 14.2 y uno de 9.8 usando el mismo UNet, mismo prompt, misma semilla.</p>
+<p>El forward process es la pieza que casi nadie toca — al final del dia es muestrear ruido gaussiano incremental con un schedule predefinido. Pero el reverse process es donde vive toda la ingenieria del scheduler: que tipo de ruido predecir ($\epsilon$, $x_0$ o $v$), cuantos pasos de inferencia correr, cuando skipear pasos, como inyectar estocasticidad. Si elegis mal el scheduler, tu imagen sale con artefactos visibles, pierde coherencia global entre regiones, o simplemente no converge. En Stable Diffusion XL, cambiar de <code>EulerDiscreteScheduler</code> a <code>DPMSolverMultistepScheduler</code> con <code>use_karras_sigmas=True</code> puede cambiar de forma medible el FID usando el mismo UNet, mismo prompt, misma semilla (medilo con tu propio set de evaluacion).</p>
 <p>Hoy vamos a meternos en las matematicas exactas de los dos procesos, como <code>diffusers.schedulers</code> los implementa por debajo, y cuando usar cada scheduler en produccion. Nada de "import scheduler y dale" — vamos a leer <code>DDPMScheduler.step</code>, <code>set_timesteps</code>, los parametros <code>beta_schedule</code>, <code>prediction_type</code>, <code>rescale_betas_zero_snr</code> que separan un pipeline en produccion de una demo de notebook.</p>
 <h2>1. Que es Forward/Reverse Process? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
 <p>Imaginate un fresco renacentista de 1530 en una iglesia italiana. El pintor lo empezo vibrante, con pigmentos vivos y contornos nitidos. Los 490 anos que siguieron fueron anadiendo capas progresivas de dano: humedad que sube por capilaridad desde los cimientos, hollin de velas y luego de lamparas de aceite, sales cristalizadas del revoque, polvo, restauraciones mal hechas del siglo XIX con resinas que amarillean. Cada siglo es un timestep $t$. El estado actual del fresco es $x_T$ — una superficie ruidosa donde apenas se distingue, en algunas zonas, el dibujo original.</p>
-<p>El <strong>forward process</strong> es esa sucesion acumulativa de danos: cada ano anade una capa de perturbacion gaussiana independiente con magnitud controlada. El <strong>reverse process</strong> es el conservador-restaurador intentando recuperar la imagen original mirando el dano actual: en cada paso toma el estado $x_t$ y estima como estaba en $x_{t-1}$. El arte del conservador — y de cada scheduler — es decidir <strong>cuanto dano quitar en cada capa</strong> (eso es el variance schedule $\beta_t$) y <strong>que herramientas usar</strong> (DDPM estocastico, DDIM deterministico, DPM-Solver con pasos grandes).</p>
-<p>Lo clave y donde muchos fallan: el conservador no inventa la imagen original. Deducir lo que habia debajo de la capa de dano actual a partir del estado presente $x_t$. Igual el modelo generativo: nunca alucina desde cero, sino que predice distribuciones sobre estados anteriores consistentes con lo que observa. Si el modelo predice la distribucion equivocada, el conservador mete la pata — exactamente como cuando un scheduler con $\beta$ mal calibrado te genera texturas sinsentido.</p>
+<p>El <strong>forward process</strong> es esa sucesion acumulativa de danos: cada siglo anade una capa de perturbacion gaussiana independiente con magnitud controlada. El <strong>reverse process</strong> es el conservador-restaurador intentando recuperar la imagen original mirando el dano actual: en cada paso toma el estado $x_t$ y estima como estaba en $x_{t-1}$. El arte del conservador — y de cada scheduler — es decidir <strong>cuanto dano quitar en cada capa</strong> (eso es el variance schedule $\beta_t$) y <strong>que herramientas usar</strong> (DDPM estocastico, DDIM deterministico, DPM-Solver con pasos grandes).</p>
+<p>Lo clave y donde muchos fallan: el conservador no inventa la imagen original. Lo que hace es deducir lo que habia debajo de la capa de dano actual a partir del estado presente $x_t$. Igual el modelo generativo: nunca alucina desde cero, sino que predice distribuciones sobre estados anteriores consistentes con lo que observa. Si el modelo predice la distribucion equivocada, el conservador mete la pata — exactamente como cuando un scheduler con $\beta$ mal calibrado te genera texturas sinsentido.</p>
 <h3>1.2 La matematica formal, simbolo por simbolo</h3>
 <p><strong>Forward Process</strong>: cadena de Markov donde cada paso anade ruido gaussiano isotropico con varianza controlada por el schedule $\beta_t$:</p>
 $$q(x_t \mid x_{t-1}) = \mathcal{N}\!\left(x_t;\ \sqrt{1-\beta_t}\, x_{t-1},\ \beta_t \mathbf{I}\right)$$
@@ -143,21 +143,21 @@ $$q(x_t \mid x_{t-1}) = \mathcal{N}\!\left(x_t;\ \sqrt{1-\beta_t}\, x_{t-1},\ \b
 </ul>
 <p><strong>Propiedad magica — reparametrizacion</strong>: usando $\alpha_t = 1 - \beta_t$ y $\bar{\alpha}_t = \prod_{s=1}^{t} \alpha_s$, podes saltar directo desde la imagen limpia $x_0$ a cualquier timestep $t$ en una sola multiplicacion:</p>
 $$q(x_t \mid x_0) = \mathcal{N}\!\left(x_t;\ \sqrt{\bar{\alpha}_t}\, x_0,\ (1-\bar{\alpha}_t) \mathbf{I}\right)$$
-<p>$\bar{\alpha}_t$ es el "superviviente acumulado" — la fraccion esperada de la senal original que sobrevive tras $t$ pasos. Cuando $t = T = 1000$ con schedule <code>scaled_linear</code> ($\beta$ de $0.00085$ a $0.012$), $\bar{\alpha}_T \approx 4 \times 10^{-5}$: el ruido domina casi por completo, y la distribucion de $x_T$ es practicamente $\mathcal{N}(0, \mathbf{I})$.</p>
+<p>$\bar{\alpha}_t$ es el "superviviente acumulado" — la fraccion esperada de la senal original que sobrevive tras $t$ pasos. Cuando $t = T = 1000$ con schedule <code>scaled_linear</code> ($\beta$ de $0.00085$ a $0.012$), $\bar{\alpha}_T \approx 0.0047$ (con el schedule <code>linear</code> de DDPM, $\beta$ de $10^{-4}$ a $0.02$, es $\approx 4 \times 10^{-5}$): el ruido domina casi por completo, y la distribucion de $x_T$ es casi $\mathcal{N}(0, \mathbf{I})$, pero con <code>scaled_linear</code> todavia queda algo de senal ($\sqrt{\bar{\alpha}_T} \approx 0.07$): justo lo que corrige <code>rescale_betas_zero_snr</code>.</p>
 <p>Forma sampleable en una linea: $x_t = \sqrt{\bar{\alpha}_t}\, x_0 + \sqrt{1 - \bar{\alpha}_t}\, \epsilon$, donde $\epsilon \sim \mathcal{N}(0, \mathbf{I})$.</p>
 <p><strong>Reverse Process</strong>: distribucion aprendida por la red que intenta invertir la cadena:</p>
 $$p_\theta(x_{t-1} \mid x_t) = \mathcal{N}\!\left(x_{t-1};\ \mu_\theta(x_t, t),\ \Sigma_\theta(x_t, t)\right)$$
 <ul>
   <li>$\mu_\theta(x_t, t)$ — red neuronal (el UNet con parametros $\theta$) que predice la media del estado anterior menos ruidoso.</li>
-  <li>$\Sigma_\theta(x_t, t)$ — covarianza. En la practica para DDPM clasico, se fija en $\Sigma_\theta = \sigma_t^2 \mathbf{I}$ donde $\sigma_t^2 = \beta_t$ (lower bound de la cota variacional), y el modelo en realidad predice <strong>epsilon</strong> ($\epsilon$), no la media directamente.</li>
+  <li>$\Sigma_\theta(x_t, t)$ — covarianza. En la practica para DDPM clasico, se fija en $\Sigma_\theta = \sigma_t^2 \mathbf{I}$ donde $\sigma_t^2 = \beta_t$ (la otra opcion de Ho et al. es $\tilde{\beta}_t$; rinden parecido), y el modelo en realidad predice <strong>epsilon</strong> ($\epsilon$), no la media directamente.</li>
 </ul>
 <p>La conexion con $\epsilon$-prediction es la identidad clave del paper de Ho et al. (2020):</p>
 $$\mu_\theta(x_t, t) = \frac{1}{\sqrt{\alpha_t}}\left(x_t - \frac{\beta_t}{\sqrt{1 - \bar{\alpha}_t}}\, \epsilon_\theta(x_t, t)\right)$$
 <p>Esta formula es el corazon de DDPM y de todo scheduler. Variantes:</p>
 <ul>
   <li>$\epsilon$-prediction: el UNet predice el ruido $\epsilon_\theta$, y de ahi se deriva $\mu_\theta$. Default en SD 1.5.</li>
-  <li>$x_0$-prediction: el UNet predice directamente la imagen limpia $\hat{x}_0$, y de ahi se calcula $\mu_\theta$ con la condicion $x_t = \sqrt{\bar{\alpha}_t} \hat{x}_0 + \sqrt{1 - \bar{\alpha}_t} \epsilon_\theta$. Usado en Imagen.</li>
-  <li>$v$-prediction: parametrizacion $v = \sqrt{\bar{\alpha}_t} \epsilon - \sqrt{1 - \bar{\alpha}_t} x_0$ introducida en Progressive Distillation. Usado por SD 2.1 y SDXL.</li>
+  <li>$x_0$-prediction: el UNet predice directamente la imagen limpia $\hat{x}_0$, y de ahi se calcula $\mu_\theta$ con la condicion $x_t = \sqrt{\bar{\alpha}_t} \hat{x}_0 + \sqrt{1 - \bar{\alpha}_t} \epsilon_\theta$.</li>
+  <li>$v$-prediction: parametrizacion $v = \sqrt{\bar{\alpha}_t} \epsilon - \sqrt{1 - \bar{\alpha}_t} x_0$ introducida en Progressive Distillation. Usado por SD 2.1 (variante 768-v); SD 1.5 y SDXL base usan $\epsilon$.</li>
 </ul>
 <h2>2. Como <code>diffusers.schedulers</code> resuelve esto por vos</h2>
 <p><code>diffusers</code> separa schedulers en dos fases que casi nunca se ven acopladas en el codigo de alto nivel:</p>
@@ -171,8 +171,8 @@ $$\mu_\theta(x_t, t) = \frac{1}{\sqrt{\alpha_t}}\left(x_t - \frac{\beta_t}{\sqrt
 <p>Lo que cambia entre schedulers es <strong>la ecuacion de actualizacion</strong> $x_{t-1} = f(x_t, \epsilon_\theta(x_t, t), t)$ — cada familia de solvers (DDPM ancestral estocastico, DDIM deterministic, DPM++ multistep orden-2, Euler discreto) tiene su propia discretizacion del SDE/ODE subyacente que conecta el proceso de difusion continuo con la cadena de Markov discreta.</p>
 <p><strong>Anatomia interna</strong> tipica de un scheduler (todos exponen los mismos atributos):</p>
 <ul>
-  <li><code>timesteps</code>: array de enteros que define en que pasos el UNet sera evaluado. Para DDIM con <code>set_timesteps(50, num_train_timesteps=1000)</code> es exactamente el <code>np.linspace(0, 999, 50).round()[::-1]</code>.</li>
-  <li><code>betas</code>: tensor $T$-dimensional con el schedule $\beta_t$, precomputado desde <code>beta_schedule</code> (<code>linear</code>, <code>scaled_linear</code>, <code>squaredcos_cap_v2</code>, <code>cosine</code>).</li>
+  <li><code>timesteps</code>: array de enteros que define en que pasos el UNet sera evaluado. Para DDIM con <code>set_timesteps(50)</code> y <code>timestep_spacing="leading"</code> (el default) son los multiplos de <code>1000 // 50 = 20</code> en orden descendente, <code>[980, 960, ..., 0]</code>, mas <code>steps_offset</code> (1 en los checkpoints de SD).</li>
+  <li><code>betas</code>: tensor $T$-dimensional con el schedule $\beta_t$, precomputado desde <code>beta_schedule</code> (<code>linear</code>, <code>scaled_linear</code>, <code>squaredcos_cap_v2</code>, que es el coseno).</li>
   <li><code>alphas_cumprod</code>: tensor $\bar{\alpha}_t$.</li>
   <li><code>sigmas</code>: varianza del paso reverso (para DDIM con <code>eta>0</code> se inyecta estocasticidad).</li>
   <li><code>final_sigmas_type</code>: como termina la cadena (<code>"zero"</code>, <code>"sigma_min"</code>).</li>
@@ -188,7 +188,7 @@ ddpm_train = DDPMScheduler(
     beta_end=0.012,
     beta_schedule="scaled_linear",
     prediction_type="epsilon",
-    clip_sample=True,
+    clip_sample=False,  # latentes: no viven en [-1, 1]
     clip_sample_range=1.0,
 )
 
@@ -203,11 +203,12 @@ ddim = DDIMScheduler.from_config(ddpm_train.config)
 ddim.set_timesteps(50)
 latents = torch.randn(1, 4, 64, 64, generator=torch.manual_seed(42))
 
+# unet = tu UNet ya cargado (si es condicional, pasale tambien encoder_hidden_states)
 for t in ddim.timesteps:
     eps_pred = unet(latents, t).sample
     step = ddim.step(eps_pred, t, latents)
     latents = step.prev_sample</code></pre>
-<p>Lo que muchos ignoran: <code>set_timesteps(inference_steps)</code> no samplea 50 valores uniformes — usa <code>np.linspace(0, num_train_timesteps - 1, inference_steps).round()[::-1]</code>. Para 1000 train timesteps y 50 infer, eso te da exactamente <code>[999, 979, 959, ..., 19]</code>. Si tu sampler requiere un orden multistep (mantener historial de orden N), <code>DDIMScheduler</code> plano no te sirve — necesitas <code>DPMSolverMultistepScheduler</code> que internamente lleva buffer de los $\epsilon$ de los ultimos pasos.</p>
+<p>Lo que muchos ignoran: <code>set_timesteps(inference_steps)</code> no samplea 50 valores al azar: con <code>timestep_spacing="leading"</code> (default de DDIM y DDPM) usa multiplos de <code>num_train_timesteps // inference_steps</code> en orden descendente, mas <code>steps_offset</code>. Para 1000 train timesteps y 50 infer, eso te da <code>[980, 960, ..., 20, 0]</code> (con <code>steps_offset=1</code>, como en SD: <code>[981, 961, ..., 1]</code>). Si tu sampler requiere un orden multistep (mantener historial de orden N), <code>DDIMScheduler</code> plano no te sirve — necesitas <code>DPMSolverMultistepScheduler</code> que internamente lleva buffer de los $\epsilon$ de los ultimos pasos.</p>
 <h2>4. Implementacion Production-Ready: el motor DDPM reverse</h2>
 <h3>4.1 Tipos y protocolos</h3>
 <pre><code class="language-python">from dataclasses import dataclass, field
@@ -226,10 +227,10 @@ class SchedulerConfig:
     beta_end: float = 0.012
     beta_schedule: str = "scaled_linear"
     prediction_type: PredictionType = PredictionType.EPSILON
-    clip_sample: bool = True
+    clip_sample: bool = False
     clip_sample_range: float = 1.0
     rescale_betas_zero_snr: bool = False
-    timestep_spacing: str = "leading"  # "leading" o "trailing" para SD3</code></pre>
+    timestep_spacing: str = "leading"  # "leading", "linspace" o "trailing" (este, con zero-SNR)</code></pre>
 <h3>4.2 El motor principal</h3>
 <pre><code class="language-python">import math
 import torch
@@ -281,13 +282,14 @@ class DDPMReverseEngine:
         raise ValueError(f"Unknown beta_schedule: {cfg.beta_schedule}")
 
     def _rescale_zero_snr(self, acp: torch.Tensor) -&gt; torch.Tensor:
-        """Zero-SNR init de SD3: rescalea $\\bar{\\alpha}_t$ para que
-        el SNR en $t=0$ y $t=T$ sea identico y finito.
+        """Zero terminal SNR (Lin et al., 2023): desplaza y reescala
+        $\\sqrt{\\bar{\\alpha}_t}$ para que $\\bar{\\alpha}_T = 0$ (SNR = 0 en $t=T$)
+        sin cambiar $\\bar{\\alpha}_1$.
         """
-        acp_sqrt = acp.sqrt()
-        acp_sqrt[0] = acp_sqrt[1]  # forzar igual en t=0
-        acp_sqrt[-1] = acp_sqrt[-2]
-        return acp_sqrt ** 2
+        sqrt_acp = acp.sqrt()
+        first, last = sqrt_acp[0].clone(), sqrt_acp[-1].clone()
+        sqrt_acp = (sqrt_acp - last) * first / (first - last)
+        return sqrt_acp ** 2
 
     def q_sample(self, x_0: torch.Tensor, t: torch.Tensor,
                  noise: torch.Tensor) -&gt; torch.Tensor:
@@ -390,8 +392,8 @@ image = pipe(
     guidance_scale=7.5,
     generator=torch.manual_seed(1234),
 ).images[0]
-# Tiempo: ~0.4s vs ~8s con PNDMScheduler/50 pasos en RTX 4090</code></pre>
-<p>Verificacion numerica: con misma semilla y <code>algorithm_type="dpmsolver++"</code>, los latents intermedios en pasos 10, 20, 30 deben converger al mismo estado final que DDIM con los mismos 30 pasos (con tolerancia $\leq 1e-4$ L2 en $x_0$). Si diverge, es porque <code>solver_order=2</code> requiere latents "bien comportados" — baja a <code>solver_order=1</code> (Euler) y reintenta.</p>
+# Tiempo: ~30/50 = 0.6x del tiempo de UNet vs PNDM con 50 pasos (la latencia baja casi en proporcion a los pasos; medila en tu GPU)</code></pre>
+<p>Verificacion numerica: con misma semilla, DPM-Solver++ y DDIM resuelven la misma ODE de probability flow, asi que deben terminar en imagenes muy parecidas pero no identicas, porque son discretizaciones distintas. Mide la distancia final (L2 en latentes o LPIPS en pixeles) en vez de exigir una tolerancia fija como $10^{-4}$. Si diverge mucho, es porque <code>solver_order=2</code> requiere latents "bien comportados" — baja a <code>solver_order=1</code> (que equivale a DDIM) y reintenta.</p>
 <h3>Caso 2: Inpainting consistente con timesteps intermedios</h3>
 <pre><code class="language-python">from diffusers import DDPMScheduler
 import numpy as np
@@ -402,23 +404,25 @@ ddpm.set_timesteps(50)
 with torch.no_grad():
     latent_clean = pipe.vae.encode(pil_image).latent_dist.sample(gen) * 0.18215
 
-# Forward ruido selectivo hasta t=30 (no T=1000) -&gt; preserva senal
+# Forward ruido parcial hasta el paso 30 de 50 (t=381, no T=1000) -&gt; preserva senal
 mask = torch.tensor(mask_pil).unsqueeze(0)
-t_idx = ddpm.timesteps[30]   # ~994 para 50 pasos, pero ajustable
+t_idx = ddpm.timesteps[30]   # indice 30 de 50 -> t=381 con steps_offset=1; ajustable
 noise = torch.randn_like(latent_clean)
 t_batch = t_idx.expand(latent_clean.shape[0])
 
 latent_noisy_partial = ddpm.add_noise(latent_clean, noise, t_batch)
 latent_mixed = (1 - mask) * latent_clean + mask * latent_noisy_partial
 
-# Numerico: a t=994 con scaled_linear, $\\bar{\\alpha}$ sigue &gt; 0.6
+# Numerico: a t=381 con scaled_linear, $\\bar{\\alpha}$ = 0.455 (SNR = -0.8 dB): aun queda senal util
 acp_now = ddpm.alphas_cumprod[t_idx].item()
 snr_db = 10 * np.log10(acp_now / (1 - acp_now))
 print(f"SNR en t={int(t_idx)}: {snr_db:.1f} dB, signal_survival={acp_now:.3f}")</code></pre>
-<p>A partir de aca, correr el reverse sobre <code>latent_mixed</code> con <code>pipe.scheduler.step(...)</code> o el UNet directo. El areas con <code>mask=0</code> conservan la senal; las areas con <code>mask=1</code> son regeneradas.</p>
+<p>A partir de aca, correr el reverse sobre <code>latent_mixed</code> con <code>pipe.scheduler.step(...)</code> o el UNet directo. Las areas con <code>mask=0</code> conservan la senal; las areas con <code>mask=1</code> son regeneradas.</p>
 <h3>Caso 3: Comparativa FID entre schedulers para SDXL</h3>
 <pre><code class="language-python">from diffusers import (StableDiffusionXLPipeline, DDIMScheduler,
                        EulerDiscreteScheduler, DPMSolverMultistepScheduler)
+import numpy as np
+import torch
 from torchmetrics.image.fid import FrechetInceptionDistance
 
 pipe = StableDiffusionXLPipeline.from_pretrained(
@@ -435,21 +439,23 @@ for name, sched_cls, kwargs, steps in [
 ]:
     pipe.scheduler = sched_cls.from_config(pipe.scheduler.config, **kwargs)
     fid = FrechetInceptionDistance(feature=2048).cuda()
+    fid.update(real_images_batch.cuda(), real=True)   # uint8 (N, 3, H, W)
     for prompt in prompt_list_500:
         img = pipe(prompt, num_inference_steps=steps,
                    generator=torch.manual_seed(0)).images[0]
-        fid.update(real_images_batch, real=True)
-        fid.update(fake_images_tensor, real=False)
+        fake = torch.from_numpy(np.asarray(img)).permute(2, 0, 1).unsqueeze(0)
+        fid.update(fake.cuda(), real=False)
     results[name] = fid.compute().item()
-# Esperado en SDXL: dpmpp_25 &lt; euler_25 &lt; ddim_30 (menor FID = mejor)</code></pre>
+# Hipotesis a verificar (no es una medicion): dpmpp_25 &lt; euler_25 &lt; ddim_30 (menor FID = mejor).
+# Ojo: con 500 imagenes y feature=2048 el FID es muy ruidoso (covarianza de rango deficiente): usa miles.</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: Salida plana, todo negro o todo blanco</h3>
 <p><strong>Sintoma</strong>: la salida es uniforme, sin estructura. CLIP score cae al suelo, FID se duplica.</p>
 <p><strong>Causas tipicas</strong>:</p>
 <ul>
   <li><code>prediction_type="v_prediction"</code> configurado en scheduler pero el UNet fue entrenado con <code>"epsilon"</code>.</li>
-  <li><code>clip_sample=True</code> (default de SD 1.5) en SDXL, donde deberia ser <code>False</code>.</li>
-  <li>Sin <code>set_timesteps(..., device=latents.device)</code> — los <code>timesteps</code> quedan en CPU y el cast a fp16 genera NaN silenciosos.</li>
+  <li><code>clip_sample=True</code> (default de las clases <code>DDPMScheduler</code> y <code>DDIMScheduler</code>; los checkpoints de SD ya lo traen en <code>False</code>) en un modelo latente como SDXL: los latentes no viven en $[-1, 1]$ y recortar $\hat{x}_0$ los destruye.</li>
+  <li>Sin <code>set_timesteps(..., device=latents.device)</code> — los <code>timesteps</code> quedan en CPU y, segun el scheduler, eso da errores de device mismatch o sincronizaciones host-device en cada paso.</li>
 </ul>
 <pre><code class="language-python">def diagnose_sample_drift(latents_history: List[torch.Tensor]) -&gt; dict:
     """Si el L2-norm colapsa a &lt; 1% del inicial -&gt; scheduler mal configurado."""
@@ -465,11 +471,11 @@ for name, sched_cls, kwargs, steps in [
 <p><strong>Soluciones</strong>:</p>
 <ol>
   <li>Sincroniza <code>prediction_type</code> con el trainer: <code>assert scheduler.config.prediction_type == unet.config.prediction_type</code>.</li>
-  <li>Para SDXL y SD3: <code>clip_sample=False</code>. Considera <code>rescale_betas_zero_snr=True</code>.</li>
+  <li>Para SDXL y SD3: <code>clip_sample=False</code>. Usa <code>rescale_betas_zero_snr=True</code> solo si el modelo se entreno con zero-terminal SNR.</li>
   <li>Mueve los <code>timesteps</code> al device correcto con <code>set_timesteps(50, device=pipe.device)</code>.</li>
 </ol>
 <h3>Problema 2: NaN o Inf en latentes despues de N pasos</h3>
-<p><strong>Sintoma</strong>: NaN surge en muestreo a paso 200-400 con <code>DDPMScheduler</code> ancestral (eta=1).</p>
+<p><strong>Sintoma</strong>: NaN surge en muestreo a paso 200-400 con <code>DDPMScheduler</code> ancestral (equivale a DDIM con eta=1).</p>
 <pre><code class="language-python">ddpm = DDPMScheduler(num_train_timesteps=1000, beta_schedule="linear",
                     beta_start=0.0001, beta_end=0.02)
 ddpm.set_timesteps(1000)
@@ -481,22 +487,23 @@ for t in ddpm.timesteps:
         print(f"NaN/Inf emergente en t={t}")
         break
     latents = out.prev_sample</code></pre>
-<p><strong>Causa raiz</strong>: DDPM ancestral con $\sigma_t = \beta_t$ inyecta ruido adicional cada paso. Si tu UNet predice $\epsilon$ debil (modelo subentrenado, LR muy bajo al final del training, o precision <code>fp16</code> sin <code>grad_scaler</code>), ese ruido amplifica exponencialmente.</p>
+<p><strong>Causa raiz</strong>: DDPM ancestral con $\sigma_t = \beta_t$ inyecta ruido adicional cada paso. Si tu UNet predice $\epsilon$ debil (modelo subentrenado, LR muy bajo al final del training, o overflow en <code>fp16</code>), ese error se acumula paso a paso.</p>
 <p><strong>Soluciones</strong>:</p>
 <ol>
   <li><code>torch.nn.utils.clip_grad_norm_(unet.parameters(), 1.0)</code> durante el training.</li>
   <li>Cambia el sampler: salta a <code>DDIMScheduler</code> con <code>eta=0</code> (determinista) o <code>DPMSolverMultistepScheduler</code> con <code>algorithm_type="sde-dpmsolver++"</code> (variante SDE con ruido controlado).</li>
-  <li>Usa <code>timestep_spacing="trailing"</code> en <code>set_timesteps</code> cuando el numero de pasos es bajo (< 20) — esto redistribuye los pasos hacia el final de la cadena, donde $\bar{\alpha}_t$ ya colapso y los pasos naive danan menos.</li>
-  <li>Si el problema persiste, reformula el ruido inicial: <code>latents = 0.5 <em> latents + 0.5 </em> torch.randn_like(latents)</code> para romper el atractor del sampler.</li>
+  <li>Usa <code>timestep_spacing="trailing"</code> (se configura en el scheduler, no en <code>set_timesteps</code>) cuando el numero de pasos es bajo (&lt; 20): garantiza que el primer paso parta de $t=T-1$ (ruido puro) y el ultimo llegue a 0, en vez de dejar sin cubrir el extremo ruidoso de la cadena.</li>
+  <li>Si el problema persiste, revisa que el ruido inicial tenga varianza unitaria (<code>latents * scheduler.init_noise_sigma</code>) y el dtype y device correctos. Mezclar ruido a mano, como <code>0.5 * a + 0.5 * b</code>, te deja varianza 0.5 y empeora el problema.</li>
 </ol>
 <h3>Problema 3: Loss del training diverge con <code>v_prediction</code></h3>
-<p>Cuando entrenas desde cero con <code>v_prediction</code>, los terminos en $t=0$ y $t=T$ en la loss explotar: $\sqrt{\bar{\alpha}_t (1 - \bar{\alpha}_t)}$ tiene un cero problematico en ambos extremos. <strong>No usar <code>v_prediction</code> si estas entrenando un UNet nuevo desde cero</strong> — quedate con <code>epsilon</code> y solo convierte a <code>v</code> para inferencia si tu pipeline lo soporta nativamente. SD 2.1 y SDXL si lo soportan (fueron entrenados con <code>v_prediction</code>); SD 1.5 no.</p>
+<p>Si tomas un UNet entrenado con <code>epsilon</code> y cambias a <code>v_prediction</code> (o al reves), la loss arranca alta o diverge: la salida de la red cambia de significado y el target pasa a ser $v = \sqrt{\bar{\alpha}_t}\,\epsilon - \sqrt{1-\bar{\alpha}_t}\,x_0$ (en <code>diffusers</code>, <code>scheduler.get_velocity</code>), no $\epsilon$. Cambiar solo el flag del scheduler no alcanza: hay que reentrenar o afinar con el target correcto y un LR bajo. <code>v_prediction</code> no es inestable por si mismo en los extremos: es la parametrizacion que sigue bien definida con SNR cero, donde con $\epsilon$-prediction $\hat{x}_0 = (x_t - \sqrt{1-\bar{\alpha}_t}\,\epsilon)/\sqrt{\bar{\alpha}_t}$ divide por cero. <strong>Regla</strong>: el <code>prediction_type</code> del scheduler tiene que coincidir con el del entrenamiento. SD 2.1 (768-v) se entreno con <code>v_prediction</code>; SD 1.5 y SDXL base con <code>epsilon</code>.</p>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>Tecnica 1: Cache de latentes intermedios (sub-sampling por prompt)</h3>
-<p>El truco mas rentable y casi nadie aplica: si tu pipeline genera N imagenes variando solo el prompt en un modelo grande, <strong>el reverse process comparte $x_t$ en pasos tempranos</strong> del scheduler. Implementa un cache por timestep:</p>
+<p>Un truco que si aplica: si tu pipeline repite el mismo prompt con la misma seed (por ejemplo, al variar solo lo que va despues, como el decode o un refinado), <strong>el reverse process es determinista y podes reutilizar los $x_t$ ya calculados</strong>. Con prompts distintos los $x_t$ divergen desde el primer paso, porque el UNet esta condicionado por el prompt: ahi no hay nada que compartir salvo $x_T$. Implementa un cache por timestep:</p>
 <pre><code class="language-python">class TimedLatentCache:
-    """Cache $x_t$ por (prompt_hash, timestep). Reduce ~70% el compute
-    en pipelines multi-prompt con mismo UNet."""
+    """Cache $x_t$ por (prompt_hash, timestep). Solo sirve para repetir el mismo
+    prompt y seed (la clave deberia incluir la seed); el ahorro es proporcional
+    a los pasos reutilizados."""
 
     def __init__(self, max_size: int = 256):
         self.store: dict = {}
@@ -509,7 +516,7 @@ for t in ddpm.timesteps:
         if len(self.store) &gt;= self.max_size:
             self.store.pop(next(iter(self.store)))
         self.store[(prompt_hash, t)] = x_t.detach().clone()</code></pre>
-<p><strong>Tradeoff</strong>: $70\%$ reduccion de compute a cambio de $\sim 2$ GB de RAM en RTX 4090 (depende de resolucion). En <code>batch_size=4</code> SDXL, latentes shape $(4, 4, 128, 128)$ con <code>fp16</code> son $\sim 262$ KB — 256 timesteps cacheados son $\sim 64$ MB. Util bajo A100 (80 GB) y casi invisible.</p>
+<p><strong>Tradeoff</strong>: el ahorro de compute es proporcional a los pasos que reutilizas, a cambio de memoria. En <code>batch_size=4</code> SDXL, latentes de shape $(4, 4, 128, 128)$ con <code>fp16</code> son $4 \cdot 4 \cdot 128 \cdot 128 \cdot 2 = 524{,}288$ bytes ($\sim 0.5$ MB) — 256 timesteps cacheados son $\sim 134$ MB. Util bajo A100 (80 GB) y casi invisible.</p>
 <h3>Tecnica 2: <code>SDE-DPMSolver++</code> con orden adaptativo</h3>
 <p>Si tu latencia es fija (SLA dura) pero el contenido varia mucho, <strong>no usar pasos fijos</strong>. <code>DPMSolverMultistepScheduler</code> con <code>solver_order=3</code> y <code>use_karras_sigmas=True</code> mantiene calidad consistente entre 10 y 100 pasos, mientras DDIM puro degrada aceleradamente cuando bajas de 30.</p>
 <pre><code class="language-python">from diffusers import DPMSolverMultistepScheduler
@@ -522,14 +529,14 @@ scheduler = DPMSolverMultistepScheduler.from_config(
     final_sigmas_type="zero",           # sigma=0 al final -&gt; x_0 determinista
     lower_order_final=True,             # orden bajo en los ultimos 3 pasos
 )</code></pre>
-<p>Verificacion numerica del trade-off: con <code>FID(DPMSolver++ orden 3, 25 pasos) ≈ FID(DDPM, 250 pasos)</code>. Eso es un 10x sin perdida de calidad. La razon: Karras sigmas concentran los pasos en la region de "alta varianza" (donde el ruido es util para escapar de minimos locales del sampler) y escatiman pasos donde el modelo ya convergio a la distribucion objetivo.</p>
+<p>Orden de magnitud esperado (segun la literatura de DPM-Solver++, no una medicion propia): calidad comparable con 10-25 pasos frente a los cientos de pasos de DDPM, o sea un ahorro de un orden de magnitud en llamadas al UNet. Medilo con tu propio FID. La razon: con $\rho = 7$, los sigmas de Karras reparten los pasos de forma muy desigual: pasos grandes en el ruido alto (donde el modelo solo decide la estructura gruesa) y pasos muy finos en el ruido bajo (donde se resuelven los detalles y el error de discretizacion mas se nota).</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p><strong>Cinco razones tecnicas, cero bla bla motivacional</strong>:</p>
 <ul>
-  <li><strong>Sampling coherente</strong>: <code>DPMSolverMultistepScheduler</code> con 25-30 pasos iguala DDPM con 1000. Tu SLA de 5 s vs 8 s es una mejora de $37\%$, pagada con 30 minutos de config.</li>
-  <li><strong>Determinismo reproducible</strong>: <code>DDIMScheduler</code> con <code>set_timesteps(50)</code> y <code>eta=0</code> con misma semilla reproduce pixeles identicos run-to-run. Imprescindible para A/B testing y para auditoria de modelos.</li>
-  <li><strong>Zero-SNR init</strong>: SD 3 introduce <code>rescale_betas_zero_snr=True</code>. Sin esto, los ultimos pasos tienen SNR $\to -\infty$ y el modelo genera alto contraste artificial. Si usas SD 3 sin esto, salen tonos y saturossesquilibradas.</li>
-  <li><strong>Memory budgeting</strong>: <code>set_timesteps(20)</code> reduce la memoria de activaciones intermedias del UNet casi a la mitad comparado con 50 pasos — relevante en GPUs con VRAM justo (RTX 3090 24 GB).</li>
+  <li><strong>Sampling coherente</strong>: <code>DPMSolverMultistepScheduler</code> con 25-30 pasos da calidad comparable a DDPM con 1000. Tu SLA de 5 s vs 8 s es una mejora de $37\%$, pagada con 30 minutos de config.</li>
+  <li><strong>Determinismo reproducible</strong>: <code>DDIMScheduler</code> con <code>set_timesteps(50)</code> y <code>eta=0</code> con misma semilla reproduce pixeles identicos run-to-run (mismo hardware y mismas versiones de librerias). Imprescindible para A/B testing y para auditoria de modelos.</li>
+  <li><strong>Zero-terminal SNR</strong>: los schedules de SD 1.x, 2.x y SDXL no llegan a SNR = 0 en $t=T$ (con <code>scaled_linear</code>, $\bar{\alpha}_T \approx 0.0047$), asi que el ruido inicial todavia carga algo de senal y el modelo no logra imagenes muy oscuras o muy claras. <code>rescale_betas_zero_snr=True</code> (Lin et al., 2023) lo corrige y se usa con <code>timestep_spacing=\"trailing\"</code> y modelos entrenados con ese schedule (con $v$-prediction). SD 3 no lo necesita: es flow matching y no usa este schedule.</li>
+  <li><strong>Latency budgeting</strong>: <code>set_timesteps(20)</code> reduce el tiempo de generacion a ~20/50 del de 50 pasos; la VRAM pico casi no cambia, porque depende de la resolucion y del batch, no del numero de pasos.</li>
   <li><strong>Compat cross-model</strong>: <code>prediction_type="epsilon"</code> es seguro universal. <code>v_prediction</code> solo funciona con UNets entrenados con <code>v_prediction</code>. Mezclar $\epsilon$-train con <code>v</code>-scheduler es la receta #1 de NaN en debugging.</li>
 </ul>
 <p><strong>Mini-checklist de despliegue para CI/CD</strong>:</p>
@@ -543,18 +550,19 @@ scheduler = DPMSolverMultistepScheduler.from_config(
             f"unet.prediction_type={pipe.unet.config.prediction_type}"
         )
 
-    model_path = (pipe.unet.config.model_name_or_path or "").lower()
+    model_path = str(getattr(pipe.unet.config, "_name_or_path", "")).lower()
     if any(tag in model_path for tag in ("xl", "sd3", "flux")):
-        assert not cfg.clip_sample, \
+        assert not cfg.get("clip_sample", False), \
             "SDXL/SD3/Flux requieren clip_sample=False"
         assert cfg.num_train_timesteps in (997, 1000), \
             f"num_train_timesteps={cfg.num_train_timesteps} no soportado"
 
-    assert cfg.beta_start &gt; 0 and cfg.beta_end &lt; 1, \
-        f"beta schedule invalido: {cfg.beta_start}..{cfg.beta_end}"
+    if "beta_start" in cfg:  # los schedulers flow-matching (SD3/Flux) no usan betas
+        assert cfg.beta_start &gt; 0 and cfg.beta_end &lt; 1, \
+            f"beta schedule invalido: {cfg.beta_start}..{cfg.beta_end}"
 
     print("scheduler OK:", type(pipe.scheduler).__name__)</code></pre>
-<p>Cerramos con la verdad sin barnizar: Forward/Reverse Process no es teoria abstracta de un paper — es <strong>la interfaz entre tu modelo y el ruido</strong>. Configuralo mal y tendras el UNet mas caro del mundo produciendo basura. Configuralo bien y tu pipeline corre 30 veces mas rapido sin cambiar una sola linea de la arquitectura.</p>
+<p>Cerramos con la verdad sin barnizar: Forward/Reverse Process no es teoria abstracta de un paper — es <strong>la interfaz entre tu modelo y el ruido</strong>. Configuralo mal y tendras el UNet mas caro del mundo produciendo basura. Configuralo bien y tu pipeline hace ~30 veces menos pasos (de 1000 a ~30) sin cambiar una sola linea de la arquitectura.</p>
 <p>Pilas con el SNR en los extremos de la cadena — ahi se rompe mas pipelines en produccion de los que cualquier paper reporta. De una, monta el checklist antes de desplegar.</p>
 <p>Nos vemos en el dia 193. 🛠️</p>
   </article>

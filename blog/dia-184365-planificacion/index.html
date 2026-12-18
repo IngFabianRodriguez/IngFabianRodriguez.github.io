@@ -213,12 +213,13 @@ $$\pi^{*} = \arg\min_{\pi} C(\pi) \quad \text{s.t.} \quad s_n \in G$$
 <p><strong>Patron 1: Plan-and-Execute puro</strong>. El planner genera una lista de pasos una sola vez. El executor los ejecuta en orden. Si un paso falla, replanifica solo desde ahi. Es el patron mas barato en tokens y el mas fragil: si el planificador se equivoca al principio, todo se cae.</p>
 <p><strong>Patron 2: Plan-Act-Reflect</strong> (a la Reflexion de Shinn et al., 2023). Despues de cada paso, un nodo reflector critica el resultado. Si la critica es positiva, sigue con el siguiente paso. Si es negativa (el paso no avanzo la meta, produjo alucinacion, etc.), vuelve al planner. Es el patron que mejor funciona en la practica para agentes de investigacion y soporte.</p>
 <p><strong>Patron 3: Planificador de dos niveles</strong>. Un planner de alto nivel descompone la meta en sub-goals (grafos de tareas). Un planner de bajo nivel, por cada sub-goal, genera los pasos concretos. Es jerarquico, similar a HTN planning, y escala mejor para tareas largas con dependencias complejas.</p>
-<p>En el resto del articulo construimos el patron 2, que es el que mejor balance da entre costo y robustez para el 80% de casos reales.</p>
+<p>En el resto del articulo construimos el patron 2, que es el que mejor balance da entre costo y robustez para la mayoria de los casos reales.</p>
 <h2>4. Implementacion Production-Ready: agente planificador con LangGraph</h2>
 <h3>4.1 Tipos y protocolos</h3>
 <p>Empezamos por el Estado. En LangGraph el estado es un TypedDict donde los campos con <code>Annotated[list, reducer]</code> se acumulan. Esto es importante: el historial de pasos ejecutados crece monotonamente y no se sobrescribe.</p>
 <pre><code class="language-python">from typing import TypedDict, Annotated, Literal
 from langgraph.graph import StateGraph, START, END
+from langgraph.checkpoint.memory import MemorySaver
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import SystemMessage, HumanMessage
 from pydantic import BaseModel, Field
@@ -268,7 +269,7 @@ def planner_node(state: AgentState) -&gt; dict:
 
     available_tools = [
         "buscar_pedido", "consultar_cliente",
-        "crear_reembolso", "escalar_humano",
+        "crear_reembolso", "responder_cliente", "escalar_humano",
     ]
     history = [r.model_dump() for r in state.get("past_steps", [])]
 
@@ -296,6 +297,7 @@ def executor_node(state: AgentState) -&gt; dict:
     step = state["plan"][0]
     try:
         observation = call_tool(step.action, step.args)  # inyeccion por registry
+        # heuristica ingenua (substring); el veredicto real lo da el reflector
         success = step.success_criteria.lower() in observation.lower()
         result = ExecutionResult(
             step_id=step.id, success=success, observation=observation,
@@ -345,6 +347,8 @@ def after_reflector(state: AgentState) -&gt; str:
         return "planner"
     if refl.startswith("REPLAN"):
         return END  # sin presupuesto, escalamos a humano
+    if not state.get("plan"):
+        return END  # plan agotado sin GOAL_ACHIEVED: escalamos (evita ciclar executor/reflector)
     return "executor"
 
 # --- Ensamblaje del grafo ---
@@ -379,7 +383,7 @@ def plan_signature(plan: list[PlanStep]) -&gt; str:
 # 2. Validador estatico: el plan no inventa tools
 ALLOWED_TOOLS = {
     "buscar_pedido", "consultar_cliente",
-    "crear_reembolso", "escalar_humano",
+    "crear_reembolso", "responder_cliente", "escalar_humano",
 }
 
 def validate_plan(plan: list[PlanStep]) -&gt; list[str]:
@@ -411,9 +415,9 @@ def replanning_stalled(plan_log: list[str], window: int = 3) -&gt; bool:
   {id: 1, action: "buscar_pedido",       args: {ticket_id: "T-9921"},         success_criteria: "estado_envio presente"},
   {id: 2, action: "consultar_cliente",   args: {cliente_id: "C-441"},         success_criteria: "tipo_cuenta presente", depends_on: [1]},
   {id: 3, action: "crear_reembolso",     args: {monto: 150},                  success_criteria: "refund_id asignado", depends_on: [1, 2]},
-  {id: 4, action: "responder_cliente",   args: {}},                            success_criteria: "mensaje enviado", depends_on: [3]},
+  {id: 4, action: "responder_cliente",   args: {},                             success_criteria: "mensaje enviado", depends_on: [3]},
 ]</code></pre>
-<p>Esto se valida en 4 pasos deterministicos que el reflector audita. El retry budget es 1: si falla, escala. En produccion, mas del 90% de tickets caen en este camino y se resuelven sin intervencion humana.</p>
+<p>Esto se valida en 4 pasos deterministicos que el reflector audita. El retry budget es 1: si falla, escala. El camino feliz debe cubrir la mayoria de los tickets; el resto escala a humano.</p>
 <h3>Caso 2: Research agent</h3>
 <p>El agente tiene que leer 3 papers, comparar metricas y escribir un resumen. Sin plan, pierde contexto entre papers. Con plan explicito:</p>
 <pre><code class="language-text">plan = [
@@ -453,7 +457,7 @@ def replanning_stalled(plan_log: list[str], window: int = 3) -&gt; bool:
 <pre><code class="language-python">plan_cache: dict[str, list[PlanStep]] = {}
 
 def get_or_generate_plan(goal: str, planner_fn) -&gt; list[PlanStep]:
-    h = hashlib.md5(goal.encode()).hexdigest()
+    h = hashlib.md5(goal.strip().lower().encode()).hexdigest()
     if h in plan_cache:
         return [s.model_copy() for s in plan_cache[h]]  # copia defensiva
     plan = planner_fn(goal)
@@ -473,7 +477,7 @@ def get_or_generate_plan(goal: str, planner_fn) -&gt; list[PlanStep]:
   <li>Si tu agente no tiene plan, cada llamada al LLM es un riesgo; con plan, el riesgo esta acotado por presupuesto y por estado.</li>
   <li>Si tu agente no tiene replanning explicito, los fallos se acumulan sin trazabilidad; el reflector + signature de plan te da un audit trail real para el postmortem.</li>
   <li>Si tu agente no persiste estado, perdiste el caso cuando se cae el proceso; LangGraph con <code>MemorySaver</code> o <code>PostgresSaver</code> resuelve esto casi gratis.</li>
-  <li>Si tu agente no valida el plan antes de ejecutar, estas pagando 2000 tokens por cada alucinacion; <code>validate_plan</code> cuesta 2ms y te ahorra la factura.</li>
+  <li>Si tu agente no valida el plan antes de ejecutar, estas pagando 2000 tokens por cada alucinacion; <code>validate_plan</code> es CPU puro (microsegundos) y te ahorra la factura.</li>
   <li>Si tu agente no tiene techo de retries, un loop infinito te revienta el budget a las 3am. Siempre presupuesto finito, siempre checkpoint.</li>
 </ul>
 <p>Mini-checklist antes de poner un agente planificador en production:</p>

@@ -146,7 +146,7 @@ $$\langle \mathcal{S}, \mathcal{A}, \mathcal{T}, \mathcal{R}, \Omega, O \rangle$
   <li>$\mathcal{S}$ — el conjunto de <strong>estados del mundo</strong> (la "verdad" que no vemos: la base de datos real, el filesystem, la web).</li>
   <li>$\mathcal{A}$ — el conjunto de <strong>acciones</strong> que el agente puede ejecutar. En <code>langchain.agents</code> esto es: llamar a una tool, o terminar con <code>Final Answer</code>.</li>
   <li>$\mathcal{T}(s' \mid s, a)$ — <strong>funcion de transicion</strong>: probabilidad de terminar en $s'$ si estabas en $s$ e hiciste $a$. En la mayoria de tools deterministas, $\mathcal{T}$ es degenerada (probabilidad 1).</li>
-  <li>$\mathcal{R}(s, a)$ — <strong>recompensa</strong> inmediata. En agentes con LLM casi nunca se observa explicitamente; se define implicita como "1 si完成任务, 0 si no".</li>
+  <li>$\mathcal{R}(s, a)$ — <strong>recompensa</strong> inmediata. En agentes con LLM casi nunca se observa explicitamente; se define implicita como "1 si completó la tarea, 0 si no".</li>
   <li>$\Omega$ — el conjunto de <strong>observaciones</strong> posibles (el output de las tools: filas SQL, codigo HTTP, texto scrapeado).</li>
   <li>$O(o \mid s, a)$ — <strong>probabilidad de observacion</strong>: que tan probable es ver $o$ despues de tomar $a$ en estado $s$.</li>
 </ul>
@@ -192,7 +192,7 @@ $$\hat{a}_t \sim P_\theta(\cdot \mid c_t) = \frac{\exp(z_t / \tau)}{\sum_{a'} \e
   <li><code>BaseTool</code>: la abstraccion sobre cualquier funcion externa (SQL, HTTP, Python REPL, etc.) con un schema JSON.</li>
   <li><code>AgentOutputParser</code>: convierte el texto crudo del LLM en <code>AgentAction</code> o <code>AgentFinish</code>.</li>
 </ul>
-<p>El scratchpad es la memoria de corto plazo del agente: acumula todos los (Thought, Action, Observation, Observation) hasta el momento. Por eso los prompts de ReAct terminan con <code>{agent_scratchpad}</code>.</p>
+<p>El scratchpad es la memoria de corto plazo del agente: acumula todos los (Thought, Action, Observation) hasta el momento. Por eso los prompts de ReAct terminan con <code>{agent_scratchpad}</code>.</p>
 <h2>3. langchain.agents: Uso Directo y Casos de Control Fino</h2>
 <p>El caso "feliz" de la documentacion, production-grade minimo viable:</p>
 <pre><code class="language-python">from langchain.agents import create_react_agent, AgentExecutor
@@ -255,7 +255,9 @@ class AgentRunResult:
 <p>El runner envuelve <code>AgentExecutor</code> con tres contratos: a lo sumo N reintentos, costo acotado por corrida, y wallclock acotado. Las verificaciones se hacen DESPUES de invocar, porque <code>get_openai_callback</code> solo contabiliza dentro de su <code>with</code>.</p>
 <pre><code class="language-python">import logging
 import time
-from tenacity import retry, stop_after_attempt, wait_exponential
+from tenacity import (
+    retry, retry_if_not_exception_type, stop_after_attempt, wait_exponential,
+)
 from langchain.callbacks import get_openai_callback
 
 logger = logging.getLogger(__name__)
@@ -277,6 +279,8 @@ class ProductionAgentRunner:
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=1, max=8),
+        # no reintentar timeout ni presupuesto: reintentar volveria a gastar
+        retry=retry_if_not_exception_type((AgentTimeout, AgentBudgetExceeded)),
         reraise=True,
     )
     def run(self, query: str) -&gt; AgentRunResult:
@@ -316,10 +320,10 @@ from langchain.agents.output_parsers import ReActSingleInputOutputParser
 
 def action_histogram(steps) -&gt; dict[str, int]:
     """Cuenta cuantas veces se llamo cada tool. Sirve para detectar loops."""
-    return Counter(step[0].tool for step in steps).most_common()
+    return dict(Counter(step[0].tool for step in steps))
 
 def detect_repeated_actions(steps, threshold: int = 3) -&gt; dict[str, int]:
-    """Devuelve tools llamadas &gt;= threshold veces seguidas o en total."""
+    """Devuelve tools llamadas &gt;= threshold veces en total."""
     counts = Counter(step[0].tool for step in steps)
     return {tool: n for tool, n in counts.items() if n &gt;= threshold}
 
@@ -343,7 +347,7 @@ try:
     print(f"Costo: ${res.cost_usd:.4f} | Tokens: {res.total_tokens} | Pasos: {res.iterations}")
 except AgentBudgetExceeded as e:
     logger.error("Query demasiado cara: %s", e)</code></pre>
-<p>Verificacion numerica: un agente ReAct con <code>gpt-4o-mini</code> y 6 iteraciones max usa ~3k tokens de input promedio (prompt + scratchpad) y ~200 de output por iteracion. A <span class="usd">$</span>0.15/M input y <span class="usd">$</span>0.60/M output, una corrida cuesta ~<span class="usd">$</span>0.005. Con budget de <span class="usd">$</span>0.10 tienes margen para 20 corridas concurrentes sin susto.</p>
+<p>Verificacion numerica: un agente ReAct con <code>gpt-4o-mini</code> y 6 iteraciones max usa ~3k tokens de input promedio (prompt + scratchpad) y ~200 de output por iteracion. A <span class="usd">$</span>0.15/M input y <span class="usd">$</span>0.60/M output, una corrida cuesta ~<span class="usd">$</span>0.0034 (6 × 3,000 × 0.15/1M + 6 × 200 × 0.60/1M). Con un tope de <span class="usd">$</span>0.10 por corrida tienes un margen de ~30 veces sobre el costo esperado antes de que salte la alarma.</p>
 <p><strong>Caso 2: Web research agent.</strong> El agente busca, scrapea, resume. Aqui la trampa es que <code>web_search</code> suele devolver JSON enorme; el agente se come el contexto.</p>
 <pre><code class="language-python">@tool
 def web_search(query: str) -&gt; str:
@@ -391,10 +395,10 @@ def python_repl(code: str) -&gt; str:
 <pre><code class="language-python">@tool
 def broken_tool(x: str) -&gt; str:
     """Esta tool siempre falla."""
-    raise ValueError("algo salio mal")
+    return "Error: algo salio mal"  # el error vuelve como Observation
 
 # Ejecuta: executor.invoke({"input": "intenta X"}) y veras el loop.</code></pre>
-<p>Deteccion numerica: <code>detect_repeated_actions(steps, threshold=3)</code> devuelve la tool problematico.</p>
+<p>Deteccion numerica: <code>detect_repeated_actions(steps, threshold=3)</code> devuelve la tool problemática.</p>
 <p>Soluciones (en orden de impacto):</p>
 <ol>
   <li><strong>Setear <code>max_iterations</code> agresivamente</strong> (5-8 para agentes de una sola tool; 10-15 para multi-tool).</li>
@@ -431,7 +435,7 @@ def broken_tool(x: str) -&gt; str:
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>Optimizacion 1: Token budget cap en tiempo real.</strong></p>
-<p>El <code>ProductionAgentRunner</code> que arme arriba corta DESPUES de ejecutar. Para cortar EN VIVO (cuando el agente todavia esta iterando), usa <code>max_iterations</code> bajo y un <strong>callback de streaming</strong> que cancele si <code>cb.total_cost</code> excede el 70% del budget. Esto es critico para evitar que un agente con bug queme $5 en una sola request.</p>
+<p>El <code>ProductionAgentRunner</code> que arme arriba corta DESPUES de ejecutar. Para cortar EN VIVO (cuando el agente todavia esta iterando), usa <code>max_iterations</code> bajo y un <strong>callback de streaming</strong> que cancele si <code>cb.total_cost</code> excede el 70% del budget. Esto es critico para evitar que un agente con bug queme <span class="usd">$</span>5 en una sola request.</p>
 <p><strong>Optimizacion 2: Paralelizacion cuando las tools son independientes.</strong></p>
 <p>ReAct es inherentemente secuencial: cada Thought depende del Observation anterior. PERO si tu agente necesita, por ejemplo, consultar 5 tablas para un solo reporte, podes pre-computar las observaciones en paralelo con un <code>asyncio.gather</code> y darselas ya resueltas al LLM en el primer prompt. Tradeoff: gastas mas en tools (latencia) pero ahorras 4-5 iteraciones del LLM (costo y latencia de inferencia). En la practica suele ganar el approach paralelo para queries pesadas tipo "dame KPIs de las 5 regiones".</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
@@ -453,7 +457,7 @@ checks = {
 }
 assert all(checks.values()), f"Falla en: {[k for k,v in checks.items() if not v]}"</code></pre>
 <p>Un agente ReAct bien configurado es la diferencia entre un demo que impresiona en el stand del conference y un sistema que soporta 10k requests/dia sin que el on-call se suicide. Pilas con esto: la diferencia entre "funciona en mi notebook" y "funciona en produccion" son estas pequenas cotas y una capa de observabilidad. Cualquiera puede pegar <code>create_react_agent</code> y sacarlo en TikTok; pocos lo deployan sin que se caiga al segundo dia.</p>
-<p>Parce, el LLM solo no te va a salvar. El loop ReAct, las cotas duras y la observabilidad si. Mira, si te quemaste con este articiculo, ya sabes que hacer manana. 🛠️</p>
+<p>Parce, el LLM solo no te va a salvar. El loop ReAct, las cotas duras y la observabilidad si. Mira, si te quemaste con este articulo, ya sabes que hacer manana. 🛠️</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-180365-llamaindex/">Anterior</a>

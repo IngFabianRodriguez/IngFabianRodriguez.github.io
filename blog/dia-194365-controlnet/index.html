@@ -124,7 +124,7 @@ nav {
   <article class="article-body">
 <h2>Introduccion: el prompt no mueve pixeles</h2>
 <p>Parce, te ha pasado. Llevas tres semanas fine-tuneando Stable Diffusion para un cliente que vende muebles. El modelo ya genera mesas y sillas fotorrealistas, el LoRA clavo el estilo de madera, todo bien. El cliente te manda una referencia visual exacta: "quiero la silla EN LA ESQUINA SUPERIOR DERECHA, con la lampara a la izquierda y el cuadro centrado". Tu respuesta obvia: agregar al prompt "a chair in the top right corner, lamp on the left, painting centered". Lo pruebas. Lo que sale es una silla donde le da la gana — a veces centrada, a veces en la esquina inferior izquierda, a veces duplicada.</p>
-<p>El problema no es tu modelo. El condicionamiento textual en diffusion es <strong>global y semantico</strong>: CLIP codifica "silla" como un vector en un espacio latente, pero no sabe donde ponerla. No hay mecanismo para decirle "aqui, en estos pixeles especificos, lo que quiero". Cuando necesitas composicion espacial precisa — preservar la pose de un personaje, respetar el depth map de un escenario, mantener los bordes de un boceto — el texto se queda corto. Te toca re-rolllear 50 semillas esperando que el azar te regale la composicion correcta.</p>
+<p>El problema no es tu modelo. El condicionamiento textual en diffusion es <strong>global y semantico</strong>: CLIP codifica "silla" como un vector en un espacio latente, pero no sabe donde ponerla. No hay mecanismo para decirle "aqui, en estos pixeles especificos, lo que quiero". Cuando necesitas composicion espacial precisa — preservar la pose de un personaje, respetar el depth map de un escenario, mantener los bordes de un boceto — el texto se queda corto. Te toca re-rollear 50 semillas esperando que el azar te regale la composicion correcta.</p>
 <p>ControlNet resuelve esto sin volver a entrenar tu modelo base. Lo congela, le cuelga una red auxiliar que aprende a inyectar condicionamiento espacial desde imagenes guia (edges, depth, pose, segmentation), y arranca esa red con convoluciones inicializadas a cero para que al primer paso de entrenamiento tu modelo siga siendo <strong>exactamente</strong> el mismo de antes. Eso es lo que vamos a desarmar hoy: la matematica de la zero convolution, como <code>diffusers.ControlNetModel</code> lo implementa, y como ponerlo en produccion sin que se te derrita la GPU.</p>
 <h2>1. Que es ControlNet? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
@@ -137,7 +137,7 @@ $$y_c = \mathcal{F}(x; \Theta) + \mathcal{Z}\left(\mathcal{F}\left(x + \mathcal{
 <p>Simbolo por simbolo:</p>
 <ul>
   <li>$y_c$ — salida del bloque ControlNet (tensor con la misma forma que $x$).</li>
-  <li>$\mathcal{F}(\cdot; \Theta)$ — bloque original del U-Net (ResNet + Attention del decoder). $\Theta$ representa todos sus pesos. <strong>Estan congelados</strong>, no reciben gradiente.</li>
+  <li>$\mathcal{F}(\cdot; \Theta)$ — bloque original del U-Net (ResNet + Attention del encoder del U-Net y de su bloque central). $\Theta$ representa todos sus pesos. <strong>Estan congelados</strong>, no reciben gradiente.</li>
   <li>$\mathcal{F}(\cdot; \Theta_c)$ — copia entrenable del mismo bloque, con la misma arquitectura. $\Theta_c$ arranca identico a $\Theta$ (copia exacta del modelo base).</li>
   <li>$x$ — features de entrada al bloque (salida del bloque anterior del U-Net).</li>
   <li>$c$ — tensor de condicionamiento espacial (por ejemplo, un mapa de Canny de $512 \times 512 \times 3$).</li>
@@ -157,19 +157,19 @@ $$\frac{\partial \mathcal{L}}{\partial \Theta_{z1}} = \frac{\partial \mathcal{L}
 <p><code>diffusers.ControlNetModel</code> es la implementacion de Hugging Face. Cuando lo instancias con <code>from_pretrained</code>, hace tres cosas:</p>
 <ol>
   <li>Descarga el checkpoint de Hugging Face Hub (por ejemplo <code>lllyasviel/sd-controlnet-canny</code>).</li>
-  <li>Construye una instancia de <code>UNet2DConditionModel</code> interna (el backbone) y carga los pesos congelados del modelo base.</li>
-  <li>Por cada bloque ResNet del decoder (12 en SD 1.5, 10 en SDXL), agrega una copia entrenable con dos zero convolutions ($1 \times 1$) en serie: una en la entrada del control ($\Theta_{c2}$), otra en la salida ($\Theta_{z1}$).</li>
+  <li>Construye el <code>ControlNetModel</code> (copia del encoder del U-Net mas sus zero convolutions) y carga sus pesos; el U-Net base se carga aparte, en la pipeline, y queda congelado.</li>
+  <li>Por cada bloque del encoder copiado (12 en SD 1.5, mas el bloque central) agrega una zero convolution ($1 \times 1$) en la salida ($\Theta_{z1}$), y la imagen de control entra por un pequeno encoder de convoluciones que termina en otra zero convolution ($\Theta_{c2}$).</li>
 </ol>
-<p>Cuando llamas <code>pipe(prompt, image=control_image, controlnet_conditioning_scale=1.0)</code>, internamente el scheduler ejecuta por cada paso $t$:</p>
+<p>Cuando llamas <code>pipe(prompt, image=control_image, controlnet_conditioning_scale=1.0)</code>, internamente la pipeline ejecuta por cada paso $t$:</p>
 <ul>
-  <li>Preprocesa <code>control_image</code>: resize a $512 \times 512$ (SD 1.5) o $1024 \times 1024$ (SDXL), normaliza a $[-1, 1]$.</li>
-  <li>Llama al ControlNet con <code>(noisy_latents, t, text_embedding, control_image_embedding)</code>. Devuelve una lista de <strong>residuales</strong> (down_residuals, mid_residual, up_residuals).</li>
+  <li>Preprocesa <code>control_image</code>: resize a $512 \times 512$ (SD 1.5) o $1024 \times 1024$ (SDXL), normaliza a $[0, 1]$.</li>
+  <li>Llama al ControlNet con <code>(noisy_latents, t, text_embedding, control_image_embedding)</code>. Devuelve una lista de <strong>residuales</strong> (los de las down blocks y el del mid block).</li>
   <li>Aplica cada residual multiplicado por $\lambda_{\text{control}}$.</li>
   <li>Ejecuta el U-Net base con los residuales inyectados y aplica <strong>classifier-free guidance</strong>.</li>
   <li>El scheduler avanza $t \to t-1$.</li>
 </ul>
 <p>El <strong>conditioning scale</strong> controla cuanto pesan los residuales del ControlNet vs los del modelo base. $\lambda_{\text{control}} = 0$ equivale a apagar el ControlNet; $\lambda_{\text{control}} = 1.0$ es el balance recomendado; valores $> 1.5$ suelen introducir artefactos porque los residuales saturan el feature map.</p>
-<p><strong>Multi-ControlNet</strong>: si pasas una <strong>lista</strong> de ControlNets a la pipeline, diffusers los ejecuta en paralelo y suma sus residuales con su respectivo conditioning scale. <code>[canny_net, depth_net]</code> con <code>controlnet_conditioning_scale=[0.7, 0.5]</code> aplica Canny al 70% y depth al 50%.</p>
+<p><strong>Multi-ControlNet</strong>: si pasas una <strong>lista</strong> de ControlNets a la pipeline, diffusers los ejecuta en paralelo y suma sus residuales con su respectivo conditioning scale. <code>[canny_net, depth_net]</code> con <code>controlnet_conditioning_scale=[0.7, 0.5]</code> multiplica los residuales de Canny por 0.7 y los de depth por 0.5.</p>
 <h2>3. diffusers.ControlNetModel: Uso Directo y Casos de Control Fino</h2>
 <pre><code class="language-python">import torch
 from diffusers import StableDiffusionControlNetPipeline, ControlNetModel
@@ -218,7 +218,7 @@ pipe.enable_xformers_memory_efficient_attention()</code></pre>
   <td>Forzar composicion exacta</td>
 </tr>
 <tr>
-  <td>>2.0</td>
+  <td>&gt;2.0</td>
   <td>Output colapsa a versiones ruidosas del control</td>
   <td>No usar en produccion</td>
 </tr>
@@ -244,13 +244,13 @@ images = [canny_image.resize((1024, 1024)), depth_image.resize((1024, 1024))]
 out = pipe(
     prompt="a modernist concrete villa, golden hour, architectural photography",
     image=images, num_inference_steps=30,
-    controlnet_conditioning_scale=[0.7, 0.5],  # Canny al 70%, depth al 50%
+    controlnet_conditioning_scale=[0.7, 0.5],  # peso 0.7 para Canny, 0.5 para depth
     guidance_scale=7.0,
 ).images[0]</code></pre>
 <h2>4. Implementacion Production-Ready: ControlNetInferenceService</h2>
 <h3>4.1 Tipos y protocolos</h3>
 <pre><code class="language-python">from __future__ import annotations
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 import numpy as np
 from PIL import Image
@@ -268,8 +268,8 @@ class ControlType(str, Enum):
 class ControlRequest:
     """Request inmutable para inferencia ControlNet."""
     prompt: str
+    control_image: np.ndarray                     # (H, W, 3) uint8, RGB
     negative_prompt: str = "lowres, bad anatomy, worst quality, low quality"
-    control_image: np.ndarray = field()           # (H, W, 3) uint8, RGB
     control_type: ControlType = ControlType.CANNY
     conditioning_scale: float = 1.0               # [0.0, 1.5]
     num_inference_steps: int = 30
@@ -293,7 +293,7 @@ class ControlResponse:
     seed: int
     latency_ms: float
     vram_peak_mb: float
-    control_signal_ratio: float   # ||control_residual||_2 / ||base_residual||_2</code></pre>
+    control_signal_ratio: float   # ||mid_residual||_2 del ControlNet (proxy de la senal que inyecta)</code></pre>
 <h3>4.2 El motor principal</h3>
 <pre><code class="language-python">import time
 import torch
@@ -358,24 +358,32 @@ class ControlNetInferenceService:
         )
 
     @staticmethod
+    @torch.inference_mode()
     def _measure_control_signal_ratio(pipe, control_pil, req):
-        """Norma L2 del mid-residual del ControlNet. Tipico: 0.15 - 0.45 con scale=1.0."""
+        """Norma L2 del residual central (mid) del ControlNet para este control
+        image: proxy de cuanta senal inyecta (no es una razon entre dos normas)."""
         controlnet, device = pipe.controlnet, pipe._execution_device
-        control = pipe.prepare_control_image(
+        control = pipe.prepare_image(
             image=control_pil, width=req.width, height=req.height,
             batch_size=1, num_images_per_prompt=1, device=device,
-            dtype=controlnet.dtype,
-            do_classifier_free_guidance=pipe.do_classifier_free_guidance,
+            dtype=controlnet.dtype, do_classifier_free_guidance=False,
+        )
+        latents = torch.zeros(
+            (1, 4, req.height // 8, req.width // 8), device=device, dtype=controlnet.dtype
         )
         _, mid_residual = controlnet(
-            torch.zeros((1,)), timestep=torch.zeros((1,)).to(device),
-            encoder_hidden_states=torch.zeros((1, 77, pipe.unet.config.cross_attention_dim)).to(device),
+            latents, torch.zeros((1,), device=device),
+            encoder_hidden_states=torch.zeros(
+                (1, 77, pipe.unet.config.cross_attention_dim),
+                device=device, dtype=controlnet.dtype,
+            ),
             controlnet_cond=control, return_dict=False,
         )
         return float(mid_residual.norm().item())</code></pre>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
 <pre><code class="language-python">import cv2
 import numpy as np
+import torch
 from skimage.metrics import structural_similarity as ssim
 
 
@@ -391,7 +399,7 @@ def precompute_depth_midas(image: np.ndarray, model_type: str = "DPT_Large") -&g
     midas = torch.hub.load("intel-isl/MiDaS", model_type, trust_repo=True).eval()
     transform = torch.hub.load("intel-isl/MiDaS", "transforms", trust_repo=True).dpt_transform
     with torch.inference_mode():
-        prediction = midas(transform(image).unsqueeze(0))
+        prediction = midas(transform(image))  # transform ya devuelve (1, 3, H, W)
         prediction = torch.nn.functional.interpolate(
             prediction.unsqueeze(1), size=image.shape[:2],
             mode="bicubic", align_corners=False,
@@ -426,9 +434,9 @@ def structural_fidelity_to_control(generated: np.ndarray, control_map: np.ndarra
 
 raw_photo = np.array(Image.open("referencia.jpg").convert("RGB"))
 canny_map = precompute_canny(raw_photo, low=80, high=180)
-# Verificacion: el edge map debe tener entre 5% y 25% de pixeles activos.
+# Verificacion: un edge map util suele tener entre 2% y 25% de pixeles activos (ajusta low/high si no).
 edge_density = (canny_map[:, :, 0] &gt; 0).mean()
-assert 0.05 &lt; edge_density &lt; 0.25, f"Edge density fuera de rango: {edge_density:.3f}"
+assert 0.02 &lt; edge_density &lt; 0.25, f"Edge density fuera de rango: {edge_density:.3f}"
 
 req = ControlRequest(
     prompt="a vintage leather armchair, warm sunset lighting, photorealistic",
@@ -439,11 +447,11 @@ resp = service.generate(req)
 resp.image.save("output_canny.png")
 
 fidelity = structural_fidelity_to_control(np.array(resp.image), canny_map)
-print(f"SSIM output vs canny: {fidelity:.3f}")  # Esperado: 0.18 - 0.30</code></pre>
+print(f"SSIM output vs canny: {fidelity:.3f}")  # Valor ilustrativo: SSIM contra un mapa de bordes solo sirve para comparar corridas entre si</code></pre>
 <h3>Caso 2: Depth map para consistencia arquitectonica</h3>
 <pre><code class="language-python">arch_render = np.array(Image.open("render_villa.png").convert("RGB"))
 depth_map = precompute_depth_midas(arch_render)
-# Verificacion: depth map debe tener gradiente monotono (cielo claro, suelo oscuro)
+# Verificacion: MiDaS entrega profundidad inversa (cerca = claro): arriba (cielo, lejos) mas oscuro que abajo (suelo, cerca)
 top_mean = depth_map[:50, :, 0].mean()
 bottom_mean = depth_map[-50:, :, 0].mean()
 assert top_mean &lt; bottom_mean, "Depth map invertido"
@@ -455,7 +463,7 @@ req = ControlRequest(
 )
 resp = service.generate(req)</code></pre>
 <h3>Caso 3: Multi-ControlNet (Canny + Depth) en SDXL</h3>
-<p>Para este caso necesitas <code>StableDiffusionXLControlNetPipeline</code> (ver seccion 3). Si el mismo par <code>(canny, depth)</code> se reutiliza con 50 prompts diferentes, <strong>precomputas los embeddings del control UNA sola vez</strong> y los inyectas. Diffusers no expone aun un cache oficial, pero la seccion 7.2 muestra el workaround con monkey-patch.</p>
+<p>Para este caso necesitas <code>StableDiffusionXLControlNetPipeline</code> (ver seccion 3). Si el mismo par <code>(canny, depth)</code> se reutiliza con 50 prompts diferentes, <strong>precomputas los control maps UNA sola vez</strong> y mandas los prompts en batch: la seccion 7.2 muestra como.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: Output completamente negro o ruido puro</h3>
 <p><strong>Sintoma</strong>: <code>resp.image</code> es un cuadrado negro uniforme o ruido RGB sin estructura.</p>
@@ -466,7 +474,7 @@ black_ratio = (arr.sum(axis=-1) &lt; 10).mean()
 print(f"Pixeles negros: {black_ratio:.2%}")
 if black_ratio &gt; 0.5:
     print("ALERTA: imagen colapsada, probable NaN en fp16")</code></pre>
-<p><strong>Soluciones</strong>: (1) bajar <code>conditioning_scale</code> a 1.0 o menos; (2) cambiar a <code>torch_dtype=torch.bfloat16</code> (mayor rango dinamico); (3) activar <code>pipe.enable_sequential_cpu_offload()</code>; (4) desactivar xformers temporalmente — algunas versiones tienen bugs de precision con ControlNet.</p>
+<p><strong>Soluciones</strong>: (1) bajar <code>conditioning_scale</code> a 1.0 o menos; (2) cambiar a <code>torch_dtype=torch.bfloat16</code> (mayor rango dinamico); (3) decodificar el VAE en fp32 (<code>pipe.vae.to(torch.float32)</code>) para descartar overflow en el decode; (4) desactivar xformers temporalmente — algunas versiones tienen bugs de precision con ControlNet.</p>
 <h3>Problema 2: El ControlNet se ignora, output identico al modelo base</h3>
 <p><strong>Sintoma</strong>: cambias <code>control_image</code> drasticamente pero el output es el mismo.</p>
 <p><strong>Causa tipica</strong>: el <code>control_image</code> no llega al ControlNet. Tres razones posibles:</p>
@@ -486,54 +494,39 @@ if black_ratio &gt; 0.5:
 <p><strong>Soluciones</strong>: usar siempre <code>precompute_canny()</code> o <code>precompute_depth_midas()</code> definidos arriba, nunca pasar imagenes originales sin preprocesar.</p>
 <h3>Problema 3: Artefactos checkerboard o bandas en el output</h3>
 <p><strong>Sintoma</strong>: la imagen generada muestra patrones cuadriculados, especialmente en regiones planas (cielo, paredes).</p>
-<p><strong>Causa</strong>: incompatibilidad entre la resolucion del control image y la del output. Si pasas un control de $256 \times 256$ pero pides output $512 \times 512$, el resize bilineal introduce aliasing.</p>
+<p><strong>Causa</strong>: incompatibilidad entre la resolucion del control image y la del output. Si pasas un control de $256 \times 256$ pero pides output $512 \times 512$, el resize bilineal emborrona los bordes y el ControlNet recibe una guia imprecisa.</p>
 <p><strong>Soluciones</strong>: alinear siempre <code>req.width == control_image.shape[1]</code> y <code>req.height == control_image.shape[0]</code>. Si necesitas un control chico, preprocesalo con <code>cv2.resize(control, (req.width, req.height), interpolation=cv2.INTER_CUBIC)</code>.</p>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>7.1 xformers + sequential CPU offload</h3>
-<p>Con SD 1.5 + ControlNet, el VRAM peak sin optimizacion es ~7.8 GB en fp16. Con <code>enable_xformers_memory_efficient_attention()</code> baja a ~5.4 GB. Anadiendo <code>enable_sequential_cpu_offload()</code> baja a ~3.9 GB — suficiente para correr en una RTX 3060 de 12 GB junto con otros modelos. Trade-off: ~15% de latencia adicional por el movimiento de tensores CPU↔GPU, pero permite 2x mas concurrencia en el mismo hardware.</p>
-<h3>7.2 Cache de control embeddings</h3>
-<p>Si procesas el mismo <code>control_image</code> con multiples prompts (tipico: 50 variantes de prompt para el mismo layout arquitectonico), el ControlNet re-codifica el control image en cada llamada. Workaround de produccion: cachear el output del encoder de control y reutilizarlo via monkey-patch.</p>
-<pre><code class="language-python">from functools import lru_cache
-
-@lru_cache(maxsize=128)
-def _encode_control_cached(controlnet, image_bytes: bytes, dtype, device):
-    arr = np.frombuffer(image_bytes, dtype=np.uint8).reshape(512, 512, 3)
-    tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(dtype=dtype, device=device)
-    tensor = tensor / 127.5 - 1.0
-    return controlnet.controlnet_cond_embedding(tensor)
-
-def generate_with_cache(pipe, prompt, control_image, **kwargs):
-    encoded = _encode_control_cached(
-        pipe.controlnet, control_image.tobytes(), pipe.controlnet.dtype, pipe._execution_device
-    )
-    original_forward = pipe.controlnet.forward
-    pipe.controlnet.forward = lambda *a, **kw: original_forward(*a, controlnet_cond=encoded, **kw)
-    try:
-        return pipe(prompt=prompt, image=Image.fromarray(control_image), **kwargs).images[0]
-    finally:
-        pipe.controlnet.forward = original_forward</code></pre>
-<p>Esa sola optimizacion corta latencia ~35% cuando el control image es el mismo en 50 prompts.</p>
+<p>Con SD 1.5 + ControlNet en fp16, el orden de magnitud esperado del VRAM peak sin optimizar ronda los 7-8 GB (ilustrativo, no medido aqui: depende de resolucion, batch y versiones; medilo en tu GPU). <code>enable_xformers_memory_efficient_attention()</code> lo baja algo, y <code>enable_sequential_cpu_offload()</code> lo baja al minimo (pocos GB), pero a un costo alto de latencia: mueve cada submodulo CPU/GPU en cada paso y la generacion tarda varias veces mas. Usalo solo si no cabe de otra forma; <code>enable_model_cpu_offload()</code> es la opcion intermedia.</p>
+<h3>7.2 Reutilizar el control map entre prompts</h3>
+<p>Si procesas el mismo <code>control_image</code> con multiples prompts (tipico: 50 variantes de prompt para el mismo layout arquitectonico), lo que si podes ahorrar es el preprocesado (Canny, MiDaS) y las llamadas sueltas: precomputa el control map una sola vez y manda los prompts en batch. Cachear el encoder del control no vale la pena: es una pila chica de convoluciones, y el forward del ControlNet en cada paso depende de $x_t$ y del prompt, asi que no se puede reutilizar entre prompts.</p>
+<pre><code class="language-python">def generate_batch_same_control(pipe, prompts, canny_map, **kwargs):
+    """Un solo control map para N prompts: se preprocesa una vez y la pipeline
+    lo repite internamente para cada prompt del batch."""
+    control_pil = Image.fromarray(canny_map)
+    return pipe(prompt=prompts, image=control_pil, **kwargs).images</code></pre>
+<p>El ahorro depende de tu caso (cuanto pesa el preprocesado frente a los pasos del U-Net y el ControlNet): medilo antes de asumir un numero.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Resumen ejecutivo:</p>
 <ul>
-  <li><strong>ControlNet congela el modelo base y agrega una red auxiliar con zero convolutions</strong>, garantizando que el primer paso de inferencia sea bit-exact al modelo original.</li>
+  <li><strong>ControlNet congela el modelo base y agrega una red auxiliar con zero convolutions</strong>, garantizando que el primer paso de entrenamiento sea bit-exact al modelo original.</li>
   <li><strong>El conditioning scale es la perilla critica</strong>: 1.0 por defecto, nunca arriba de 1.5 sin pruebas.</li>
-  <li><strong>Multi-ControlNet funciona, pero suma VRAM linealmente</strong> — dos ControlNets son ~10.5 GB en fp16.</li>
-  <li><strong>El preprocessing del control image es donde se rompe todo en el 80% de los casos</strong> — valida siempre dtype, shape y rango antes de meterlo al pipeline.</li>
-  <li><strong>xformers + sequential CPU offload</strong> bajan VRAM de 7.8 GB a 3.9 GB con 15% de latencia extra.</li>
+  <li><strong>Multi-ControlNet funciona, pero suma VRAM linealmente</strong> — cada ControlNet agrega su copia del encoder (cientos de millones de parametros) mas sus activaciones.</li>
+  <li><strong>El preprocessing del control image es donde se rompe todo en la mayoria de los casos</strong> — valida siempre dtype, shape y rango antes de meterlo al pipeline.</li>
+  <li><strong>xformers + sequential CPU offload</strong> bajan el VRAM al minimo, pero el offload secuencial multiplica la latencia: usalo solo si no cabe de otra forma.</li>
 </ul>
 <p>Mini-checklist pre-deploy:</p>
 <ul>
   <li>[ ] <code>control_image.shape == (H, W, 3)</code> con <code>dtype=uint8</code></li>
   <li>[ ] <code>req.width == control_image.shape[1]</code> y <code>req.height == control_image.shape[0]</code></li>
-  <li>[ ] <code>conditioning_scale <= 1.0</code> salvo tests explicitos</li>
+  <li>[ ] <code>conditioning_scale &lt;= 1.0</code> salvo tests explicitos</li>
   <li>[ ] <code>torch_dtype=torch.float16</code> con xformers activado (o <code>bfloat16</code> si hay NaN)</li>
-  <li>[ ] <code>enable_sequential_cpu_offload()</code> si compartes GPU con otros modelos</li>
+  <li>[ ] <code>enable_sequential_cpu_offload()</code> solo si no cabe de otra forma (cuesta mucha latencia)</li>
   <li>[ ] <code>seed</code> fijo en tests de regression para reproducibilidad</li>
   <li>[ ] Verificar <code>control_signal_ratio</code> en el response — si es 0.0 con scale=1.0, el ControlNet no esta conectado</li>
 </ul>
-<p>Pilas con esto: el dia que un cliente te pida "exactamente esta composicion pero con mi marca", ControlNet es la respuesta production-grade, no un re-rollleo de 200 semillas. La zero convolution te garantiza que no rompes lo que ya funciona; el control image te garantiza que respetas lo que el cliente pidio. Es la unica arquitectura de conditioning espacial que te entrega ambos al tiempo sin sacrificar uno por el otro. 🚀</p>
-<p>Archivo guardado en C:\Users\mccra\AppData\Local\Temp\opencode\day-194-agent-output.md</p>
+<p>Pilas con esto: el dia que un cliente te pida "exactamente esta composicion pero con mi marca", ControlNet es la respuesta production-grade, no un re-rolleo de 200 semillas. La zero convolution te garantiza que no rompes lo que ya funciona; el control image te garantiza que respetas lo que el cliente pidio. Es la unica arquitectura de conditioning espacial que te entrega ambos al tiempo sin sacrificar uno por el otro. 🚀</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-193365-stable-diffusion/">Anterior</a>

@@ -123,7 +123,7 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: El falsificador y el detective que se necesitan mutuamente</h2>
-<p>En 2014, Ian Goodfellow estaba tomando unas cervezas con unos amigos en una terraza en Montreal. Alguien le planteo el problema: las redes neuronales generan mierda. ¿Como haces para que generen algo creible? Esa noche se le ocurrio la idea mas simple y brutal que ha dado el deep learning: enfrentar a dos redes entre si. Una genera, otra discrimina. La que genera quiere engañar, la que discrimina quiere detectar el engaño. Ambas mejoran en el forcejeo. Eso es una GAN.</p>
+<p>En 2014, Ian Goodfellow estaba tomando unas cervezas con unos amigos en un bar de Montreal. Alguien le planteo el problema: las redes neuronales generan mierda. ¿Como haces para que generen algo creible? Esa noche se le ocurrio la idea mas simple y brutal que ha dado el deep learning: enfrentar a dos redes entre si. Una genera, otra discrimina. La que genera quiere engañar, la que discrimina quiere detectar el engaño. Ambas mejoran en el forcejeo. Eso es una GAN.</p>
 <p>En produccion, las GANs tienen fama de traidoras. Un dia entrenas un modelo y te genera caras que parecen salidas de un carnet falso de la frontera. Al siguiente dia, el mismo codigo te devuelve ruido Gaussiano con manchas. ¿Por que? Porque entrenar dos redes que compiten es como equilibrar una bicicleta en una cuerda floja: si una aprende demasiado rapido, la otra se queda sin señal de gradiente util. Si las dos aprenden igual de rapido, se entra en un loop donde ninguna converge. Y lo peor: la funcion de perdida que miras en consola muchas veces no correlaciona con la calidad visual de lo generado. Tu loss dice 0.4, todo "bajando bonito", y el generador esta produciendo blobs amorfos.</p>
 <p>Por eso hoy no te voy a mostrar el "tutorial de DCGAN en 50 lineas". Te voy a mostrar la matematica del juego minimax, por que la loss original satura y como se repara, y una implementacion production-ready con control fino sobre cada update. Si querias copiar y pegar un cuaderno de Kaggle, este no es tu articulo, parce. Pero si ya te quemaste con GANs que colapsan y quieres entender de verdad que esta pasando bajo el capot, te quedas.</p>
 <h2>1. Que es una GAN? (Y por que deberia importarte)</h2>
@@ -216,7 +216,8 @@ class SpectralNorm2d(nn.Module):
     """Spectral Normalization aplicada manualmente a una Conv2d.
 
     Reescribe torch.nn.utils.spectral_norm para permitir inspeccion
-    del sigma mayor y desactivacion selectiva en inference.
+    del sigma mayor por capa. El calculo es el mismo en train y en eval:
+    solo en train se actualiza el vector u (power iteration).
     """
 
     def __init__(self, module: nn.Conv2d, n_power_iterations: int = 1) -&gt; None:
@@ -224,38 +225,29 @@ class SpectralNorm2d(nn.Module):
         self.module = module
         self.n_power_iterations = n_power_iterations
 
-        # Vector izquierdo u (Shape: out_channels x 1)
-        u = torch.randn(module.weight.size(0), 1, dtype=module.weight.dtype)
-        self.register_buffer("u", u / u.norm())
+        # Vector izquierdo u (Shape: out_channels)
+        u = torch.randn(module.weight.size(0), dtype=module.weight.dtype)
+        self.register_buffer("u", F.normalize(u, dim=0))
 
-    def _compute_sigma(self) -&gt; torch.Tensor:
-        """Estima sigma_1(W) por power iteration."""
+    def _compute_sigma(self, update: bool) -&gt; torch.Tensor:
+        """Estima sigma_1(W) por power iteration sobre W aplanada a (out, in*k*k)."""
+        w = self.module.weight.flatten(1)
         u = self.u
         with torch.no_grad():
-            for _ in range(self.n_power_iterations):
-                # v = W^T u / ||W^T u||
-                v = F.normalize(
-                    torch.einsum("oi,oi...-&gt;i...", self.module.weight, u).flatten(),
-                    dim=0,
-                    eps=1e-12,
-                )
-                # u = W v / ||W v||
-                u = F.normalize(
-                    torch.einsum("oi...,i-&gt;o", self.module.weight, v),
-                    dim=0,
-                    eps=1e-12,
-                )
-        self.u.copy_(u)
-        # sigma = u^T W v
-        sigma = torch.einsum("o,oi...,i-&gt;", u, self.module.weight, v)
-        return sigma
+            if update:
+                for _ in range(self.n_power_iterations):
+                    # v = W^T u / ||W^T u||
+                    v = F.normalize(w.t() @ u, dim=0, eps=1e-12)
+                    # u = W v / ||W v||
+                    u = F.normalize(w @ v, dim=0, eps=1e-12)
+                self.u.copy_(u)
+            v = F.normalize(w.t() @ u, dim=0, eps=1e-12)
+        # sigma = u^T W v (u y v son constantes: el gradiente fluye por W)
+        return u @ (w @ v)
 
     def forward(self, x: torch.Tensor) -&gt; torch.Tensor:
-        if self.training:
-            sigma = self._compute_sigma()
-            weight = self.module.weight / sigma
-        else:
-            weight = self.module.weight
+        sigma = self._compute_sigma(update=self.training)
+        weight = self.module.weight / sigma
         return F.conv2d(
             x,
             weight,
@@ -322,7 +314,7 @@ class Critic(nn.Module):
 
 
 def gradient_penalty(critic: Critic, real: torch.Tensor, fake: torch.Tensor) -&gt; torch.Tensor:
-    """R1-style penalty sobre interpolacion real-fake (WGAN-GP)."""
+    """Gradient penalty de WGAN-GP sobre interpolaciones real-fake (R1, en cambio, penaliza solo sobre datos reales)."""
     batch_size = real.size(0)
     alpha = torch.rand(batch_size, 1, 1, 1, device=real.device)
     interpolated = (alpha * real + (1.0 - alpha) * fake).requires_grad_(True)
@@ -387,6 +379,8 @@ class GanTrainer:
         real = real.to(self.cfg.device)
 
         last: dict[str, float] = {}
+        # nota: aqui se reutiliza el mismo batch real en los n_critic pasos;
+        # en produccion pide un batch nuevo en cada paso de D
         for _ in range(self.cfg.n_critic):
             last = self._critic_step(real)
         loss_g = self._generator_step(real.size(0))
@@ -397,7 +391,7 @@ class GanTrainer:
         self.metrics.loss_g_history.append(loss_g)
 
         return {**last, "loss_g": loss_g}</code></pre>
-<p>Notas de diseno: <code>SpectralNorm2d</code> se implementa con power iteration explicita para que puedas inspeccionar <code>sigma</code> por capa (util para detectar cuellos de botella en Lipschitz). El <code>Critic</code> no lleva sigmoid porque emite un escalar Wasserstein sin cota. <code>n_critic=5</code> refleja el <strong>Two Time-Scale Update Rule</strong>: $D$ se actualiza 5 veces por cada update de $G$, con <code>lr_d = 4 * lr_g</code> (Adam betas <code>(0.0, 0.9)</code> es la receta TTUR canonica).</p>
+<p>Notas de diseno: <code>SpectralNorm2d</code> se implementa con power iteration explicita para que puedas inspeccionar <code>sigma</code> por capa (util para detectar cuellos de botella en Lipschitz). El <code>Critic</code> no lleva sigmoid porque emite un escalar Wasserstein sin cota. <code>n_critic=5</code> es la receta de <strong>WGAN/WGAN-GP</strong>: $D$ se actualiza 5 veces por cada update de $G$. <code>lr_d = 4 * lr_g</code> con Adam betas <code>(0.0, 0.9)</code> es otra receta, el <strong>Two Time-Scale Update Rule</strong> (Heusel et al., 2017, popularizada por SAGAN). Combinar las dos le da mucha ventaja a $D$: si ves un critic demasiado fuerte, relaja una de las dos (con TTUR suele bastar <code>n_critic=1</code>).</p>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
 <pre><code class="language-python">import numpy as np
 
@@ -463,22 +457,22 @@ for epoch in range(50):
     report = diagnose(trainer.metrics)
     if epoch % 5 == 0:
         print(f"epoch={epoch} W={report['mean_wasserstein']} gp={report['mean_gp']} status={report['issues']}")</code></pre>
-<p>Verificacion numerica: despues de 50 epocas con TTUR bien calibrado, <code>mean_wasserstein</code> debe estar en <code>[-0.5, +0.5]</code> y <code>std_wasserstein</code> debe ser $> 1e-3$. Si <code>std</code> colapsa a cero, el entrenamiento entro en modo degenerado.</p>
+<p>Verificacion orientativa: el rango del estimado de Wasserstein depende de tu critic y de tus datos (por eso <code>diagnose</code> solo alerta si <code>|mean_wasserstein| &gt; 5</code>). Lo que importa es que tienda hacia 0 y que <code>std_wasserstein</code> se mantenga por encima de $10^{-3}$: si <code>std</code> colapsa a cero, el entrenamiento entro en modo degenerado.</p>
 <h3>Caso 2: Sampling con truncation trick</h3>
 <pre><code class="language-python">@torch.no_grad()
 def sample_truncated(g: Generator, n: int, psi: float = 0.7) -&gt; torch.Tensor:
-    """Truncation trick: filtra muestras en regiones de baja densidad del prior.
+    """Truncation trick: acerca z al centro del prior (zona de alta densidad).
 
     psi=1.0 -&gt; muestreo completo (default).
-    psi&lt;1.0 -&gt; muestrea solo la cola central del prior, mejora fidelidad
-    a costa de diversidad.
+    psi&lt;1.0 -&gt; mejora fidelidad a costa de diversidad.
     """
     cfg = g.cfg
     z = torch.randn(n, cfg.latent_dim, device=cfg.device)
-    # Truncar componente a componente en [-psi, psi] despues de reescalar
-    z = torch.clamp(z, -psi, psi) / psi
+    # Encoger z hacia la media: ||z|| esperado ~ psi * sqrt(d)
+    # (BigGAN trunca resampleando los componentes fuera de un umbral)
+    z = psi * z
     return g(z).cpu()</code></pre>
-<p>Verificacion: con <code>psi=1.0</code> reproduces el muestreo original; con <code>psi=0.5</code> la norma L2 esperada de cada $z$ es $0.5 \cdot \sqrt{128} \approx 5.66$ en vez de $\sqrt{128} \approx 11.31$. Comprobable con <code>z.norm(dim=1).mean()</code>.</p>
+<p>Verificacion: con <code>psi=1.0</code> reproduce el muestreo original; con <code>psi=0.5</code> la norma L2 esperada de cada $z$ es $0.5 \cdot \sqrt{128} \approx 5.66$ en vez de $\sqrt{128} \approx 11.31$. Comprobable con <code>z.norm(dim=1).mean()</code>.</p>
 <h3>Caso 3: Mode coverage check</h3>
 <pre><code class="language-python">def mode_coverage(g: Generator, n_samples: int = 5000) -&gt; float:
     """Estimacion de diversidad: distancia media entre pares en feature space."""
@@ -486,13 +480,16 @@ def sample_truncated(g: Generator, n: int, psi: float = 0.7) -&gt; torch.Tensor:
 
     backbone = resnet18(weights=ResNet18_Weights.DEFAULT).eval().to(g.cfg.device)
     backbone.fc = nn.Identity()
+    mean = torch.tensor([0.485, 0.456, 0.406], device=g.cfg.device).view(1, 3, 1, 1)
+    std = torch.tensor([0.229, 0.224, 0.225], device=g.cfg.device).view(1, 3, 1, 1)
 
     feats: list[torch.Tensor] = []
     batch = 64
     with torch.no_grad():
         for i in range(0, n_samples, batch):
             z = torch.randn(min(batch, n_samples - i), g.cfg.latent_dim, device=g.cfg.device)
-            imgs = g(z)
+            imgs = (g(z) + 1) / 2          # [-1, 1] -&gt; [0, 1]
+            imgs = (imgs - mean) / std     # normalizacion de ImageNet
             f = backbone(imgs).flatten(1)
             feats.append(f.cpu())
     feats_t = torch.cat(feats, 0)
@@ -501,16 +498,16 @@ def sample_truncated(g: Generator, n: int, psi: float = 0.7) -&gt; torch.Tensor:
     idx_b = torch.randint(0, len(feats_t), (500,))
     cos = torch.nn.functional.cosine_similarity(feats_t[idx_a], feats_t[idx_b])
     return float(cos.mean())</code></pre>
-<p>Valores esperados: coseno cercano a 0 indica alta diversidad (muestras en regiones distintas); coseno cercano a 0.9 indica colapso de modo (todas las muestras son casi la misma imagen). En GANs sanas en CelebA suele caer entre 0.1 y 0.3.</p>
+<p>Como leerlo: a mayor coseno medio, menor diversidad. Ojo: las features de ResNet18 salen de una ReLU (no negativas), asi que el coseno entre imagenes distintas ya es alto y no existe un umbral universal. Calcula la misma metrica sobre imagenes reales del mismo dataset: si el coseno de las generadas es mucho mayor que el de las reales, hay colapso de modo (casi la misma imagen repetida).</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: Mode collapse</h3>
-<p>Sintoma: <code>loss_g</code> baja, <code>loss_d</code> estable, pero todas las imagenes generadas son variaciones de la misma cara. Numericamente: <code>mode_coverage</code> cerca de 0.9.</p>
+<p>Sintoma: <code>loss_g</code> baja, <code>loss_d</code> estable, pero todas las imagenes generadas son variaciones de la misma cara. Numericamente: <code>mode_coverage</code> muy por encima del valor que da el mismo calculo sobre imagenes reales.</p>
 <p>Reproduccion: entrenar sin <code>n_critic</code> (1 update de D por cada 1 de G) sobre un dataset multimodal.</p>
 <p>Deteccion: cada 1000 steps, muestrear 16 imagenes y calcular varianza pairwise. Si var < 1e-3, colapso.</p>
 <p>Soluciones, en orden de costo computacional:</p>
 <ol>
   <li>Subir <code>n_critic</code> a 5 (mas updates de D obliga a G a generar variedad para engañar).</li>
-  <li>Bajar <code>lr_g</code> a la mitad de <code>lr_d</code> (TTUR canonico).</li>
+  <li>Fijar <code>lr_g</code> en un cuarto de <code>lr_d</code> (TTUR).</li>
   <li>Minibatch discrimination: anadir a $D$ estadisticos sobre el batch (std, distancia pairwise entre features intermedios).</li>
 </ol>
 <h3>Problema 2: Discriminator demasiado fuerte</h3>
@@ -534,22 +531,22 @@ def sample_truncated(g: Generator, n: int, psi: float = 0.7) -&gt; torch.Tensor:
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>TTUR (Two Time-Scale Update Rule)</h3>
-<p>Heuristica propuesta por Heusel et al. (2017): learning rate distinto para $D$ y $G$, con $D$ mas alto. Razon formal: $D$ necesita converger al optimo para cada $G$ fijo, mientras que $G$ solo necesita moverse en la direccion correcta del gradiente. En la practica: <code>lr_d = 4 * lr_g</code>, <code>betas = (0.0, 0.9)</code> para ambos, <code>n_critic = 5</code>. Trade-off: entrenas 5x mas al discriminador por step de generador, lo cual encarece el compute por epoca pero reduce el numero total de epocas para converger.</p>
+<p>Heuristica propuesta por Heusel et al. (2017): learning rate distinto para $D$ y $G$, con $D$ mas alto. Razon formal: $D$ necesita converger al optimo para cada $G$ fijo, mientras que $G$ solo necesita moverse en la direccion correcta del gradiente. En la practica: <code>lr_d = 4 * lr_g</code> y <code>betas = (0.0, 0.9)</code> para ambos. Es una alternativa a <code>n_critic = 5</code> (que viene de WGAN): TTUR le da ventaja a $D$ con el learning rate, <code>n_critic</code> con mas updates. Trade-off: con <code>n_critic = 5</code> pagas 5x mas compute de $D$ por step de $G$; con TTUR no, pero tienes un ratio mas que calibrar.</p>
 <h3>Spectral Normalization selectiva</h3>
-<p>No siempre quieres <code>SpectralNorm</code> en TODAS las capas. En arquitecturas con <code>BatchNorm</code> o <code>LayerNorm</code>, agregar <code>SpectralNorm</code> puede causar interacciones indeseadas (doble regularizacion). Mi regla: <code>SpectralNorm</code> solo en la primera <code>Conv2d</code> de $D$ (entrada) y en la ultima (cuello de botella antes del score). Las capas intermedias llevan <code>BatchNorm</code> o nada. Trade-off: menos estabilidad Lipschitz garantizada, pero menos compute y menos interacciones inesperadas entre normalizaciones.</p>
+<p>Dos cosas que conviene no mezclar a ciegas. Primera: con gradient penalty (WGAN-GP) el critic no debe llevar <code>BatchNorm</code>, porque acopla las muestras del batch e invalida la penalizacion por muestra (usa <code>LayerNorm</code> o nada). Segunda: <code>SpectralNorm</code> en todas las capas y gradient penalty atacan el mismo problema (acotar la constante de Lipschitz), asi que en parte son redundantes: SAGAN y BigGAN usan <code>SpectralNorm</code> sin GP. Si lo dejas solo en algunas capas, pierdes la garantia de Lipschitz acotado a cambio de menos compute: mide antes de simplificar. Aqui usamos ambos a proposito, para que puedas compararlos.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li>Las GANs son un <strong>juego minimax</strong> entre $G$ y $D$, no una perdida monotona. Por eso el entrenamiento es inestable y la loss no es buena metrica de calidad visual sola.</li>
   <li>La loss original satura. Usa la <strong>heuristica no-saturating</strong> o, mejor, salta a <strong>Wasserstein con gradient penalty</strong> que tiene gradientes informativos en todo el rango.</li>
-  <li><strong>TTUR</strong> + <strong>SpectralNorm</strong> es la combinacion mas estable para produccion. Pilas con esto: sin estos dos, el 70% de tus entrenamientos van a colapsar.</li>
+  <li><strong>TTUR</strong> + <strong>SpectralNorm</strong> es la combinacion mas estable para produccion. Pilas con esto: sin estos dos, vas a ver colapsos con mucha mas frecuencia.</li>
   <li>El control fino importa: implementa <code>SpectralNorm</code> manual cuando necesites inspeccionar $\sigma$ por capa, monitorear <code>gp</code> y Wasserstein estimado en cada step, y detectar modo de colapso antes de que se note en samples.</li>
   <li>No confies solo en <code>loss_g</code> y <code>loss_d</code>. Monitorea diversidad (coseno de features), gradient penalty y norma de gradientes.</li>
 </ul>
 <p>Checklist minimo antes de promover un modelo a produccion:</p>
 <ol>
-  <li>Wasserstein estimado entre $-1.0$ y $+1.0$ en los ultimos 1000 steps.</li>
-  <li>Gradient penalty por debajo de 50 con std < 20.</li>
-  <li><code>mode_coverage</code> coseno medio entre $0.05$ y $0.4$ sobre el dataset target.</li>
+  <li>Wasserstein estimado estable y tendiendo a 0 en los ultimos 1000 steps (con este critic, orientativamente entre $-1.0$ y $+1.0$).</li>
+  <li>Gradient penalty por debajo de 50 con std &lt; 20.</li>
+  <li><code>mode_coverage</code> (coseno medio) comparable al de imagenes reales del dataset target, calculado igual.</li>
   <li>Inspeccion visual de 64 muestras aleatorias: ninguna imagen repetida, distribucion de clases balanceada.</li>
 </ol>
 <p>Hagale pues: ya tenes la matematica, el codigo y los controles. La proxima vez que te toque una GAN en produccion, no la veas como una caja negra. Anda y quebra la tuya hasta entenderla.</p>

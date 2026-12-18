@@ -125,27 +125,27 @@ nav {
 <h2>Introducción: La transcripción que nunca llega a tiempo</h2>
 <p>Parce, voy a contarte la cicatriz antes de mostrar el código. Hace dos años me llamó un cliente porque su sistema de "transcripción de reuniones" se demoraba cuatro minutos por minuto de audio. Habían desplegado <code>transformers</code> con Whisper-large en una <code>g4dn.xlarge</code> pensando que la GPU salvaba todo. Lo que pasaba: la cola de audio se acumulaba, el batch nunca cerraba y los usuarios veían la rueda girando hasta que abandonaban la reunión. Eso no es un bug de Whisper, eso es ignorar cómo Whisper funciona por dentro. No hay fiesta si no lees la documentación del decoder antes de ponerlo en producción.</p>
 <p>El otro clásico, el que sale en todos los issues: transcripciones con "buenos días, buenos días, buenos días, buenos días" repetido en bucle, o "subtítulos por amara org" en audios con puro silencio. Sí, son las famosas <em>hallucinations</em> del decoder autoregresivo. Lo que pasa es que nadie te explica que el decoder, sin una señal acústica fuerte en el contexto, va a inventar texto plausible para minimizar la entropía cruzada de su entrenamiento.</p>
-<p>Y el tercero, que es donde más se nos va el dinero: detección de idioma mal calibrada. Si no le pasas <code>language="es"</code>, Whisper gasta el primer segundo de inferencia probando tokens de idioma en el decoder. En un stream de diez mil audios cortos al día, ese segundo extra se convierte en una hora-máquina que tu CPU te factura cada noche.</p>
-<p><code>faster-whisper</code> resuelve dos de los tres problemas anteriores con cambios bien puntuales: cuantización INT8/FP16 vía CTranslate2 y filtros de VAD por defecto. El tercero requiere disciplina de configuración. Hoy vamos a ver cómo funciona la cosa por debajo, qué te dan ambas librerías y cómo ponerlo en producción sin que te explote la latencia ni el bolsillo.</p>
+<p>Y el tercero, que es donde más se nos va el dinero: detección de idioma mal calibrada. Si no le pasas <code>language="es"</code>, Whisper gasta una pasada extra de inferencia probando tokens de idioma en el decoder (del orden de cientos de milisegundos, según el hardware). En un stream de diez mil audios cortos al día, ese extra se convierte en decenas de minutos-máquina que tu CPU te factura cada noche.</p>
+<p><code>faster-whisper</code> resuelve dos de los tres problemas anteriores con cambios bien puntuales: cuantización INT8/FP16 vía CTranslate2 y un filtro de VAD que activas con <code>vad_filter=True</code>. El tercero requiere disciplina de configuración. Hoy vamos a ver cómo funciona la cosa por debajo, qué te dan ambas librerías y cómo ponerlo en producción sin que te explote la latencia ni el bolsillo.</p>
 <h2>1. Que es Whisper? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana: el intérprete de cabina de la ONU</h3>
 <p>Ponte en los zapatos de un intérprete simultáneo en una cabina acorazada con audífonos. Tú estás detrás de un vidrio, escuchando español rápido lleno de modismos regionales, y a tu lado suena el botón del <em>relay</em> que te avisa que el orador cambió a francés. Tu trabajo: producir una transcripción coherente <em>mientras</em> el discurso sigue avanzando, con un retardo de apenas dos o tres segundos, y debes filtrar el ruido del aire acondicionado, la tos del público y el murmullo de la traducción inversa de la cabina vecina.</p>
-<p>Whisper es ese intérprete, ejecutado en GPU o CPU. El modelo grande (<code>large-v3</code>) vio 680 mil horas de audio supervisado multilenguaje con etiquetas débiles: pares audio-texto extraídos de la web, calidad variable, ruido variable, acentos variables. Aprendió a <em>alinear</em> señales acústicas con secuencias de tokens de texto sin un diccionario fonético explícito, usando atención cruzada entre un encoder y un decoder Transformer.</p>
+<p>Whisper es ese intérprete, ejecutado en GPU o CPU. El entrenamiento original de Whisper usó 680 mil horas de audio supervisado multilenguaje con etiquetas débiles (<code>large-v3</code> lo amplió a ~5 millones de horas: 1 M débilmente etiquetadas y 4 M pseudo-etiquetadas): pares audio-texto extraídos de la web, calidad variable, ruido variable, acentos variables. Aprendió a <em>alinear</em> señales acústicas con secuencias de tokens de texto sin un diccionario fonético explícito, usando atención cruzada entre un encoder y un decoder Transformer.</p>
 <p>Eso suena bonito, pero la consecuencia operativa es seria: como fue entrenado con datos "débiles" (sin alineación palabra-a-palabra limpia), hereda errores de idioma, hereda sesgos de dominio, y sobre todo hereda la tendencia a generar texto cuando no debería. Producción te obliga a conocer esto, porque si no, te comes las alucinaciones enteras.</p>
 <h3>1.2 La matematica formal del transcriptor acustico</h3>
-<p><strong>Inputs y formas.</strong> Whisper consume un espectrograma <em>log-mel</em> de 80 canales, calculado sobre ventanas de 25 ms con <em>stride</em> de 10 ms a 16 kHz mono. Para treinta segundos de audio eso te da un tensor $X \in \mathbb{R}^{80 \times 3000}$.</p>
+<p><strong>Inputs y formas.</strong> Whisper consume un espectrograma <em>log-mel</em> de 80 canales (128 en <code>large-v3</code>), calculado sobre ventanas de 25 ms con <em>stride</em> de 10 ms a 16 kHz mono. Para treinta segundos de audio eso te da un tensor $X \in \mathbb{R}^{80 \times 3000}$ (con 128 canales, $128 \times 3000$).</p>
 <p>Convención: $X[m, n]$ es la energía en el banco mel $m$ del frame $n$. El logaritmo (con un epsilon de $10^{-10}$ para estabilidad numérica) comprime el rango dinámico, igual que hace tu oído:</p>
 $$\text{LogMel}[m, n] = \log\left(\sum_{k=0}^{K-1} \left|\text{STFT}[k, n]\right|^2 \cdot H[m, k] + \epsilon\right)$$
 <p>donde $H$ es el banco de filtros mel triangulares. Los filtros mel imitan la percepción logarítmica humana de la frecuencia: $f_{\text{mel}} = 2595 \log_{10}\!\left(1 + f/700\right)$, con la inversa correspondiente para mapear Hz a bins.</p>
-<p><strong>Encoder.</strong> Sobre $X$ se aplican dos capas convolucionales con stride 2 que reducen la dimensión temporal a la mitad (de 3000 a 1500 frames para 30 s), y luego $N$ bloques Transformer (24 en <code>large-v3</code>, 6 en <code>tiny</code>). Cada bloque es la fórmula estándar de pre-norm:</p>
+<p><strong>Encoder.</strong> Sobre $X$ se aplican dos capas convolucionales (la segunda con stride 2) que reducen la dimensión temporal a la mitad (de 3000 a 1500 frames para 30 s), y luego $N$ bloques Transformer (32 en <code>large-v3</code>, 4 en <code>tiny</code>). Cada bloque es la fórmula estándar de pre-norm:</p>
 $$H' = \text{LayerNorm}(X), \quad H = X + \text{MHA}(H', H', H')$$
 $$Z = H + \text{FFN}(\text{LayerNorm}(H))$$
 <p>con <code>FFN</code> siendo dos lineales con GELU y expansión por un factor 4 (de $d_{model}=1280$ a $5120$ en <code>large-v3</code>). La salida del encoder es una secuencia de embeddings acústicos $Z \in \mathbb{R}^{T' \times d_{model}}$.</p>
-<p><strong>Decoder y perdida.</strong> El decoder es autoregresivo. En cada paso $t$ predice una distribución sobre el vocabulario BPE de 51 865 tokens condicionado por el encoder $Z$ y los tokens previos $y_{&lt;t}$:</p>
+<p><strong>Decoder y perdida.</strong> El decoder es autoregresivo. En cada paso $t$ predice una distribución sobre el vocabulario BPE de ~51 865 tokens (51 866 en <code>large-v3</code>) condicionado por el encoder $Z$ y los tokens previos $y_{&lt;t}$:</p>
 $$p_\theta(y_t \mid y_{&lt;t}, X) = \text{softmax}\!\left(W_o \cdot \text{DecoderBlock}(Z, y_{&lt;t})\right)$$
 <p>El entrenamiento minimiza la entropía cruzada sobre la transcripción de referencia:</p>
 $$\mathcal{L}(\theta) = -\sum_{t=1}^{T} \log p_\theta(y_t^\star \mid y_{&lt;t}^\star, X)$$
-<p>Importante: los tokens objetivo $y^\star$ incluyen <em>tokens de control</em> (<code><|startoftranscript|></code>, <code><|es|></code>, <code><|transcribe|></code>, <code><|notimestamps|></code>) que le dicen al modelo qué hacer. Si tu pipeline no los emite correctamente, el modelo asume los defaults (inglés, <em>transcribe</em>) y te lo entrega mal. De ahí sale la mitad del "¿por qué me transcribió el español al inglés?".</p>
+<p>Importante: los tokens objetivo $y^\star$ incluyen <em>tokens de control</em> (<code>&lt;|startoftranscript|&gt;</code>, <code>&lt;|es|&gt;</code>, <code>&lt;|transcribe|&gt;</code>, <code>&lt;|notimestamps|&gt;</code>) que le dicen al modelo qué hacer. Si tu pipeline no los emite correctamente, el modelo puede caer en un idioma o una tarea que no pediste (<em>translate</em> en vez de <em>transcribe</em>, o inglés forzado) y te lo entrega mal. De ahí sale la mitad del "¿por qué me transcribió el español al inglés?".</p>
 <p><strong>Busqueda.</strong> En inferencia se usa beam search con un tamaño $B$ configurable (cinco es el default). Cada hipótesis $y$ tiene un score acumulativo en escala logarítmica:</p>
 $$\text{score}(y) = \sum_{t=1}^{T} \log p(y_t \mid y_{&lt;t}, X) + \alpha \cdot lp(T)$$
 <p>donde $lp$ es un <em>length penalty</em> opcional para evitar que el decoder termine prematuramente. Trabajar siempre en log-prob te deja sumar hipótesis sin excursionar a <em>underflow</em> numérico en beam sizes grandes.</p>
@@ -153,14 +153,14 @@ $$\text{score}(y) = \sum_{t=1}^{T} \log p(y_t \mid y_{&lt;t}, X) + \alpha \cdot 
 <p><code>openai-whisper</code> es la implementación PyTorch de referencia. Carga el modelo, hace el forward, y te devuelve un dict con <code>text</code>, <code>segments</code>, <code>language</code>. Funciona, pero cada forward en CPU pasa por kernels PyTorch sin fusionar y paga un overhead de interprete que en producción duele.</p>
 <p><code>faster-whisper</code> envuelve el mismo modelo y lo compila con <strong>CTranslate2</strong>, una libreria de inferencia en C++/Python que:</p>
 <ol>
-  <li>Cuantiza los pesos a <strong>INT8</strong> (o FP16) en carga. El encoder-decoder de <code>large-v3</code> pasa de ~3.1 GB en FP32 a ~1.0 GB en INT8, sin perder más del 1 % de WER en español.</li>
+  <li>Cuantiza los pesos a <strong>INT8</strong> (o FP16) en carga. El encoder-decoder de <code>large-v3</code> pasa de ~6.2 GB en FP32 (1.55 B de parámetros × 4 bytes) a ~1.55 GB en INT8, normalmente con una pérdida mínima de WER (mídela en tu dominio).</li>
   <li>Fusiona <code>LayerNorm + linear</code> y <code>softmax + linear</code> en kernels únicos, evitando viajes innecesarios a memoria.</li>
-  <li>Usa BLAS con AVX2/AVX-512 en CPU, o cuBLAS en CUDA. En CPU te da ~4x de <em>throughput</em> respecto al PyTorch puro; en GPU la ganancia es marginal (1.2x).</li>
-  <li>Implementa <em>beam search</em> y <em>VAD</em> en C++, no en Python. Eso significa que el GIL no te frena cuando procesas lotes.</li>
+  <li>Usa BLAS con AVX2/AVX-512 en CPU, o cuBLAS en CUDA. En CPU te da varias veces más <em>throughput</em> que el PyTorch puro (el README de faster-whisper habla de hasta ~4x); en GPU también mejora: mide en tu hardware.</li>
+  <li>Implementa <em>beam search</em> en C++ (y el <em>VAD</em> Silero corre sobre ONNX Runtime), no en Python puro. Eso significa que el GIL no te frena cuando procesas lotes.</li>
 </ol>
 <p>El flujo interno de <code>faster_whisper.model.WhisperModel.transcribe()</code> se ve así:</p>
 <pre><code class="language-text">audio.wav
-  ├─► remuestreo a 16 kHz mono (interno, vía ffmpeg-like)
+  ├─► remuestreo a 16 kHz mono (interno, vía PyAV)
   ├─► log-mel 80x3000 con STFT + filtros mel
   ├─► [opcional] filtro Silero VAD (default off, recomiendo on)
   ├─► encoder pasa por capas INT8 → Z ∈ R^{1500 x 1280}
@@ -187,7 +187,7 @@ segments, info = model.transcribe(
 print(f"Idioma detectado: {info.language} (prob {info.language_probability:.3f})")
 for seg in segments:
     print(f"[{seg.start:6.2f} -&gt; {seg.end:6.2f}] {seg.text}")</code></pre>
-<p><code>word_timestamps=True</code> activa la decodificación de tokens con sus <em>offsets</em> acústicos, útil para subtítulos SRT o highlights por palabra. <code>vad_filter=True</code> descarta segmentos sin voz y elimina las repeticiones fantasma en audios con silencios largos. En la práctica <strong>deja <code>vad_filter=True</code></strong> por defecto, salvo que tu audio sea muy ruidoso, donde Silero VAD se come parte de la señal útil y puedes bajar <code>min_silence_duration_ms</code> de 500 a 300.</p>
+<p><code>word_timestamps=True</code> activa la decodificación de tokens con sus <em>offsets</em> acústicos, útil para subtítulos SRT o highlights por palabra. <code>vad_filter=True</code> descarta segmentos sin voz y reduce las repeticiones fantasma en audios con silencios largos. En la práctica <strong>deja <code>vad_filter=True</code></strong> por defecto, salvo que tu audio sea muy ruidoso, donde Silero VAD se come parte de la señal útil y puedes subir <code>min_silence_duration_ms</code> o bajar el <code>threshold</code> del VAD.</p>
 <h2>4. Implementacion Production-Ready: WhisperTranscriber</h2>
 <h3>4.1 Tipos y protocolos</h3>
 <p>El cerebro de la clase es un <code>Protocol</code> que define el contrato del motor, y dos <code>@dataclass</code> para entrada y salida con inmutabilidad estricta.</p>
@@ -247,7 +247,7 @@ class FasterWhisperTranscriber:
         if compute_type not in self._COMPUTE:
             raise ValueError(f"compute_type invalido: {compute_type}")
         self._compute_type = compute_type
-        self._device = "cuda" if device == "auto" else device
+        self._device = device
         self._model = WhisperModel(
             model_size, device=self._device, compute_type=compute_type
         )
@@ -316,15 +316,15 @@ def verify_audio(path: Path) -&gt; dict:
             float(np.sqrt(np.mean(ch.astype(np.float64) ** 2)))
             for ch in data.T
         ]
-        peak = max(rms_per_ch)
+        rms = max(rms_per_ch)
     else:
-        peak = float(np.sqrt(np.mean(data.astype(np.float64) ** 2)))
-    peak_dbfs = 20 * np.log10(peak + 1e-12)
+        rms = float(np.sqrt(np.mean(data.astype(np.float64) ** 2)))
+    rms_dbfs = 20 * np.log10(rms + 1e-12)
     return {
         "sample_rate": sr,
         "channels": 1 if data.ndim == 1 else int(data.shape[1]),
         "duration_s": float(data.shape[0] / sr),
-        "peak_dbfs": peak_dbfs,
+        "rms_dbfs": rms_dbfs,
     }</code></pre>
 <p>Whisper requiere 16 kHz. Si le pasas 48 kHz el re-muestreo interno lo hace solo, pero gastas CPU en el read y se pierde precisión. La función anterior te permite detectar la condición y convertir antes con <code>librosa.resample</code> o <code>ffmpeg</code>.</p>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
@@ -357,21 +357,21 @@ def is_uncertain(seg: Segment, threshold: float = -0.5) -&gt; bool:
     return seg.avg_logprob &lt; threshold
 
 
-def language_breakdown(segments: list[Segment]) -&gt; Counter:
-    """Cuenta segmentos seguros para enrutar por idioma."""
-    return Counter(seg.text for seg in segments if not is_uncertain(seg))
+def language_breakdown(segments: list[Segment], language: str) -&gt; Counter:
+    """Cuenta segmentos seguros por idioma (info.language de cada chunk)."""
+    return Counter({language: sum(1 for seg in segments if not is_uncertain(seg))})
 
 
 # Verificacion: si segments = [Segment(..., avg_logprob=-0.2), ...]
 # y threshold = -0.5, todos cuentan. Si avg_logprob = -0.9, se descartan.</code></pre>
-<p>Usa <code>language_breakdown</code> para enrutar llamadas a agentes del idioma detectado en el segmento más largo y <em>logprob</em> más alto.</p>
-<p><strong>Caso 3 — Pipeline RAG sobre audio largo (chunks de 30 s).</strong></p>
+<p>Usa <code>language_breakdown</code> con el <code>info.language</code> de cada chunk para enrutar la llamada al agente del idioma con más segmentos seguros.</p>
+<p><strong>Caso 3 — Pipeline RAG sobre audio largo (chunks externos de 30 min).</strong></p>
 <pre><code class="language-python">def transcribe_long(
     transcriber: Transcriber,
     path: Path,
     language: str = "es",
 ) -&gt; list[Segment]:
-    """Divide audios &gt; 30 min en chunks respetando el dominio del modelo."""
+    """Divide audios largos en chunks de 30 min para acotar memoria."""
     chunks = chunk_audio(path, max_duration_s=30 * 60)  # logica externa
     full: list[Segment] = []
     for ch in chunks:
@@ -388,7 +388,7 @@ def language_breakdown(segments: list[Segment]) -&gt; Counter:
                 avg_logprob=seg.avg_logprob,
             ))
     return full</code></pre>
-<p>Whisper está entrenado con ventanas de 30 s, así que partir allí respeta el dominio y estabiliza el WER.</p>
+<p>Whisper procesa ventanas internas de 30 s y faster-whisper ya desliza esa ventana sobre el audio largo; el chunk externo de 30 min solo acota memoria y te deja reanudar. Corta en silencios para no partir frases.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <p><strong>Problema A — Repeticiones en bucle ("buenos dias, buenos dias...").</strong></p>
 <p>Causa: <code>condition_on_previous_text=True</code> por default + audio con silencios largos. El decoder aprende a condicionarse en sus propias predicciones y entra en ciclo. Detector: contar repeticiones de n-gramas.</p>
@@ -404,12 +404,12 @@ def detect_loops(text: str, n: int = 4, threshold: int = 3) -&gt; bool:
 
 
 # Verificacion:
-# detect_loops("hola hola hola hola hola") -&gt; True   (n=4, c=2 &gt;= 3? NO!)
-# detect_loops("a b c a b c a b c")          -&gt; True   (n=3, c=3 &gt;= 3)
+# detect_loops("hola hola hola hola hola")      -&gt; False  (n=4, c=2 &lt; 3)
+# detect_loops("a b c a b c a b c", n=3)        -&gt; True   (n=3, c=3 &gt;= 3)
 # detect_loops("el clima esta agradable hoy") -&gt; False</code></pre>
-<p>Ajusta <code>n</code> y <code>threshold</code> según la longitud de tu transcripción. Solución: <code>condition_on_previous_text=False</code> + <code>vad_filter=True</code> + <code>compression_ratio_threshold=2.4</code>. Esta última rechaza segmentos cuya ratio longitud-de-texto entre duración-de-audio sea sospechosa (característica empírica de alucinaciones densas).</p>
-<p><strong>Problema B — Deteccion de idioma incorrecta en audios cortos (< 5 s).</strong></p>
-<p>En audios muy cortos el token <code><|nospeech|></code> a veces gana la partida. Detector:</p>
+<p>Ajusta <code>n</code> y <code>threshold</code> según la longitud de tu transcripción. Solución: <code>condition_on_previous_text=False</code> + <code>vad_filter=True</code> + <code>compression_ratio_threshold=2.4</code>. Esta última (2.4 ya es el default) rechaza segmentos cuyo texto se comprime demasiado con gzip, o sea que es muy repetitivo (característica típica de las alucinaciones en bucle).</p>
+<p><strong>Problema B — Deteccion de idioma incorrecta en audios cortos (&lt; 5 s).</strong></p>
+<p>En audios muy cortos el token <code>&lt;|nospeech|&gt;</code> a veces gana la partida. Detector:</p>
 <pre><code class="language-python">def is_unreliable(info, threshold: float = 0.7) -&gt; bool:
     return info.language_probability &lt; threshold
 
@@ -417,12 +417,12 @@ def detect_loops(text: str, n: int = 4, threshold: int = 3) -&gt; bool:
 # Verificacion:
 # info.language_probability = 0.93 -&gt; confiable
 # info.language_probability = 0.42 -&gt; descartar o reintentar con language fijo</code></pre>
-<p>Solución: forzar <code>language="es"</code> cuando sepas el idioma de antemano. Eso ahorra ~150 ms por transcripción y baja WER en dominios cerrados un 1 a 3 %.</p>
+<p>Solución: forzar <code>language="es"</code> cuando sepas el idioma de antemano. Eso te ahorra la pasada de detección de idioma y evita detecciones equivocadas en dominios cerrados.</p>
 <p><strong>Problema C — Memoria inflada en audios largos (> 30 min).</strong></p>
-<p><code>soundfile.read()</code> carga el audio completo en RAM. Verificación numérica: <code>verify_audio(file)["duration_s"] * 4 bytes ≈ delta de RSS</code>. Solución: procesar por chunks de 30 min con <code>chunk_length=30</code> (no es param directo, necesitas partir externamente). Si necesitas streaming real, migra a <code>whisper streaming</code> con <code>whisper_streaming</code> de <code>WhisperLive</code>, no con <code>faster-whisper</code> directamente.</p>
+<p><code>soundfile.read()</code> carga el audio completo en RAM. Verificación numérica: <code>duration_s * sample_rate * canales * 8 bytes</code> (<code>sf.read</code> devuelve float64 por defecto) ≈ delta de RSS; 30 min de audio estéreo a 16 kHz son ~460 MB. Solución: procesar por chunks de 30 min partiendo el audio externamente. Si necesitas streaming real, migra a un proyecto de streaming como <code>whisper_streaming</code> o <code>WhisperLive</code>, no a <code>faster-whisper</code> directamente.</p>
 <h2>7. Optimizaciones de Produccion</h2>
-<p><strong>Beam size adaptativo.</strong> <code>beam_size=5</code> da la mejor calidad en WER medido. En streaming o audios limpios baja a 3 y ahorras ~25 % de latencia con WER empírica ~1.5 % peor. Trade-off medible, no mágico.</p>
-<p><strong>Cuantizacion INT8 vs FP16 segun dispositivo.</strong> En CPU, <code>int8_float16</code> usa pesos INT8 con acumulaciones FP16: ~1.5 GB de modelo, <em>throughput</em> ~3x mayor que <code>float32</code>. En GPU mantén <code>float16</code> salvo en GPUs viejos (pre-Ampere) donde <code>int8</code> da mejor latencia por bandwidth.</p>
+<p><strong>Beam size adaptativo.</strong> <code>beam_size=5</code> suele dar la mejor calidad en WER. En streaming o audios limpios baja a 3 y ahorras latencia a costa de algo de WER: mide ese trade-off en tu set, no es mágico.</p>
+<p><strong>Cuantizacion INT8 vs FP16 segun dispositivo.</strong> En CPU usa <code>int8</code> (pesos INT8 con cómputo en float32): ~1.55 GB de modelo y bastante más <em>throughput</em> que <code>float32</code>; <code>int8_float16</code> es solo para GPU, en CPU no está soportado. En GPU mantén <code>float16</code> salvo en GPUs viejos (pre-Ampere) donde <code>int8</code> da mejor latencia por bandwidth.</p>
 <table>
 <thead>
 <tr>
@@ -435,44 +435,44 @@ def detect_loops(text: str, n: int = 4, threshold: int = 3) -&gt; bool:
 <tbody>
 <tr>
   <td>float32</td>
-  <td>3.1 GB</td>
+  <td>6.2 GB</td>
   <td>0.45</td>
   <td>0.05</td>
 </tr>
 <tr>
   <td>float16</td>
-  <td>1.55 GB</td>
-  <td>0.40</td>
+  <td>3.1 GB</td>
+  <td>n/a (CPU sin FP16)</td>
   <td>0.025</td>
 </tr>
 <tr>
   <td>int8</td>
-  <td>1.0 GB</td>
+  <td>1.55 GB</td>
   <td>0.30</td>
   <td>0.04</td>
 </tr>
 <tr>
   <td>int8_float16</td>
-  <td>1.5 GB</td>
-  <td>0.30</td>
+  <td>1.55 GB</td>
+  <td>n/a (solo GPU)</td>
   <td>0.04</td>
 </tr>
 </tbody>
 </table>
-<p>RTF = Real-Time Factor. RTF < 1 significa que procesas más rápido que tiempo real. Con <code>large-v3</code> en GPU A10G float16 obtienes RTF ≈ 0.025, lo que implica que un audio de 10 minutos termina en ~15 segundos. En CPU con <code>int8</code> obtienes ~5 minutos para el mismo audio, suficiente para transcripción nocturna de batches.</p>
-<p><strong>VAD pre-filtro.</strong> Activar <code>vad_filter=True</code> con <code>min_silence_duration_ms=500</code> reduce tokens de padding y previene el 60 % de las alucinaciones documentadas en issues abiertos. Costo: ~5 % de overhead CPU en Silero VAD. Vale la pena en cualquier pipeline.</p>
+<p>La columna de RAM es aritmética de parámetros (1.55 B × bytes por peso); los RTF son órdenes de magnitud ilustrativos, no mediciones propias: mídelos en tu hardware. RTF = Real-Time Factor. RTF &lt; 1 significa que procesas más rápido que tiempo real. Con <code>large-v3</code> en una GPU tipo A10G con float16, un RTF ≈ 0.025 implicaría que un audio de 10 minutos termina en ~15 segundos. En CPU con <code>int8</code>, un RTF ≈ 0.30 serían ~3 minutos para el mismo audio, suficiente para transcripción nocturna de batches.</p>
+<p><strong>VAD pre-filtro.</strong> Activar <code>vad_filter=True</code> con <code>min_silence_duration_ms=500</code> reduce tokens de padding y reduce una buena parte de las alucinaciones por silencio documentadas en issues abiertos. Costo: un overhead pequeño de CPU en Silero VAD. Vale la pena en cualquier pipeline.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Resumen ejecutivo:</p>
 <ul>
-  <li><strong>Usa <code>faster-whisper</code>, no <code>openai-whisper</code> en CPU.</strong> CTranslate2 te da 4x gratis en throughput, no en benchmark marketing.</li>
-  <li><strong>Fija <code>language="es"</code></strong> en dominios conocidos. Ahorras ~150 ms por audio y bajas WER entre 1 y 3 %.</li>
-  <li><strong>Desactiva <code>condition_on_previous_text</code>.</strong> Ese flag es la causa del 60 % de las alucinaciones que llegan a tus tickets.</li>
+  <li><strong>Usa <code>faster-whisper</code>, no <code>openai-whisper</code> en CPU.</strong> CTranslate2 te da hasta ~4x en throughput según el README de faster-whisper; mídelo en tu hardware.</li>
+  <li><strong>Fija <code>language="es"</code></strong> en dominios conocidos. Te ahorras la pasada de detección de idioma y evitas detecciones equivocadas.</li>
+  <li><strong>Desactiva <code>condition_on_previous_text</code>.</strong> Ese flag es una causa muy común de las alucinaciones que llegan a tus tickets.</li>
   <li><strong><code>vad_filter=True</code> con <code>min_silence_duration_ms=500</code>.</strong> Filtra silencios que disparan loops y baja la longitud promedio del output.</li>
   <li><strong>Cachea por <code>(filename, mtime_ns, size)</code>.</strong> Re-procesar el mismo audio es más común de lo que crees en pipelines de ETL nocturnos.</li>
 </ul>
 <p>Checklist de despliegue:</p>
 <pre><code class="language-text">[ ] faster-whisper instalado y large-v3 descargado en la imagen Docker
-[ ] device="auto", compute_type="int8_float16"
+[ ] device="auto", compute_type="int8_float16" en GPU (int8 en CPU)
 [ ] vad_filter=True, condition_on_previous_text=False
 [ ] language fijado si el dominio lo permite
 [ ] verify_audio() ejecutandose antes de encolar
@@ -480,8 +480,8 @@ def detect_loops(text: str, n: int = 4, threshold: int = 3) -&gt; bool:
 [ ] cache JSON en /tmp/whisper_cache con TTL de 7 dias
 [ ] metricas Prometheus: avg_logprob promedio, language_probability, RTF
 [ ] alerta si language_probability &lt; 0.7 sostenido
-[ ] compresion_ratio_threshold &lt; 2.4 configurado</code></pre>
-<p>Pila con el <code>vad_filter</code>: ese flag es el que separa un sistema que parece que funciona de uno que funciona bajo carga real. Manana te muestro cómo <code>Whisper-Large-v3-Turbo</code> cambia la conversación con su encoder congelado y por qué eso te importa para RAG sobre audio. Hasta entonces, que el logprob te acompanhe.</p>
+[ ] compression_ratio_threshold=2.4 configurado (es el default)</code></pre>
+<p>Pila con el <code>vad_filter</code>: ese flag es el que separa un sistema que parece que funciona de uno que funciona bajo carga real. Manana te muestro el camino inverso: TTS, de texto a voz. Hasta entonces, que el logprob te acompañe.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-197365-asr/">Anterior</a>

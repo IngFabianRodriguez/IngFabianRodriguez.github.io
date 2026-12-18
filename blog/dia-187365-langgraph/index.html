@@ -124,7 +124,7 @@ nav {
   <article class="article-body">
 <h2>Introduccion: el editor que sabe cuándo volver a la sala de montaje</h2>
 <p>Llevo seis meses viendo cómo equipos en producción descubren que su agente ReAct "se embolata" después de 8 a 12 llamadas a tools, y nadie en el equipo entiende por qué terminó gastando 0.42 USD en una sola consulta que debía costar 0.03. El patrón se repite: el LLM decide, llama una tool, mira el resultado, decide otra tool, y así hasta que la heurística interna le dice "ya, esto fue suficiente". Esa heurística no existe. La está improvisando el modelo en cada nodo, sin memoria explícita de qué ya intentó, y por eso queda embalado o se sale por la tangente.</p>
-<p>El problema de fondo es que casi todos los frameworks de orquestación de agentes que conociste (incluyendo LangChain clásico, los pipelines de LlamaIndex, los workflows de Haystack) están modelados como <strong>DAGs</strong>: grafos dirigidos acíclicos. En un DAG no puedes "volver atrás y reconsiderar" sin reescribir todo el flujo desde el inicio. Y los agentes reales necesitan eso todo el tiempo: reintentar con otra estrategia, pedir aprobación humana, ramificarse en paralelo, hacer rollback si una rama falla.</p>
+<p>El problema de fondo es que muchos de los orquestadores de agentes que conociste (los chains de LangChain clásico, buena parte de los pipelines de LlamaIndex y Haystack) se modelan como <strong>DAGs</strong>: grafos dirigidos acíclicos. En un DAG no puedes "volver atrás y reconsiderar" sin reescribir todo el flujo desde el inicio. Y los agentes reales necesitan eso todo el tiempo: reintentar con otra estrategia, pedir aprobación humana, ramificarse en paralelo, hacer rollback si una rama falla.</p>
 <p><strong>LangGraph</strong> existe precisamente porque los agentes no son DAGs. Son grafos con ciclos, memoria compartida, y bifurcaciones condicionales. Si quieres un sistema que sobreviva a producción, esa es la diferencia entre tener un demo bonito y tener un sistema que un equipo de soporte puede debuggear un viernes a las 11pm.</p>
 <h2>1. Qué es LangGraph? (Y por qué debería importarte)</h2>
 <h3>1.1 La analogía cotidiana: el editor de cine en la sala de montaje</h3>
@@ -147,13 +147,13 @@ $$S_{t+1} = f_i(S_t, x_{in})$$
 $$\text{route}(S_t) = \begin{cases} v_j & \text{if } c_j(S_t) \\ v_k & \text{if } c_k(S_t) \\ \text{END} & \text{otherwise} \end{cases}$$
 <p>Y para combinar updates de <strong>múltiples nodos en paralelo</strong>, los reducers especifican cómo fusionar. El reducer más común es <code>add_messages</code> (concatena con lógica de dedupe por ID):</p>
 $$\text{add\_messages}(L, R) = L \cup R \text{ filtrado por ID}$$
-<p>Si un campo <strong>no</strong> tiene reducer declarado, el último update simplemente <strong>sobreescribe</strong> el anterior. Esa distinción es crítica para evitar bugs (lo verás en la sección de debugging).</p>
+<p>Si un campo <strong>no</strong> tiene reducer declarado, el último update simplemente <strong>sobreescribe</strong> el anterior (y si dos nodos paralelos lo escriben en el mismo step, LangGraph lanza <code>InvalidUpdateError</code>). Esa distinción es crítica para evitar bugs (lo verás en la sección de debugging).</p>
 <h2>2. Cómo langgraph resuelve esto por vos</h2>
 <p>LangGraph te da cuatro primitivas que ningún orquestador tradicional te da de forma nativa:</p>
 <ol>
   <li><strong>StateGraph</strong>: la clase principal. Construyes el grafo con <code>add_node</code>, <code>add_edge</code>, <code>add_conditional_edges</code>, y al final <code>compile()</code>.</li>
   <li><strong>Reducers tipados</strong>: declaras cómo se combinan los updates por campo, no por nodo.</li>
-  <li><strong>Checkpointers</strong>: serializan el estado completo después de cada nodo. Por defecto <code>InMemorySaver</code>; en producción <code>PostgresSaver</code>.</li>
+  <li><strong>Checkpointers</strong>: serializan el estado completo después de cada nodo. En desarrollo <code>InMemorySaver</code>; en producción <code>PostgresSaver</code>.</li>
   <li><strong>Interrupt + Command</strong>: pausa la ejecución en un nodo arbitrario y reanuda con un input externo. Es la base de human-in-the-loop.</li>
 </ol>
 <p>El diagrama lógico del agente que vamos a construir se ve así:</p>
@@ -188,6 +188,8 @@ from typing import Annotated, Literal, TypedDict
 
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 from langgraph.graph.message import add_messages
 from langgraph.types import Command, interrupt
 
@@ -206,7 +208,7 @@ class EmailState(TypedDict):
 
 
 class ApprovalPayload(TypedDict):
-    approved: bool
+    decision: Literal["approve", "revise", "reject"]
     edited_draft: str
     note: str</code></pre>
 <p><code>EmailState.revision_count</code> <strong>no</strong> tiene reducer: lo sobreescribimos a propósito para detectar loops. <code>messages</code> <strong>sí</strong> tiene <code>add_messages</code>, porque queremos historial acumulado.</p>
@@ -251,9 +253,7 @@ def human_review(state: EmailState) -&gt; Command[Literal["send_email", "draft_r
         }
     )
 
-    decision: Literal["approve", "revise", "reject"] = (
-        "approve" if payload["approved"] else "revise"
-    )
+    decision = payload["decision"]
     update = {
         "decision": decision,
         "messages": [
@@ -287,8 +287,14 @@ graph_builder.add_edge(START, "draft_response")
 graph_builder.add_edge("send_email", END)
 
 # Checkpointer persistente (Postgres en prod, InMemory solo para tests)
+# (from_conn_string() es un context manager; aqui usamos un pool, ver 7.1)
 DB_URI = "postgresql://user:pass@localhost:5432/langgraph"
-checkpointer = PostgresSaver.from_conn_string(DB_URI)
+pool = ConnectionPool(
+    conninfo=DB_URI,
+    max_size=20,
+    kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+)
+checkpointer = PostgresSaver(pool)
 checkpointer.setup()  # idempotente
 
 app = graph_builder.compile(checkpointer=checkpointer)</code></pre>
@@ -321,18 +327,14 @@ app = graph_builder.compile(checkpointer=checkpointer)</code></pre>
         if rev &gt; max_revisions:
             raise RuntimeError(f"Bucle de revision detectado tras {rev} ciclos")
 
-        # Aqui tu UI/slack bot/etc pide la decision al humano
+        # Aqui tu UI/slack bot/etc pide la decision al humano:
+        # {"decision": "approve|revise|reject", "edited_draft": "...", "note": "..."}
         payload = ask_human_in_ui(thread_id)
 
-        app.update_state(
-            config,
-            {
-                "messages": [HumanMessage(content=f"Decision: {payload['note']}")],
-                "decision": "approve" if payload["approved"] else "revise",
-                "draft": payload["edited_draft"],
-            },
+        # el valor de resume es lo que devuelve interrupt() dentro de human_review
+        events = list(
+            app.stream(Command(resume=payload), config=config, stream_mode="values")
         )
-        events = list(app.stream(None, config=config, stream_mode="values"))
         state = app.get_state(config)</code></pre>
 <p>Las invariantes que verificas en cada ciclo:</p>
 <ul>
@@ -405,7 +407,7 @@ assert "4100" in result["messages"][-1].content</code></pre>
 <h3>Caso 2: Multi-agent supervisor con Command</h3>
 <pre><code class="language-python">from typing import Annotated, Literal, TypedDict
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.graph import START, END, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import Command
@@ -417,25 +419,28 @@ class TeamState(TypedDict):
     next_agent: str
 
 
-researcher_llm = ChatOpenAI(model="gpt-4o-mini").bind(
-    system="Eres un investigador. Responde solo con hallazgos verificables."
+llm = ChatOpenAI(model="gpt-4o-mini")
+researcher_sys = SystemMessage(
+    content="Eres un investigador. Responde solo con hallazgos verificables."
 )
-writer_llm = ChatOpenAI(model="gpt-4o-mini").bind(
-    system="Eres un redactor. Sintetiza la investigacion en un parrafo."
+writer_sys = SystemMessage(
+    content="Eres un redactor. Sintetiza la investigacion en un parrafo."
 )
 
 
 def researcher(state: TeamState) -&gt; Command[Literal["supervisor"]]:
-    out = researcher_llm.invoke(state["messages"])
+    out = llm.invoke([researcher_sys, *state["messages"]])
     return Command(update={"messages": [out]}, goto="supervisor")
 
 
 def writer(state: TeamState) -&gt; Command[Literal["supervisor"]]:
-    out = writer_llm.invoke(state["messages"])
+    out = llm.invoke([writer_sys, *state["messages"]])
     return Command(update={"messages": [out]}, goto="supervisor")
 
 
 def supervisor(state: TeamState) -&gt; Command[Literal["researcher", "writer", "__end__"]]:
+    # heuristica de keywords a proposito simple (fragil: puede ciclar);
+    # en produccion el supervisor es un LLM con salida estructurada
     last = state["messages"][-1].content.lower()
     if "investiga" in last or "busca" in last:
         return Command(goto="researcher")
@@ -496,10 +501,10 @@ result = graph.invoke(
 )
 # Verificacion: 3 resultados, uno por topic
 assert len(result["results"]) == 3</code></pre>
-<p>Cada <code>Send</code> crea una instancia del nodo <code>analyze</code> con su propio input, y el reducer <code>add</code> concatena los <code>results</code> parciales. Sin reducer, el último hilo sobreescribiría a los otros dos y perderías 2/3 del trabajo.</p>
+<p>Cada <code>Send</code> crea una instancia del nodo <code>analyze</code> con su propio input, y el reducer <code>add</code> concatena los <code>results</code> parciales. Sin reducer, LangGraph lanza <code>InvalidUpdateError</code> (un campo sin reducer solo admite un valor por step), y la solución es declararlo con <code>Annotated[..., add]</code>.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: Loop infinito silencioso</h3>
-<p><strong>Síntoma</strong>: tu agente entra en <code>tool -> agent -> tool -> agent</code> y se queda 200 iteraciones hasta que crashea con <code>RecursionError</code>.</p>
+<p><strong>Síntoma</strong>: tu agente entra en <code>tool -> agent -> tool -> agent</code> y sigue dando vueltas hasta que revienta con <code>GraphRecursionError</code> (el <code>recursion_limit</code> por defecto es 25).</p>
 <p><strong>Cómo lo reproduces</strong>:</p>
 <pre><code class="language-python"># Estado mal disenhado: el agente nunca ve senal de "ya tienes suficiente"
 def should_continue(state):
@@ -524,7 +529,7 @@ def should_continue(state):
 def researcher_a(state): return {"findings": {"a": 1}}
 def researcher_b(state): return {"findings": {"b": 2}}</code></pre>
 <p>Después de <code>researcher_a</code> y luego <code>researcher_b</code>, <code>state["findings"] == {"b": 2}</code>. Perdiste <code>{"a": 1}</code>.</p>
-<p><strong>Detección numérica</strong>: si tus nodos paralelos deben contribuir datos distintos al mismo campo y solo ves el último, te falta reducer. Imprime el estado entre nodos:</p>
+<p><strong>Detección numérica</strong>: si tus nodos deben contribuir datos distintos al mismo campo y solo ves el último, te falta reducer (en nodos secuenciales se sobreescribe en silencio; en paralelo, LangGraph lanza <code>InvalidUpdateError</code>). Imprime el estado entre nodos:</p>
 <pre><code class="language-python">for event in app.stream(input, config=config):
     print(event)</code></pre>
 <p>Vas a ver <code>{"researcher_b": {"findings": {"b": 2}}}</code> y de ahí entiendes por qué desapareció <code>a</code>.</p>
@@ -539,30 +544,30 @@ class GoodState(TypedDict):
 <p>O si esperas listas, usa <code>Annotated[list, add]</code> (importado de <code>operator</code>). El error opuesto también existe: declaras reducer <code>add</code> sobre un campo donde <strong>sí</strong> quieres overwrite (ej. <code>current_step</code>), y terminas con <code>[step1, step2, step3]</code> cuando solo necesitabas <code>step3</code>.</p>
 <h2>7. Optimizaciones de Producción</h2>
 <h3>7.1 Checkpointer persistente con Postgres</h3>
-<p><code>InMemorySaver</code> muere con el proceso. En producción usa <code>PostgresSaver</code> con pool de conexiones explícito y TTL de checkpoints:</p>
+<p><code>InMemorySaver</code> muere con el proceso. En producción usa <code>PostgresSaver</code> con pool de conexiones explícito y limpieza de checkpoints viejos:</p>
 <pre><code class="language-python">from langgraph.checkpoint.postgres import PostgresSaver
 from psycopg_pool import ConnectionPool
 
 pool = ConnectionPool(
     conninfo="postgresql://user:pass@db:5432/langgraph",
     max_size=20,
-    kwargs={"autocommit": True},
+    kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
 )
 
 checkpointer = PostgresSaver(pool)
 checkpointer.setup()
 
 # Para evitar acumular checkpoints infinitos en hilos viejos:
-# programa un cron que borre thread_ids sin actividad &gt; 30 dias
-DELETE_SQL = """
-DELETE FROM checkpoints
-WHERE thread_id IN (
-    SELECT thread_id FROM checkpoints
-    GROUP BY thread_id
-    HAVING MAX(checkpoint_ns) &lt; EXTRACT(EPOCH FROM NOW() - INTERVAL '30 days') * 1e9
-);
-"""</code></pre>
-<p><strong>Trade-off</strong>: Postgres te da durabilidad real y queries sobre historial (<code>app.get_state_history(config)</code>), pero añade 5-15ms por nodo por el round-trip de escritura. Para agentes que hacen 20+ nodos por consulta, mide primero. Si no puedes tolerar la latencia, usa Redis como capa intermedia y Postgres solo para checkpoints de "puntos críticos" (después de tool calls costosas, después de HITL).</p>
+# programa un cron que liste los thread_id sin actividad &gt; 30 dias
+# (el timestamp vive en el JSON del checkpoint) y los borre con la API de la
+# libreria, no con DELETE a mano (checkpoints, checkpoint_blobs y checkpoint_writes van juntas)
+STALE_SQL = """
+SELECT thread_id FROM checkpoints
+GROUP BY thread_id
+HAVING MAX((checkpoint-&gt;&gt;'ts')::timestamptz) &lt; NOW() - INTERVAL '30 days';
+"""
+# for tid in stale_thread_ids: checkpointer.delete_thread(tid)</code></pre>
+<p><strong>Trade-off</strong>: Postgres te da durabilidad real y queries sobre historial (<code>app.get_state_history(config)</code>), pero añade un round-trip de escritura por nodo (en red local, del orden de unos pocos ms: mídelo con tu base). Para agentes que hacen 20+ nodos por consulta, mide primero. Si no puedes tolerar la latencia, usa Redis como capa intermedia y Postgres solo para checkpoints de "puntos críticos" (después de tool calls costosas, después de HITL).</p>
 <h3>7.2 Subgraphs para encapsular complejidad</h3>
 <p>Cuando un sub-flujo (ej. "investigación multi-source") se repite en varios agentes padres, encapsúlalo como subgraph:</p>
 <pre><code class="language-python"># subgraph separado
@@ -578,7 +583,7 @@ main_builder.add_node("research_team", subgraph)</code></pre>
 <h2>8. Conclusión: Por Qué Esto te Salva el Pellejo en Producción</h2>
 <p>Lo que te llevas de este día, sin rodeos:</p>
 <ul>
-  <li><strong>LangGraph no es "otro framework de agentes"</strong>. Es la承认 de que los agentes reales no son DAGs. Si tu agente necesita loops, memoria compartida, o aprobación humana, los DAGs no sirven.</li>
+  <li><strong>LangGraph no es "otro framework de agentes"</strong>. Es el reconocimiento de que los agentes reales no son DAGs. Si tu agente necesita loops, memoria compartida, o aprobación humana, los DAGs no sirven.</li>
   <li><strong>El state es el activo</strong>. Define bien tus reducers antes de escribir nodos. Un campo sin reducer donde necesitas acumulación te va a morder en producción, no en el demo.</li>
   <li><strong><code>Command</code> + <code>interrupt</code> es el patrón canónico de HITL</strong>. No reinventes la rueda con webhooks custom.</li>
   <li><strong>Postgres checkpointer no es opcional</strong>. En el momento que tu agente corra más de 30 segundos o sea multi-turno, perder estado significa perder dinero o perder la confianza del usuario.</li>
@@ -593,7 +598,7 @@ main_builder.add_node("research_team", subgraph)</code></pre>
   <li>[ ] Tracing (LangSmith/Langfuse) activo</li>
   <li>[ ] Test que reproduce un loop infinito en CI</li>
 </ul>
-<p>Mañana seguimos con <strong>LangGraph + memoria de largo plazo</strong>: cómo persistir facts sobre el usuario entre sesiones sin que el context del LLM explote. Parce, eso es lo que separa un demo de un producto que la gente usa dos veces. 🔥</p>
+<p>Mañana cambiamos de frente: arrancamos con <strong>generación de imágenes</strong> y cómo un modelo aprende a borrar ruido hasta pintar algo nuevo. Parce, hoy te llevas el grafo; mañana empezamos a pintar. 🔥</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-186365-multi-agente/">Anterior</a>

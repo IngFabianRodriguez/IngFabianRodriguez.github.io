@@ -123,7 +123,7 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: El audio de 3 minutos que me hizo perder un cliente</h2>
-<p>A las 2:47 AM del jueves recibi un audio de WhatsApp de un cliente: "...necesito que transcribas las 47 llamadas de soporte de ayer para meterlas al pipeline de analisis de sentimiento, tienes hasta las 9 AM...". Audio de 47 minutos en espanol colombiano con ruido de fondo, acentos costeños, gente hablando encima y la mitad cortada. Mi solucion ASR de turno (un Whisper pelado sin VAD ni normalizacion) me devolvio: "necesito que transcribas las 47 llamadas de soporte de ayer para meterlas al pipeline de", y de ahi en adelante, galimatias. WER calculado despues: 38%. Inutil.</p>
+<p>A las 2:47 AM del jueves recibi un audio de WhatsApp de un cliente: "...necesito que transcribas las 47 llamadas de soporte de ayer para meterlas al pipeline de analisis de sentimiento, tienes hasta las 9 AM...". Audio de 3 minutos en espanol colombiano con ruido de fondo, acentos costeños, gente hablando encima y la mitad cortada. Mi solucion ASR de turno (un Whisper pelado sin VAD ni normalizacion) me devolvio: "necesito que transcribas las 47 llamadas de soporte de ayer para meterlas al pipeline de", y de ahi en adelante, galimatias. WER calculado despues: 38%. Inutil.</p>
 <p>Mira, ASR (Automatic Speech Recognition) no es "llamar a Google y ya". En produccion tienes tres problemas concretos que te van a morder: (1) ruido que no es ruido sino reverberacion del cuarto, (2) hablantes que se pisan como en una pelea de gallos, y (3) dominios con jerga tecnica que el modelo no vio en su entrenamiento. La libreria <code>speech_recognition</code> de Anthony Zhang te da el andamiaje para resolverlo, pero como cualquier herramienta, sin saber que pasa adentro, terminas igual de embalado que a las 3 AM.</p>
 <p>Hoy te voy a mostrar como funciona ASR por dentro (con la matematica real, no la de blog de marketing), como <code>speech_recognition</code> te abstrae los engines, y como armar un sistema production-ready que no se caiga cuando le metan un audio con ruido de 80 dB.</p>
 <h2>1. Que es ASR? (Y por que deberia importarte)</h2>
@@ -150,7 +150,7 @@ $$P(W \mid X) = \frac{P(X \mid W) \cdot P(W)}{P(X)}$$
 <p>En sistemas clasicos HMM-GMM esto era literalmente asi, con Gaussian Mixture Models para el acustico y n-gramas para el lenguaje. En sistemas neuronales modernos (Whisper, wav2vec 2.0, Conformer), el modelo end-to-end aprende una aproximacion conjunta $P(W \mid X)$ sin separar los dos componentes, pero la formulacion bayesiana sigue siendo valida para entender por que un engine falla con tu jerga tecnica: tu $P(W)$ de dominio medico es muy distinto del $P(W)$ que vio el modelo en su entrenamiento, asi que el prior jala las hipotesis hacia palabras probables en general pero improbables en tu dominio.</p>
 <p>La metrica universal de calidad es el <strong>Word Error Rate (WER)</strong>:</p>
 $$WER = \frac{S + D + I}{N}$$
-<p>Donde $S$ son <strong>sustituciones</strong> (palabra mal transcrita), $D$ son <strong>deleciones</strong> (palabra que falta en la hipotesis), $I$ son <strong>inserciones</strong> (palabra fantasma que el modelo agrego), y $N$ es el numero total de palabras en la referencia. Se calcula con el algoritmo de distancia de Levenshtein a nivel de palabra. WER de 5% es estado del arte en limpio; 15-25% es realista en produccion con ruido; >40% es ruido inutilizable.</p>
+<p>Donde $S$ son <strong>sustituciones</strong> (palabra mal transcrita), $D$ son <strong>deleciones</strong> (palabra que falta en la hipotesis), $I$ son <strong>inserciones</strong> (palabra fantasma que el modelo agrego), y $N$ es el numero total de palabras en la referencia. Se calcula con el algoritmo de distancia de Levenshtein a nivel de palabra. WER de 5% ya es muy bueno en audio limpio; 15-25% es realista en produccion con ruido; >40% es ruido inutilizable.</p>
 <h2>2. Como speech_recognition resuelve esto por vos</h2>
 <p><code>SpeechRecognition</code> (PyPI: <code>SpeechRecognition</code>, import: <code>speech_recognition</code>) es un wrapper unificado sobre 7 motores de transcripcion. La arquitectura es:</p>
 <pre><code class="language-text">┌─────────────────┐
@@ -170,10 +170,10 @@ $$WER = \frac{S + D + I}{N}$$
 <ol>
   <li><code>AudioFile</code> lee el WAV/AIFF/FLAC con <code>aifc</code>, <code>wave</code> o <code>audioop</code>.</li>
   <li>Convierte a <code>AudioData</code> (PCM crudo en memoria).</li>
-  <li><code>Recognizer.recognize_google(audio)</code> envia ese PCM al endpoint HTTP de Google Speech-to-Text v1 (gratuito, sin API key, con quota diaria).</li>
+  <li><code>Recognizer.recognize_google(audio)</code> envia ese PCM al endpoint HTTP de la Web Speech API de Google (no es Cloud Speech-to-Text: es gratuito, usa una API key publica por defecto y tiene quota diaria).</li>
   <li>Devuelve un string, o lanza <code>UnknownValueError</code> si no entendio nada.</li>
 </ol>
-<p>Limitacion critica que te va a doler: solo soporta archivos. Para microfono en vivo necesitas <code>PyAudio</code> y <code>Microphone</code>, pero hoy vamos al caso production: archivos en batch con pre-chunking.</p>
+<p>Limitacion critica que te va a doler: <code>AudioFile</code> solo lee WAV, AIFF y FLAC (un MP3 hay que convertirlo antes). Para microfono en vivo necesitas <code>PyAudio</code> y <code>Microphone</code>, pero hoy vamos al caso production: archivos en batch con pre-chunking.</p>
 <h2>3. speech_recognition: Uso Directo y Casos de Control Fino</h2>
 <p>El uso minimo que todos los juniors copian de StackOverflow:</p>
 <pre><code class="language-python">import speech_recognition as sr
@@ -321,7 +321,7 @@ class TranscriptionRouter:
                 import numpy as np
                 import whisper
                 audio_np = np.frombuffer(
-                    audio.frame_data, dtype=np.int16
+                    audio.get_raw_data(convert_rate=16000, convert_width=2), dtype=np.int16
                 ).astype(np.float32) / 32768.0
                 model = whisper.load_model("base")
                 result = model.transcribe(audio_np, language=self.language[:2])
@@ -407,7 +407,7 @@ results = []
 
 for wav in sorted(audio_dir.glob("*.wav")):
     result = router.transcribe(str(wav), primary=ASRBackend.GOOGLE)
-    # Verificacion numerica esperada:
+    # Valores ilustrativos (orden de magnitud esperado, no medidos):
     # audio limpio, single speaker, espanol neutro -&gt; conf ~0.92, WER ~0.08
     # audio oficina con ruido HVAC             -&gt; conf ~0.72, WER ~0.18
     # audio celular en calle                   -&gt; conf ~0.55, WER ~0.30
@@ -439,14 +439,14 @@ def vote(transcriptions: List[TranscriptionResult]) -&gt; TranscriptionResult:
 
 r = sr.Recognizer()
 r.energy_threshold = 300
-mic = sr.Microphone(sample_rate=16000)  # 16kHz obligatorio para ASR
+mic = sr.Microphone(sample_rate=16000)  # 16kHz recomendado para ASR
 
 with mic as source:
     r.adjust_for_ambient_noise(source)
     print("Hablale al microfono (Ctrl+C para parar):")
     while True:
-        audio = r.listen(source, timeout=5, phrase_time_limit=15)
         try:
+            audio = r.listen(source, timeout=5, phrase_time_limit=15)
             texto = r.recognize_google(audio, language="es-CO")
             print(f"&gt;&gt; {texto}")
         except sr.WaitTimeoutError:
@@ -461,14 +461,14 @@ with mic as source:
 with wave.open("audio.wav", "rb") as w:
     print(f"channels={w.getnchannels()} rate={w.getframerate()} sampwidth={w.getsampwidth()}")
 # Salida esperada para ASR: channels=1, rate=16000, sampwidth=2</code></pre>
-<p>Si dice <code>channels=2</code>, Google va a ignorar uno de los canales sin avisarte. <strong>Solucion</strong>: convertir a mono 16kHz PCM con <code>pydub</code>:</p>
+<p>Si dice <code>channels=2</code>, ojo: <code>AudioFile</code> lo mezcla a mono por ti, pero el cliente oficial y los bytes crudos a Whisper esperan mono y la transcripcion sale mal sin avisarte. <strong>Solucion</strong>: convertir a mono 16kHz PCM con <code>pydub</code>:</p>
 <pre><code class="language-python">from pydub import AudioSegment
 
 audio = AudioSegment.from_wav("audio.wav")
 audio = audio.set_channels(1).set_frame_rate(16000).set_sample_width(2)
 audio.export("audio_mono16k.wav", format="wav")</code></pre>
 <p><strong>Problema 2: <code>RequestError</code> con quota 0 o HTTP 429</strong></p>
-<p><code>speech_recognition.recognize_google</code> sin API key usa el endpoint publico que tiene cuota diaria (~50 requests/dia por IP, dato a julio 2024). Para produccion real: <strong>mete tu API key y usa el cliente oficial de Google</strong>.</p>
+<p><code>speech_recognition.recognize_google</code> sin API key usa el endpoint publico que tiene cuota diaria (~50 requests/dia, dato a julio 2024). Para produccion real: <strong>mete tu API key y usa el cliente oficial de Google</strong>.</p>
 <pre><code class="language-python"># MAL: usar recognize_google en produccion
 r.recognize_google(audio)
 
@@ -482,11 +482,12 @@ config = speech_v1.RecognitionConfig(
     language_code="es-CO",
     model="latest_long",
 )
+# recognize acepta audio de hasta ~1 minuto; para llamadas largas usa long_running_recognize
 response = client.recognize(config=config, audio={"content": audio_bytes})</code></pre>
 <p><strong>Problema 3: confidence siempre 0.0 con Google</strong></p>
 <p>Google <strong>no siempre</strong> devuelve <code>confidence</code>. Depende del endpoint, del idioma y de la version del modelo. Si necesitas confidence real: usa el cliente oficial con <code>enable_word_time_offsets=True</code> y <code>enable_word_confidence=True</code>, o usa Whisper local con <code>word_timestamps=True</code> y deriva confianza de la log-probabilidad por token.</p>
 <p><strong>Problema 4: Sphinx falla con <code>Language pack not found</code></strong></p>
-<p><code>recognize_sphinx</code> requiere <code>pocketsphinx</code> y el paquete de idioma (<code>CMU Sphinx en-US</code>). <strong>No existe pack oficial en espanol</strong>. <strong>Solucion</strong>: no uses Sphinx en espanol. Usa Whisper local o Azure Speech.</p>
+<p><code>recognize_sphinx</code> requiere <code>pocketsphinx</code> y el paquete de idioma (<code>CMU Sphinx en-US</code>). <strong>El pack que trae pocketsphinx es solo en-US; para espanol tienes que bajar y configurar el modelo aparte</strong>. <strong>Solucion</strong>: no uses Sphinx en espanol. Usa Whisper local o Azure Speech.</p>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>Opt 1: Cache de transcripts por hash del audio</strong></p>
 <p>Transcribi 47 llamadas duplicadas sin querer (el cliente subio la misma tres veces). Calcular hash SHA256 del WAV te da idempotencia gratis:</p>
@@ -502,7 +503,7 @@ def audio_hash(path: pathlib.Path) -&gt; str:
 # INSERT INTO transcripts (audio_hash, text, confidence, backend)
 # VALUES (...) ON CONFLICT (audio_hash) DO NOTHING;
 # Asi, transcripcion idempotente.</code></pre>
-<p>Beneficio: si el cliente vuelve a subir el mismo audio (lo cual pasa mas de lo que crees), no gastas quota de Google ni tiempo de Whisper. Costo: lectura completa del archivo para hashear — para WAVs de 10 min son ~100MB, el hash tarda ~0.3s en SSD. Aceptable como trade-off.</p>
+<p>Beneficio: si el cliente vuelve a subir el mismo audio (lo cual pasa mas de lo que crees), no gastas quota de Google ni tiempo de Whisper. Costo: lectura completa del archivo para hashear — para un WAV de 10 min en estereo a 44.1 kHz son ~100MB (~19MB en mono 16kHz), el hash tarda del orden de decimas de segundo en SSD. Aceptable como trade-off.</p>
 <p><strong>Opt 2: Chunking para audios largos (>1 min)</strong></p>
 <p>El endpoint gratis de Google tiene limite de ~1 minuto por request. Para audios largos, parte por silencios usando <code>pydub.silence.split_on_silence</code>:</p>
 <pre><code class="language-python">from pydub import AudioSegment
@@ -523,7 +524,7 @@ chunks = split_on_silence(
   <li><strong>ASR es $P(W \mid X)$ bayesiano</strong>, no magia. Cuando entiendas eso, dejas de pelearte con el modelo y empiezas a controlar el ruido y el vocabulario.</li>
   <li><strong><code>speech_recognition</code> es el wrapper, no el modelo</strong>. Para demo sirve; para produccion con SLA usa el cliente oficial de Google/Azure o Whisper local con fallback.</li>
   <li><strong>WER es la unica metrica que importa</strong>, no "se ve bien en este audio". Calculala siempre contra un set de referencia de al menos 20 audios antes de cada deploy.</li>
-  <li><strong>Fallback por confianza > 0.65</strong> te cubre el 90% de los casos de ruido sin tener que clasificar manualmente cuando un audio es bueno o malo.</li>
+  <li><strong>Fallback por confianza > 0.65</strong> te cubre buena parte de los casos de ruido sin tener que clasificar manualmente cuando un audio es bueno o malo.</li>
   <li><strong>VAD + chunking + cache por hash</strong> son los tres optimizadores que escalan sin que tengas que meterte a configurar GPU.</li>
 </ul>
 <p>Mini-checklist antes de subir ASR a produccion:</p>
@@ -531,7 +532,7 @@ chunks = split_on_silence(
   <li>Audio en mono 16kHz PCM? (verifica con <code>wave.open</code>)</li>
   <li>Tienes API key o estas quemando cuota gratis sin saberlo?</li>
   <li>Calculas WER en un set de 20 audios de referencia antes de cada deploy?</li>
-  <li>Hay fallback configurado cuando <code>confidence < 0.65</code>?</li>
+  <li>Hay fallback configurado cuando <code>confidence &lt; 0.65</code>?</li>
   <li>Los transcripts se cachean por hash para idempotencia?</li>
 </ol>
 <p>Hagale pues, metele WER en tu CI de ASR y dejate de quedar embalado a las 3 AM con audios que "no se entienden". Y si te toca transcribir 47 llamadas de soporte otra vez, que sea con un router que sepa cuando rendirse y cuando escalar. 🚀</p>

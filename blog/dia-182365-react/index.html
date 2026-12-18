@@ -148,7 +148,7 @@ $$p_\theta(c_t, a_t \mid s_{t-1}) = \underbrace{p_\theta(c_t \mid s_{t-1})}_{\te
 $$p_{\text{CoT}}(y \mid x) = \prod_{t=1}^{T} p_\theta(y_t \mid x, y_{&lt;t})$$
 <p>Mientras que ReAct modela:</p>
 $$p_{\text{ReAct}}(\tau, y \mid x) = \prod_{t=1}^{T} p_\theta(c_t, a_t \mid s_{t-1}) \cdot p_\theta(y \mid s_T)$$
-<p>En CoT, el modelo razona <strong>sin tocar evidencia externa</strong>; las "pruebas" son texto autoregresivo. En ReAct, las observaciones entran al estado y modifican la distribucion de los proximos pensamientos y acciones. Es el equivalente matematico de "pensar <strong>con</strong> la calculadora en la mesa, no pensar y luego verificar de memoria". Yao et al. reportaron en su paper que ReAct reduce la tasa de alucinacion factual de ~30% (CoT) a ~6% en benchmarks como HotpotQA y FEVER, a costa de 2-3x mas tokens generados por interaccion.</p>
+<p>En CoT, el modelo razona <strong>sin tocar evidencia externa</strong>; las "pruebas" son texto autoregresivo. En ReAct, las observaciones entran al estado y modifican la distribucion de los proximos pensamientos y acciones. Es el equivalente matematico de "pensar <strong>con</strong> la calculadora en la mesa, no pensar y luego verificar de memoria". En el analisis manual de trazas de HotpotQA del paper de Yao et al., entre las respuestas "correctas" de CoT el 14% eran alucinadas (falso positivo) contra 6% en ReAct, y entre los fallos de CoT el 56% eran alucinaciones contra 0% en ReAct; el precio es mas tokens y mas llamadas al LLM por interaccion.</p>
 <h2>2. Como langchain.agents.AgentType.REACT resuelve esto por vos</h2>
 <p>LangChain implementa ReAct como un <strong>agente</strong> (politica + parser) envuelto en un <strong>AgentExecutor</strong> (loop de control). El flujo interno es:</p>
 <pre><code class="language-text">+-------------+      +-------------+      +----------------+
@@ -187,9 +187,9 @@ Begin!
 
 Question: {input}
 Thought:{agent_scratchpad}</code></pre>
-<p>El <strong>parser</strong> (<code>ReActSingleInputOutputParser</code>) hace regex sobre la salida cruda del LLM para extraer <code>Action:</code> y <code>Action Input:</code>. Si el parseo falla, LangChain dispara un <code>OutputParserException</code> que el executor maneja con <code>handle_parsing_errors=True</code> reintentando el ciclo una vez antes de abortar.</p>
+<p>El <strong>parser</strong> (<code>ReActSingleInputOutputParser</code>) hace regex sobre la salida cruda del LLM para extraer <code>Action:</code> y <code>Action Input:</code>. Si el parseo falla, LangChain dispara un <code>OutputParserException</code> que el executor maneja con <code>handle_parsing_errors=True</code> devolviendo el error al LLM como Observation y siguiendo el loop (hasta <code>max_iterations</code>) en vez de reventar.</p>
 <h2>3. langchain.agents.AgentType.REACT: Uso Directo y Casos de Control Fino</h2>
-<p><code>AgentType.REACT</code> es una de las varias estrategias de agentes que LangChain ofrece. Comparacion rapida:</p>
+<p><code>REACT</code> (nombre generico del patron: en el enum <code>AgentType</code> los miembros ReAct reales son <code>ZERO_SHOT_REACT_DESCRIPTION</code>, <code>CONVERSATIONAL_REACT_DESCRIPTION</code> y <code>REACT_DOCSTORE</code>) es una de las varias estrategias de agentes que LangChain ofrece. Comparacion rapida:</p>
 <table>
 <thead>
 <tr>
@@ -222,7 +222,7 @@ Thought:{agent_scratchpad}</code></pre>
 </tbody>
 </table>
 <p><strong>Regla practica</strong>: usa <code>REACT</code> cuando necesitas <strong>auditabilidad</strong> (saber por que decidio X) o cuando tus tools tienen formatos de entrada complejos que el modelo no aprende por pattern-matching nativo. Usa function-calling cuando priorizas latencia y tu modelo es OpenAI o Anthropic con tool use nativo.</p>
-<p>A partir de LangChain 0.1+, <code>AgentType.REACT</code> se mantiene por compatibilidad pero la API recomendada es <code>create_react_agent</code> + <code>AgentExecutor</code>. Usar el viejo <code>initialize_agent(agent=AgentType.REACT, ...)</code> funciona pero emite deprecation warnings desde 0.1 y desaparecera en alguna 1.x.</p>
+<p>A partir de LangChain 0.1+, los <code>AgentType</code> ReAct se mantienen por compatibilidad pero la API recomendada es <code>create_react_agent</code> + <code>AgentExecutor</code>. Usar el viejo <code>initialize_agent(agent=AgentType.ZERO_SHOT_REACT_DESCRIPTION, ...)</code> emite deprecation warnings desde 0.1 y en LangChain 1.x esas APIs viven en el paquete legacy <code>langchain-classic</code>.</p>
 <h2>4. Implementacion Production-Ready: TracedReActExecutor</h2>
 <h3>4.1 Tipos y protocolos</h3>
 <pre><code class="language-python">from __future__ import annotations
@@ -343,19 +343,21 @@ class TracedReActExecutor:
                 "action": action.tool,
                 "action_input": str(action.tool_input),
                 "observation": str(observation),
-                "latency_ms": 0.0,
+                "latency_ms": 0.0,  # placeholder: medir con on_tool_start/on_tool_end del handler
                 "error": None,
             }
             steps.append(record)
 
+        output = result.get("output", "")
+        stopped = output.startswith("Agent stopped due to")
         return ReActRunTrace(
             input=query,
-            output=result.get("output", ""),
+            output=output,
             steps=steps,
             total_tokens=self._token_handler.prompt_tokens
             + self._token_handler.completion_tokens,
             total_latency_ms=(time.perf_counter() - start) * 1000.0,
-            finished_reason="final_answer",
+            finished_reason="max_iterations" if stopped else "final_answer",
         )</code></pre>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
 <pre><code class="language-python">import json
@@ -378,8 +380,8 @@ def detect_loop(steps: Sequence[ToolCallRecord]) -&gt; bool:
     return last_two[0] == last_two[1]
 
 
-def estimate_cost_usd(trace: ReActRunTrace, cost_per_1k: float = 0.002) -&gt; float:
-    """Coste estimado en USD dado un precio por 1k tokens (gpt-4o-mini input)."""
+def estimate_cost_usd(trace: ReActRunTrace, cost_per_1k: float = 0.00015) -&gt; float:
+    """Coste estimado en USD dado un precio por 1k tokens (gpt-4o-mini input, 0.15 USD por 1M tokens)."""
     return (trace["total_tokens"] / 1000.0) * cost_per_1k</code></pre>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <p><strong>Caso 1: Pregunta multi-hop que requiere dos busquedas encadenadas</strong></p>
@@ -400,17 +402,16 @@ executor = TracedReActExecutor(
 )
 
 trace = executor.run(
-    "Quien es el CEO actual de la empresa que creo el lenguaje Rust "
-    "y en que anio nacio?"
+    "Quien creo el lenguaje Rust y a que se dedica hoy?"
 )
 # Verificacion manual esperada:
 #   Thought 1: necesito buscar quien creo Rust
 #   Action: wikipedia, Input: "Rust programming language creator"
-#   Observation: ...menciona a Graydon Hoare nacido en 1983...
-#   Thought 2: ahora necesito su rol actual (ya no esta en Mozilla)
-#   Action: search, Input: "Graydon Hoare current role 2024"
-#   Observation: ...ahora trabaja en Amazon Web Services...
-#   Final Answer: Graydon Hoare, nacido en 1983, trabaja en AWS.
+#   Observation: ...lo creo Graydon Hoare en Mozilla Research...
+#   Thought 2: ahora necesito su rol actual
+#   Action: search, Input: "Graydon Hoare current role"
+#   Observation: ...(depende de lo que devuelva la busqueda ese dia)...
+#   Final Answer: Graydon Hoare; su rol actual segun el resultado de la busqueda.
 
 assert trace["finished_reason"] == "final_answer"
 assert 1 &lt;= len(trace["steps"]) &lt;= 6
@@ -432,9 +433,10 @@ math_tool = Tool(
 executor = TracedReActExecutor(
     llm=llm, tools=[math_tool], max_iterations=4
 )
-trace = executor.run("Cuanto es 17! dividido entre (3^7 - 500)?")
-# Verificacion: 17! = 355687428096000; 3^7 - 500 = 2187 - 500 = 1687
-# Resultado esperado: 355687428096000 / 1687 = 210,839,852,633.67...
+trace = executor.run("Cuanto es 355687428096000 / (3**7 - 500)?")
+# Verificacion: 355687428096000 es 17!; 3**7 - 500 = 2187 - 500 = 1687
+# (LLMMathChain evalua con numexpr: no tiene factorial ni "^" como potencia)
+# Resultado esperado: 355687428096000 / 1687 = 210,840,206,340.25...
 expected = 355687428096000 / 1687
 assert trace["finished_reason"] == "final_answer"</code></pre>
 <p><strong>Caso 3: Test automatizado que valida no-alucinacion en una suma trivial</strong></p>
@@ -468,22 +470,19 @@ assert trace["finished_reason"] == "final_answer"</code></pre>
 # 2. Aniadir al system prompt: "Si una tool ya fallo, prueba OTRA tool o responde Final Answer."
 # 3. Envolver la tool con un wrapper que devuelva error tras N llamadas identicas.</code></pre>
 <p><strong>Problema 2: El parser no encuentra <code>Action:</code> en la salida</strong></p>
-<p>Sintoma: el LLM responde en prosa libre, el regex del parser falla, <code>handle_parsing_errors=True</code> lo silencia y el agente termina devolviendo cualquier cosa como si fuera Final Answer.</p>
+<p>Sintoma: el LLM responde en prosa libre, el regex del parser falla, <code>handle_parsing_errors=True</code> lo convierte en una Observation generica y el agente se gasta las iteraciones reintentando (o termina en <code>max_iterations</code>) sin que veas la causa.</p>
 <pre><code class="language-python"># Mejora el prompt con instruccion explicita y few-shot:
 from langchain import hub
 
-custom_prompt = hub.pull("hwchase17/react").partial(
-    prefix=(
-        "Eres un agente ReAct. SIEMPRE responde EXACTAMENTE en este formato:\n"
-        "Thought: &lt;razonamiento&gt;\n"
-        "Action: &lt;nombre exacto de la herramienta&gt;\n"
-        "Action Input: &lt;input como string&gt;\n"
-        "Si ya tienes la respuesta:\n"
-        "Thought: ya tengo la respuesta\n"
-        "Final Answer: &lt;respuesta&gt;\n"
-        "NUNCA respondas en prosa libre.\n"
-    )
+from langchain_core.prompts import PromptTemplate
+
+PREFIJO = (
+    "Eres un agente ReAct. SIEMPRE responde EXACTAMENTE en el formato de abajo.\n"
+    "NUNCA respondas en prosa libre.\n\n"
 )
+# el prompt del hub no tiene variable "prefix": se antepone al template
+base = hub.pull("hwchase17/react")
+custom_prompt = PromptTemplate.from_template(PREFIJO + base.template)
 agent = create_react_agent(llm=llm, tools=list(tools), prompt=custom_prompt)</code></pre>
 <p><strong>Problema 3: Latencia acumulada por tools lentas</strong></p>
 <pre><code class="language-python">def find_latency_bottleneck(trace: ReActRunTrace, threshold_pct: float = 50.0) -&gt; str | None:
@@ -496,9 +495,9 @@ agent = create_react_agent(llm=llm, tools=list(tools), prompt=custom_prompt)</co
         if pct &gt; threshold_pct:
             return f"{step['action']} consume {pct:.1f}% de la latencia"
     return None</code></pre>
-<p>Soluciones: cachear resultados de tools idempotentes (LRU con TTL), timeouts agresivos por tool (<code>tool.run_timeout</code>), o degradar a tools mas rapidas para queries simples.</p>
+<p>Soluciones: cachear resultados de tools idempotentes (LRU con TTL), timeouts agresivos por tool (el <code>timeout=</code> del cliente HTTP o de la base dentro de la tool), o degradar a tools mas rapidas para queries simples.</p>
 <p><strong>Problema 4: Costos fuera de control</strong></p>
-<p>Cada iteracion ReAct es una llamada al LLM con un scratchpad que crece. Si el agente hace 8 iteraciones y el scratchpad llega a 6k tokens, estas pagando 8 llamadas con prompts de 6k tokens cada una.</p>
+<p>Cada iteracion ReAct es una llamada al LLM con un scratchpad que crece. Si el agente hace 8 iteraciones y el scratchpad llega a 6k tokens, estas pagando 8 llamadas cuyo prompt crece hasta 6k tokens (en total, del orden de 24k tokens de input, no 6k).</p>
 <pre><code class="language-python">def warn_if_expensive(trace: ReActRunTrace, max_cost_usd: float = 0.05) -&gt; None:
     cost = estimate_cost_usd(trace)
     if cost &gt; max_cost_usd:
@@ -525,7 +524,7 @@ agent = create_react_agent(llm=llm, tools=list(tools), prompt=custom_prompt)</co
     return summary.content</code></pre>
 <p>En produccion real esto se invoca cuando <code>len(scratchpad) > max_history_chars</code> (tipicamente 4000 caracteres), reemplazando los primeros $N$ pasos por el resumen antes de la siguiente llamada al LLM.</p>
 <p><strong>Optimizacion 2: Routing temprano a no-agente</strong></p>
-<p>El 70% de las queries en un chatbot corporativo son FAQ que no requieren tool use. Manda esas a un retrieval simple y reserva ReAct para el 30% que realmente necesita acciones externas.</p>
+<p>En muchos chatbots corporativos la mayoria de las queries son FAQ que no requieren tool use. Manda esas a un retrieval simple y reserva ReAct para el resto, el que realmente necesita acciones externas.</p>
 <pre><code class="language-python">def should_use_react(query: str, classifier_llm: BaseChatModel) -&gt; bool:
     """Decide si vale la pena gastar el budget de ReAct."""
     prompt = (
@@ -536,13 +535,13 @@ agent = create_react_agent(llm=llm, tools=list(tools), prompt=custom_prompt)</co
     )
     answer = classifier_llm.invoke(prompt).content.strip().upper()
     return answer.startswith("YES")</code></pre>
-<p>Trade-off explicito: anades una llamada extra al clasificador (~50ms latencia, ~200 tokens) pero ahorras 5-10x en queries simples. El break-even suele estar alrededor del 60% de queries simples.</p>
+<p>Trade-off explicito: anades una llamada extra al clasificador (orden de magnitud: decenas de ms y unos cientos de tokens) pero ahorras varias veces el costo en las queries simples. El break-even sale de $f \cdot (C_{\text{ReAct}} - C_{\text{simple}}) &gt; C_{\text{clasificador}}$, con $f$ la fraccion de queries simples: como el clasificador cuesta una fraccion de una corrida ReAct, se paga con que solo un porcentaje chico de las queries sea simple.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong>ReAct convierte "responder" en "investigar y responder"</strong>: la factorizacion $P(y \mid x)$ se vuelve $P(\tau, y \mid x)$ con anclaje a evidencia externa verificable.</li>
-  <li><strong>LangChain lo expone via <code>create_react_agent</code> + <code>AgentExecutor</code></strong>, pero el viejo <code>AgentType.REACT</code> sigue funcionando con deprecation warning.</li>
-  <li><strong>Tres controles no negociables en produccion</strong>: <code>max_iterations <= 8</code>, <code>max_execution_time <= 45s</code>, <code>handle_parsing_errors=True</code>.</li>
-  <li><strong>Tres seniales de alerta en logs</strong>: repeticion consecutiva de la misma tool, latencia de tool > 50% del total, coste por query > $0.05.</li>
+  <li><strong>LangChain lo expone via <code>create_react_agent</code> + <code>AgentExecutor</code></strong>, pero los viejos <code>AgentType</code> ReAct (<code>initialize_agent</code>) estan deprecados y viven en <code>langchain-classic</code>.</li>
+  <li><strong>Tres controles no negociables en produccion</strong>: <code>max_iterations &lt;= 8</code>, <code>max_execution_time &lt;= 45s</code>, <code>handle_parsing_errors=True</code>.</li>
+  <li><strong>Tres seniales de alerta en logs</strong>: repeticion consecutiva de la misma tool, latencia de tool > 50% del total, coste por query &gt; <span class="usd">$</span>0.05.</li>
   <li><strong>Si tu caso es 80% FAQ, no uses ReAct</strong>: routing temprano te ahorra plata y latencia de forma brutal.</li>
 </ul>
 <p><strong>Mini-checklist antes de deployar</strong>:</p>
@@ -553,7 +552,7 @@ agent = create_react_agent(llm=llm, tools=list(tools), prompt=custom_prompt)</co
   <li>Test suite con al menos 50 queries reales (no sinteticas) ejecutada antes de abrir trafico.</li>
   <li>Fallback explicito a "escala a humano" cuando <code>finished_reason != "final_answer"</code>.</li>
 </ol>
-<p>Pilas con esto: ReAct no es magia, es un compromiso explicito entre latencia, costo y auditabilidad. Si necesitas cero alucinacion, paga el precio de los tokens extra. Si necesitas cero latencia, busca otra cosa. Y como siempre, mide en produccion antes de优化 nada.</p>
+<p>Pilas con esto: ReAct no es magia, es un compromiso explicito entre latencia, costo y auditabilidad. Si necesitas cero alucinacion, paga el precio de los tokens extra. Si necesitas cero latencia, busca otra cosa. Y como siempre, mide en produccion antes de optimizar nada.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-181365-agentes/">Anterior</a>

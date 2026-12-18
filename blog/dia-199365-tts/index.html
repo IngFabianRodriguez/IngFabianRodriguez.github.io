@@ -130,18 +130,18 @@ nav {
 <p>En cada pueblo colombiano hay uno. Llega a la reunion familiar, escucha tres segundos al viejo de la tienda, y le clava la voz pidiendo "...a ver mijita, me regala tres panes y un tinto". Esa persona agarra una frase cualquiera y la hace sonar como si la dijera otra persona. Eso mismo es Text-to-Speech moderno: agarras texto plano y produces un waveform que suena como una persona real hablando.</p>
 <p>Detras del truco hay tres etapas que casi nadie te explica. (1) Convertir el texto crudo en una representacion intermedia (los mel-spectrogramas, que son como una "huella digital" del sonido en una escala perceptual). (2) Pasar esa representacion por un modelo acustico que predice el espectrograma completo a partir del texto y un embedding del hablante. (3) Un vocoder convierte el espectrograma en audio crudo que tus parlantes puedan reproducir. Si cualquiera de las tres falla, lo escuchas: sale metalico (vocoder pobre), monótono (acustico debil), o desentonado (referencia mala).</p>
 <h3>1.2 La matematica formal</h3>
-<p><strong>Paso 0: la escala Mel.</strong> El oido humano no procesa frecuencias linealmente: percibe 2000Hz como casi el doble de 1000Hz, no como el doble exacto. TTS usa la escala Mel para comprimir el espectro:</p>
+<p><strong>Paso 0: la escala Mel.</strong> El oido humano no procesa frecuencias linealmente: en la escala Mel, 2000Hz queda en ~1521 mel frente a los 1000 mel de 1000Hz: ~1.5x, no el doble. TTS usa la escala Mel para comprimir el espectro:</p>
 $$m = 2595 \cdot \log_{10}\left(1 + \frac{f}{700}\right)$$
-<p>Donde $f$ es la frecuencia en Hz y $m$ es la coordenada Mel. La inversa para volver a Hz es $f = 700 \cdot (10^{m/2595} - 1)$. Esto explica por que los extractores usan siempre 80 mels (no 513 bins lineales): ahorran dimensionalidad sin perder lo que el oido distingue. TTS modernos consumen $y \in \mathbb{R}^{80 \times T}$ donde $T$ son los frames temporales.</p>
+<p>Donde $f$ es la frecuencia en Hz y $m$ es la coordenada Mel. La inversa para volver a Hz es $f = 700 \cdot (10^{m/2595} - 1)$. Esto explica por que los extractores suelen usar 80 mels (no 513 bins lineales): ahorran dimensionalidad sin perder lo que el oido distingue. TTS modernos consumen $y \in \mathbb{R}^{80 \times T}$ donde $T$ son los frames temporales.</p>
 <p><strong>Paso 1: el modelo acustico.</strong> Tacotron-2 modela la sintesis como una distribucion autorregresiva sobre frames de mel:</p>
 $$p_\theta(y_{1:T} \mid x) = \prod_{t=1}^{T} p_\theta(y_t \mid y_{&lt;t}, x)$$
-<p>Donde $x$ es la secuencia de caracteres, $y_t$ es el frame de mel en el timestep $t$, y $p_\theta$ es la salida del decoder (LSTM con location-sensitive attention). XTTS-v2 de coqui-ai abandona la autorregresividad: usa un transformer no-autoregresivo condicionado a latentes de speaker. Esto cambia el juego porque la latencia pasa de O(T) a O(1) en el decoder.</p>
+<p>Donde $x$ es la secuencia de caracteres, $y_t$ es el frame de mel en el timestep $t$, y $p_\theta$ es la salida del decoder (LSTM con location-sensitive attention). XTTS-v2 de coqui-ai sigue siendo autorregresivo, pero sobre tokens de audio discretos: un transformer tipo GPT predice esos tokens condicionado a latentes del speaker y un decoder tipo HiFi-GAN los convierte en waveform. Su ventaja sobre Tacotron-2 no es una latencia O(1): es que clona una voz con pocos segundos de referencia.</p>
 <p><strong>Paso 2: VITS como caso moderno.</strong> VITS unifica modelo acustico y vocoder en una sola red adversarial:</p>
 $$p_\theta(y \mid c) = \int\!\!\!\int p_\theta(y \mid z, v) \cdot p_\theta(z \mid v, c) \cdot p_\theta(v) \; dz \; dv$$
-<p>Donde $c$ es el texto, $v$ es la variable latente de speaker, $z$ es el latent phonetic, y $y$ es el waveform de audio. El truco esta en el decoder iSTFT: en vez de generar 22050 samples por segundo, genera coeficientes complejos de la STFT ($\approx 96$ frames por segundo) y reconstruye via Short-Time Fourier inversa. Resultado: 200x menos pasos de generacion y XTTS-v2 corre en CPU con latencia razonable.</p>
+<p>Donde $c$ es el texto, $v$ es la variable latente de speaker, $z$ es el latent phonetic, y $y$ es el waveform de audio. El truco esta en las variantes con decoder iSTFT (por ejemplo MS-iSTFT-VITS): en vez de generar 22050 samples por segundo, el decoder genera coeficientes complejos de la STFT (decenas de frames por segundo) y reconstruye via Short-Time Fourier inversa. Resultado: muchisimos menos pasos de generacion que sample a sample.</p>
 <p><strong>Paso 3: HiFi-GAN como vocoder.</strong> Cuando el modelo no es end-to-end, usa un vocoder separado. HiFi-GAN entrena un generador con perdida mixta:</p>
 $$\mathcal{L}_G = \mathcal{L}_{adv}(G; D) + \lambda_{fm}\mathcal{L}_{fm} + \lambda_{mel}\mathcal{L}_{mel}$$
-<p>Donde $\mathcal{L}_{adv}$ es la perdida adversarial, $\mathcal{L}_{fm}$ es el feature matching (distancia L1 entre features intermedias de $G$ y $D$), y $\mathcal{L}_{mel}$ es la distancia L1 entre el mel-espectrograma real y el sintetizado. Los hiperparametros $\lambda_{fm} \approx 2$ y $\lambda_{mel} \approx 45$ son los que vuelven un HiFi-GAN "natural" en vez de "metalico".</p>
+<p>Donde $\mathcal{L}_{adv}$ es la perdida adversarial, $\mathcal{L}_{fm}$ es el feature matching (distancia L1 entre las features intermedias de $D$ para audio real y sintetizado), y $\mathcal{L}_{mel}$ es la distancia L1 entre el mel-espectrograma real y el sintetizado. Los hiperparametros $\lambda_{fm} \approx 2$ y $\lambda_{mel} \approx 45$ son los que vuelven un HiFi-GAN "natural" en vez de "metalico".</p>
 <h2>2. Como coqui-ai y edge-tts resuelven esto por vos</h2>
 <table>
 <thead>
@@ -154,7 +154,7 @@ $$\mathcal{L}_G = \mathcal{L}_{adv}(G; D) + \lambda_{fm}\mathcal{L}_{fm} + \lamb
 <tbody>
 <tr>
   <td><strong>Tipo de modelo</strong></td>
-  <td>End-to-end VITS, open-source</td>
+  <td>Transformer tipo GPT sobre tokens de audio + decoder tipo HiFi-GAN, open-source</td>
   <td>Wrapper HTTP del Azure Neural TTS</td>
 </tr>
 <tr>
@@ -170,10 +170,10 @@ $$\mathcal{L}_G = \mathcal{L}_{adv}(G; D) + \lambda_{fm}\mathcal{L}_{fm} + \lamb
 <tr>
   <td><strong>Costo</strong></td>
   <td>Cero (self-host, pagas GPU/electricidad)</td>
-  <td>Cero (rate-limit $\approx 10$ req/s por IP)</td>
+  <td>Cero (cliente no oficial, sin SLA: el servicio puede limitar por IP)</td>
 </tr>
 <tr>
-  <td><strong>Latencia tipica</strong></td>
+  <td><strong>Latencia tipica (ilustrativa, no medida)</strong></td>
   <td>0.3-2.0s (cold start 4-6s en GPU)</td>
   <td>150-400ms (warm)</td>
 </tr>
@@ -201,7 +201,7 @@ $$\mathcal{L}_G = \mathcal{L}_{adv}(G; D) + \lambda_{fm}\mathcal{L}_{fm} + \lamb
           │  HTTP a Azure      │                │  modelo local          │
           │                    │                │                        │
           │  - voices[]        │                │  - speaker_wav.wav     │
-          │  - SSML control    │                │  - language="es"       │
+          │  - rate/pitch/vol  │                │  - language="es"       │
           │  - streaming       │                │  - temperature=0.65    │
           └────────┬───────────┘                └──────────┬─────────────┘
                    │                                      │
@@ -247,7 +247,7 @@ tts.tts_to_file(
     temperature=0.65,        # 0.3 = monotono, 1.0 = caotico
     repetition_penalty=1.1,
 )</code></pre>
-<p>Detalle fino: <code>temperature</code> en XTTS controla la determinacidad. Para podcasts narrados, valores entre $0.5$ y $0.7$ dan entonacion natural sin inventar pausas. Si la frase sale con una palabra alucinada repetida (bug conocido), sube <code>repetition_penalty</code> a $1.2$. <code>speed</code> multiplica la duracion pero modifica prosodia: es preferible usar <code>speed=1.0</code> y luego estirar con <code>librosa.effects.time_stretch</code>.</p>
+<p>Detalle fino: <code>temperature</code> en XTTS controla la aleatoriedad del muestreo (menor = mas determinista). Para podcasts narrados, valores entre $0.5$ y $0.7$ dan entonacion natural sin inventar pausas. Si la frase sale con una palabra alucinada repetida (bug conocido), sube <code>repetition_penalty</code> respecto al default de tu version de TTS. <code>speed</code> cambia la velocidad pero modifica prosodia: es preferible usar <code>speed=1.0</code> y luego estirar con <code>librosa.effects.time_stretch</code>.</p>
 <h2>4. Implementacion Production-Ready: <code>tts_engine</code></h2>
 <h3>4.1 Tipos y protocolos</h3>
 <pre><code class="language-python">"""
@@ -308,7 +308,7 @@ class SynthesisResult:
 class TTSBackend(Protocol):
     async def synthesize(self, request: SynthesisRequest) -&gt; SynthesisResult: ...
     async def list_voices(self, language: str) -&gt; list[str]: ...</code></pre>
-<p><code>SynthesisRequest</code> separa el "que quiero decir" del "quien lo dice y como". <code>SynthesisResult</code> incluye el RTF (real-time factor): si $RTF < 1.0$, el motor es mas rapido que el tiempo real, que es el KPI que te importa en produccion.</p>
+<p><code>SynthesisRequest</code> separa el "que quiero decir" del "quien lo dice y como". <code>SynthesisResult</code> incluye el RTF (real-time factor): si $RTF &lt; 1.0$, el motor es mas rapido que el tiempo real, que es el KPI que te importa en produccion.</p>
 <h3>4.2 El motor principal</h3>
 <pre><code class="language-python">"""
 tts_edge.py - Implementacion del backend edge-tts con retry y verificacion.
@@ -382,7 +382,7 @@ class EdgeTTSBackend:
             backend=Backend.EDGE,
             voice=request.voice,
         )</code></pre>
-<p><code>MAX_RETRIES = 3</code> con backoff exponencial $t_k = 0.5 \cdot 2^{k-1}$ aguanta rate-limits puntuales sin tumbar la peticion. La conversion <code>pitch_semitones \rightarrow Hz</code> usa $\Delta f \approx 5 \cdot \Delta s$, suficientemente buena para TTS donde el oido no distingue 2Hz de diferencia.</p>
+<p><code>MAX_RETRIES = 3</code> con backoff exponencial $t_k = 0.5 \cdot 2^{k-1}$ aguanta rate-limits puntuales sin tumbar la peticion. La conversion <code>pitch_semitones → Hz</code> usa $\Delta f \approx 5 \cdot \Delta s$, una aproximacion que solo vale para voces graves (f0 ≈ 85Hz); en general $\Delta f = f_0 \, (2^{s/12} - 1)$, o sea que 1 semitono son ~6Hz con f0 de 100Hz y ~12Hz con f0 de 200Hz.</p>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
 <pre><code class="language-python">"""
 tts_verify.py - Verificacion numerica del audio sintetizado.
@@ -434,8 +434,11 @@ class AudioVerifier:
                 np.sqrt(np.mean(audio_f64[i * frame_size:(i + 1) * frame_size] ** 2))
                 for i in range(n_frames)
             ])
+            signal_level = float(np.quantile(frame_rms, 0.90))
             noise_floor = float(np.quantile(frame_rms, 0.10))
-            snr_db = float(20 * np.log10(rms / max(noise_floor, 1e-9)))
+            snr_db = float(
+                20 * np.log10(max(signal_level, 1e-9) / max(noise_floor, 1e-9))
+            )
         else:
             snr_db = 0.0
 
@@ -502,7 +505,7 @@ async def narrar_resumen(noticias: list[dict]) -&gt; list[Path]:
 if __name__ == "__main__":
     muestra = json.loads(Path("noticias_hoy.json").read_text())
     asyncio.run(narrar_resumen(muestra))</code></pre>
-<p>Verificacion inline: cualquier noticia con RMS $< 0.015$ o duracion $< 300$ms aborta el lote. Preferible a producir 50 audios y descubrirlos rotos a las 11pm.</p>
+<p>Verificacion inline: cualquier noticia con RMS $&lt; 0.015$ o duracion $&lt; 300$ms aborta el lote. Preferible a producir 50 audios y descubrirlos rotos a las 11pm.</p>
 <p><strong>Caso 2: clonacion de voz para asistente de marca (coqui-ai).</strong> XTTS clona una voz a partir de una referencia corta.</p>
 <pre><code class="language-python">from pathlib import Path
 
@@ -528,11 +531,18 @@ for script in sorted(ASSETS.glob("*.txt")):
     )
     print(f"Generado {target.name}")</code></pre>
 <p>Pilas con esto: XTTS necesita minimo 6 segundos de referencia limpia, pero con 30 segundos el modelo captura mejor el timbre y la prosodia habitual. Si la referencia tiene ruido, la voz clonada sale "lechosa". Recorta silencios largos mayores a 800ms y aplica denoise (RNNoise) al WAV antes de pasarlo como <code>speaker_wav</code>.</p>
-<p><strong>Caso 3: doblaje en lote con control SSML (edge-tts).</strong> SSML permite inyectar pausas y enfasis palabra por palabra.</p>
+<p><strong>Caso 3: doblaje en lote con control SSML (SDK de Azure Speech).</strong> SSML permite inyectar pausas y enfasis palabra por palabra. Ojo: <code>edge-tts</code> escapa el texto que recibe y lo envuelve en su propio SSML, asi que estas etiquetas se leerian en voz alta; el SSML completo va al SDK oficial de Azure Speech (con tu propia clave y region).</p>
 <pre><code class="language-python">import asyncio
+import os
 from pathlib import Path
 
-import edge_tts
+import azure.cognitiveservices.speech as speechsdk
+
+# Credenciales desde variables de entorno, nunca en el codigo.
+SPEECH_CONFIG = speechsdk.SpeechConfig(
+    subscription=os.environ["AZURE_SPEECH_KEY"],
+    region=os.environ["AZURE_SPEECH_REGION"],
+)
 
 SSML_TEMPLATE = """&lt;speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="es-CO"&gt;
   &lt;voice name="es-CO-GonzaloNeural"&gt;
@@ -553,14 +563,17 @@ async def doblar_clip(text: str, target: Path, emphasize_words: list[str]) -&gt;
     ssml = SSML_TEMPLATE.format(
         rate="+0%", pitch="+0Hz", pre="0.5", post="0.4", text=marked,
     )
-    comm = edge_tts.Communicate(ssml, voice="es-CO-GonzaloNeural")
-    await comm.save(str(target))
+    audio_config = speechsdk.audio.AudioOutputConfig(filename=str(target))
+    synth = speechsdk.SpeechSynthesizer(
+        speech_config=SPEECH_CONFIG, audio_config=audio_config
+    )
+    await asyncio.to_thread(lambda: synth.speak_ssml_async(ssml).get())
 
 
 async def main() -&gt; None:
     await doblar_clip(
         "Oferta valida solo hoy, no hay fiesta con esta promocion.",
-        target=Path("oferta.mp3"),
+        target=Path("oferta.wav"),
         emphasize_words=["valida", "hoy"],
     )
 
@@ -580,15 +593,15 @@ import soundfile as sf
 referencia = Path("assets/voice_con_ruido.wav")
 audio, sr = sf.read(str(referencia))
 rms_global = np.sqrt(np.mean(audio.astype(np.float64) ** 2))
-print(f"RMS global: {rms_global:.4f}")  # tipicamente &gt; 0.05 si hay ruido</code></pre>
-<p><strong>Deteccion numerica:</strong> un audio limpio para XTTS debe tener RMS global entre $0.05$ y $0.20$. Si supera $0.30$, hay ruido. Si esta por debajo de $0.03$, la voz queda lejos del mic y el clon sale opaco.</p>
+print(f"RMS global: {rms_global:.4f}")  # nivel de la senal, no mide ruido por si solo</code></pre>
+<p><strong>Deteccion numerica:</strong> el RMS global solo te dice el nivel, no el ruido. Como heuristica, un nivel sano para XTTS ronda $0.05$ a $0.20$; por debajo de $0.03$ la voz queda lejos del mic y el clon sale opaco, y por encima de $0.30$ sospecha de saturacion. Para el ruido mide el SNR con <code>AudioVerifier</code> (percentil 90 contra percentil 10 del RMS por frame) y exige al menos $18$dB.</p>
 <p><strong>Soluciones (en orden de esfuerzo):</strong></p>
 <ol>
   <li>Pasada rapida: aplica un high-pass filter a 80Hz para cortar ruido de aire acondicionado. SciPy: <code>scipy.signal.butter(4, 80, btype='high', fs=sr)</code>.</li>
-  <li>Mejor: corre RNNoise (<code>pip install rnnoise</code>) sobre la referencia. Quita ruido sin destruir la voz.</li>
-  <li>Definitivo: graba la referencia en una boompole con muerta acustica. 30 segundos limpios valen mas que 5 minutos post-procesados.</li>
+  <li>Mejor: corre RNNoise (por ejemplo con <code>pyrnnoise</code>) sobre la referencia. Quita ruido sin destruir la voz.</li>
+  <li>Definitivo: graba la referencia en un cuarto con acustica "muerta" (tratado). 30 segundos limpios valen mas que 5 minutos post-procesados.</li>
 </ol>
-<p><strong>Problema B: latencia de cold-start mata el SLA (coqui-ai).</strong> Cuando cargas XTTS por primera vez, la inferencia tarda 4-6s extra mientras compila el grafo CUDA y carga el tokenizer.</p>
+<p><strong>Problema B: latencia de cold-start mata el SLA (coqui-ai).</strong> Cuando cargas XTTS por primera vez, la inferencia tarda varios segundos extra (4-6s es un orden de magnitud ilustrativo) mientras inicializa CUDA y carga pesos y tokenizer.</p>
 <p><strong>Deteccion numerica:</strong> instrumenta el endpoint y mide $t_{first\_byte} - t_{request\_arrived}$. Si supera 3s en mas del 5% de las peticiones, tienes cold start.</p>
 <pre><code class="language-python">"""
 Warmup deterministico para coqui-ai al arrancar el servicio.
@@ -615,12 +628,12 @@ def warm_up(model: TTS, reference: Path) -&gt; None:
 <p><strong>Otras soluciones:</strong></p>
 <ol>
   <li>Cache de modelo: carga XTTS una sola vez al arrancar el proceso (no en cada request). En FastAPI, en <code>app.on_event("startup")</code>.</li>
-  <li>Precomputed embeddings: si tu voz de marca es fija, extrae el embedding del speaker una vez con <code>tts.synthesizer.tts_model.get_conditioning_latents(...)</code> y serializalo a disco. Pasarlo precomputado salta el encoder y baja la latencia $\approx 40\%$.</li>
-  <li>CUDA graphs: captura el grafo con <code>torch.cuda.graph</code> para frases de longitud fija. Para latencias sub-50ms en GPU es la unica salida.</li>
+  <li>Precomputed embeddings: si tu voz de marca es fija, extrae el embedding del speaker una vez con <code>tts.synthesizer.tts_model.get_conditioning_latents(...)</code> y serializalo a disco. Pasarlo precomputado te ahorra recalcularlo en cada request y baja la latencia (mide cuanto en tu hardware).</li>
+  <li>CUDA graphs: captura el grafo con <code>torch.cuda.graph</code> para frases de longitud fija. Es una palanca avanzada para bajar la latencia en GPU: mide antes de adoptarla.</li>
 </ol>
 <p><strong>Problema C: edge-tts devuelve 403 / WebSocket cierra antes de tiempo.</strong> Esto pasa cuando Microsoft rota el endpoint o tu IP acumula demasiadas conexiones concurrentes. <strong>Deteccion:</strong> busca en logs el patron <code>WebSocketException</code> o <code>NoAudioReceived</code>. Si pasa mas de 3 veces por hora, te rate-limitearon. <strong>Soluciones:</strong></p>
 <ol>
-  <li>Pool de IPs: rota entre 3-5 IPs de salida (VPN corporativa, peering dedicado) para distribuir el rate limit. Cada IP maneja $\approx 5$ conexiones concurrentes.</li>
+  <li>Pool de IPs: rota entre 3-5 IPs de salida (VPN corporativa, peering dedicado) para distribuir el rate limit. Mide cuantas conexiones concurrentes aguanta cada IP: no es un limite documentado.</li>
   <li>Fallback local: combina edge-tts con coqui-ai. Usa edge como primario y coqui como respaldo cuando edge falle 3 veces seguidas.</li>
   <li>Cache de frases: las locuciones de tu IVR ("Presione 1 para ventas") se repiten literalmente. Hashea el texto y sirve desde disco un MP3 precomputado.</li>
 </ol>
@@ -644,21 +657,21 @@ async def stream_audio(text: str, voice: str):
 async def tts_stream(text: str, voice: str = "es-CO-GonzaloNeural"):
     return StreamingResponse(stream_audio(text, voice), media_type="audio/mpeg")</code></pre>
 <p>Pipelinea esto con un cliente que espera el primer chunk y lo envia al usuario mientras el resto sigue generando. <strong>Trade-off honesto:</strong> streaming reduce el "time-to-first-byte" pero NO el tiempo total. Si tu usuario no reproduce el audio hasta que llega el chunk final, no has ganado nada. Solo vale la pena si el cliente es Web Audio API o un player que arranca al primer chunk.</p>
-<p><strong>Optimizacion 2: cuantizacion INT8 del modelo coqui-ai.</strong> Cargar XTTS-v2 en FP16 ya baja VRAM de 4GB a 2GB. Cuantizar a INT8 con <code>bitsandbytes</code> lo lleva a $\approx 1$GB, suficiente para correr en una T4 sin pedir una A100.</p>
+<p><strong>Optimizacion 2: cuantizacion INT8 del modelo coqui-ai.</strong> Cargar XTTS-v2 en FP16 deja el modelo en la mitad de memoria que en FP32. Cuantizar a INT8 la reduce otra vez a la mitad, pero el <code>quantize_dynamic</code> de PyTorch (el del ejemplo) solo opera en CPU; para GPU necesitas <code>bitsandbytes</code> u otro backend.</p>
 <pre><code class="language-python">import torch
 from TTS.api import TTS
 
-tts = TTS("tts_models/multilingual/multi-dataset/xtts_v2").to("cuda")
+tts = TTS("tts_models/multilingual/multi-dataset/xtts_v2")  # quantize_dynamic corre en CPU
 tts.synthesizer.tts_model = torch.quantization.quantize_dynamic(
     tts.synthesizer.tts_model, {torch.nn.Linear}, dtype=torch.qint8,
 )</code></pre>
-<p>Cuidado: la cuantizacion INT8 degrada entre un 3-8% en la metrica MOS (Mean Opinion Score) de naturalidad. Para voice-overs publicitarios donde cada matiz cuenta, usa FP16. Para IVR o bots, INT8 va perfecto.</p>
+<p>Cuidado: la cuantizacion INT8 puede degradar la naturalidad medida con MOS (Mean Opinion Score): mide con un panel de escucha antes de decidir. Para voice-overs publicitarios donde cada matiz cuenta, usa FP16. Para IVR o bots, INT8 va perfecto.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
-  <li><strong>Latencia deterministica.</strong> Midiendo RTF en cada peticion sabes inmediatamente cuando el backend degrada. $RTF < 1.0$ significa que el motor genera mas rapido que el tiempo real; $RTF > 1.0$ es tu primera alerta de saturacion.</li>
+  <li><strong>Latencia deterministica.</strong> Midiendo RTF en cada peticion sabes inmediatamente cuando el backend degrada. $RTF &lt; 1.0$ significa que el motor genera mas rapido que el tiempo real; $RTF > 1.0$ es tu primera alerta de saturacion.</li>
   <li><strong>Fallback graceful</strong> entre <code>edge-tts</code> (rapido, cero costo, voces preconstruidas) y <code>coqui-ai</code> (privado, voz clonada, costoso en GPU). Si uno falla, el otro absorbe.</li>
   <li><strong>Calidad verificable</strong> con <code>AudioVerifier</code>: SNR $> 18$dB, RMS $> 0.015$, duracion $> 300$ms. Cualquier audio que rompa estos topes se descarta antes de salir al cliente.</li>
-  <li><strong>Resiliencia ante rate-limits</strong> con el patron retry $t_k = 0.5 \cdot 2^{k-1}$ y cacheo de frases repetitivas. Aguanta picos del 300% sin tumbar el servicio.</li>
+  <li><strong>Resiliencia ante rate-limits</strong> con el patron retry $t_k = 0.5 \cdot 2^{k-1}$ y cacheo de frases repetitivas. Aguanta picos puntuales de rate-limit sin tumbar el servicio.</li>
   <li><strong>Audio escalable sin regalarle data a terceros.</strong> <code>coqui-ai</code> corre local y <code>edge-tts</code> no requiere contrato enterprise para empezar.</li>
 </ul>
 <p><strong>Checklist rapido antes de salir a produccion:</strong></p>
