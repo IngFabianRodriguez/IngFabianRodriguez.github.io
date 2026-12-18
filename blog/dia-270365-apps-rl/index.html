@@ -128,22 +128,22 @@ nav {
 <p>El stack clasico para esto: sentence-transformers (modelo local open-source) para producir vectores densos de 384 o 768 dimensiones, Redis con busqueda nearest-neighbor en milisegundos, y cosine similarity como metrica de decision. Es lo que voy a mostrar hoy. Hagale pues.</p>
 <h2>1. Que es una semantic cache (y por que la cache de strings no te salva)</h2>
 <h3>1.1 La analogia cotidiana</h3>
-<p>Imaginate el portero de un edificio residencial en Bogota. Cuando llegas la primera vez, te pide cedula, verifica en el listado, anota tus datos, te deja pasar. Eso es un cache miss: verificacion completa. Pero despues de un mes, ese mismo portero ya te reconoce. No te pide documentos cada vez. Con solo verte la cara y escucharte el saludo, decide: "es el senor del 302, puede pasar". Eso es un cache hit semantico: no te esta comparando contra tu cedula pixel por pixel, te esta comparando contra una representacion de quien eres. Si tu vecino del 302 cambia de camisa o de peinado, el portero igual lo deja pasar porque el "embedding facial" sigue siendo cercanamente el mismo. Y si llega alguien que "se parece" al del 302 pero no es, el portero frena, hace una verificacion adicional o simplemente no abre. Esa decision de umbral es lo que llamare mas adelante el threshold $<code>\tau</code>$.</p>
-<p>Traducido a sistemas: el portero es tu motor de cache. Los residentes registrados son queries ya cacheadas con su respuesta. El "reconocimiento facial" es la embedding function $<code>f</code>$ que mapea texto a vector. La similitud coseno mide cuan "parecido" es el nuevo query al cacheado, y el threshold decide si la similitud es suficiente para confiar en la respuesta cacheada o mejor consultar al LLM de nuevo.</p>
+<p>Imaginate el portero de un edificio residencial en Bogota. Cuando llegas la primera vez, te pide cedula, verifica en el listado, anota tus datos, te deja pasar. Eso es un cache miss: verificacion completa. Pero despues de un mes, ese mismo portero ya te reconoce. No te pide documentos cada vez. Con solo verte la cara y escucharte el saludo, decide: "es el senor del 302, puede pasar". Eso es un cache hit semantico: no te esta comparando contra tu cedula pixel por pixel, te esta comparando contra una representacion de quien eres. Si tu vecino del 302 cambia de camisa o de peinado, el portero igual lo deja pasar porque el "embedding facial" sigue siendo cercanamente el mismo. Y si llega alguien que "se parece" al del 302 pero no es, el portero frena, hace una verificacion adicional o simplemente no abre. Esa decision de umbral es lo que llamare mas adelante el threshold $\tau$.</p>
+<p>Traducido a sistemas: el portero es tu motor de cache. Los residentes registrados son queries ya cacheadas con su respuesta. El "reconocimiento facial" es la embedding function $f$ que mapea texto a vector. La similitud coseno mide cuan "parecido" es el nuevo query al cacheado, y el threshold decide si la similitud es suficiente para confiar en la respuesta cacheada o mejor consultar al LLM de nuevo.</p>
 <p>La cache tradicional de strings seria un portero que solo abre si le dices exactamente la misma cedula. Cambio un digito y no entras. Por eso falla con variabilidad linguistica trivial.</p>
 <h3>1.2 La matematica formal</h3>
-<p>Sea $<code>\mathcal{T}</code>$ el espacio de todos los textos posibles y $<code>d \in \mathbb{N}</code>$ la dimension del embedding. Una embedding function es un mapeo:</p>
+<p>Sea $\mathcal{T}$ el espacio de todos los textos posibles y $d \in \mathbb{N}$ la dimension del embedding. Una embedding function es un mapeo:</p>
 $$f: \mathcal{T} \rightarrow \mathbb{R}^d, \quad f(t) = \mathbf{v}_t$$
-<p>donde $<code>\mathbf{v}_t</code>$ es el vector denso que representa $<code>t</code>$. En Sentence-BERT, $<code>d = 384</code>$ para <code>all-MiniLM-L6-v2</code> y los vectores vienen normalizados a longitud unitaria.</p>
-<p>Dadas dos queries $<code>q</code>$ y $<code>c</code>$ con embeddings $<code>\mathbf{q}, \mathbf{c} \in \mathbb{R}^d</code>$, la cosine similarity es:</p>
+<p>donde $\mathbf{v}_t$ es el vector denso que representa $t$. En Sentence-BERT, $d = 384$ para <code>all-MiniLM-L6-v2</code> y los vectores vienen normalizados a longitud unitaria.</p>
+<p>Dadas dos queries $q$ y $c$ con embeddings $\mathbf{q}, \mathbf{c} \in \mathbb{R}^d$, la cosine similarity es:</p>
 $$\text{sim}(q, c) = \frac{\mathbf{q} \cdot \mathbf{c}}{\|\mathbf{q}\|_2 \|\mathbf{c}\|_2} = \frac{\sum_{i=1}^{d} q_i c_i}{\sqrt{\sum_{i=1}^{d} q_i^2}\sqrt{\sum_{i=1}^{d} c_i^2}}$$
-<p>Cuando ambos vectores estan normalizados (lo que haras con <code>normalize_embeddings=True</code>), se reduce al producto punto puro: $<code>\text{sim}(q,c) = \mathbf{q} \cdot \mathbf{c}</code>$. Eso es importante porque el producto punto es la operacion mas rapida que un chip moderno puede hacer en paralelo (BLAS, SIMD, tensor cores), asi que es lo que vas a computar en produccion.</p>
+<p>Cuando ambos vectores estan normalizados (lo que haras con <code>normalize_embeddings=True</code>), se reduce al producto punto puro: $\text{sim}(q,c) = \mathbf{q} \cdot \mathbf{c}$. Eso es importante porque el producto punto es la operacion mas rapida que un chip moderno puede hacer en paralelo (BLAS, SIMD, tensor cores), asi que es lo que vas a computar en produccion.</p>
 <p>El retrieval del cache es entonces una busqueda de nearest neighbor:</p>
 $$c^* = \arg\max_{c \in \mathcal{C}} \text{sim}(q, c)$$
-<p>y la decision de hit / miss depende de un threshold $<code>\tau \in [0, 1]</code>$:</p>
+<p>y la decision de hit / miss depende de un threshold $\tau \in [0, 1]$:</p>
 $$\text{decision}(q) = \begin{cases} \text{hit con } c^* & \text{si } \text{sim}(q, c^*) \geq \tau \\ \text{miss} & \text{en otro caso} \end{cases}$$
-<p>El threshold $<code>\tau</code>$ es tu perilla mas importante. Si lo subis (e.g., 0.92), baja el hit rate pero suben precision y confianza en cada hit. Si lo bajas (e.g., 0.75), sube el hit rate pero entra riesgo de respuestas "parecidas pero equivocadas". El sweet spot depende de tu dominio — mas sobre esto en la seccion 7.</p>
-<p>Hay un detalle operacional importante: la busqueda exacta sobre todo el cache (buscar el $<code>c^*</code>$ por fuerza bruta comparando contra todas las entradas) es $<code>O(n \cdot d)</code>$ donde $<code>n</code>$ es el numero de entradas cacheadas. Con numpy y producto punto vectorizado baja a $<code>O(n \cdot d)</code>$ efectivo pero constante de CPU pequena. Para $<code>n > 50\text{k}</code>$ approximate nearest neighbor (HNSW, IVF) te salva — eso es ANN search, no busqueda exacta, y la diferencia de calidad es despreciable cuando solo te importa el top-1.</p>
+<p>El threshold $\tau$ es tu perilla mas importante. Si lo subis (e.g., 0.92), baja el hit rate pero suben precision y confianza en cada hit. Si lo bajas (e.g., 0.75), sube el hit rate pero entra riesgo de respuestas "parecidas pero equivocadas". El sweet spot depende de tu dominio — mas sobre esto en la seccion 7.</p>
+<p>Hay un detalle operacional importante: la busqueda exacta sobre todo el cache (buscar el $c^*$ por fuerza bruta comparando contra todas las entradas) es $O(n \cdot d)$ donde $n$ es el numero de entradas cacheadas. Con numpy y producto punto vectorizado baja a $O(n \cdot d)$ efectivo pero constante de CPU pequena. Para $n > 50\text{k}$ approximate nearest neighbor (HNSW, IVF) te salva — eso es ANN search, no busqueda exacta, y la diferencia de calidad es despreciable cuando solo te importa el top-1.</p>
 <h2>2. Mecanismo interno: que pasa cuando llega una query</h2>
 <p>El flujo de un cache semantico en produccion se ve asi:</p>
 <pre><code class="language-text">                ┌──────────────────────────────┐
@@ -171,8 +171,8 @@ $$\text{decision}(q) = \begin{cases} \text{hit con } c^* & \text{si } \text{sim}
                                   └────────────────────────┘</code></pre>
 <p>Tres operaciones con latencia asociada:</p>
 <ol>
-  <li><strong>Embedding</strong>: $<code>5</code>$ a $<code>20\text{ ms}</code>$ en CPU con <code>all-MiniLM-L6-v2</code>, $<code>1</code>$ a $<code>3\text{ ms}</code>$ en GPU. Es fijo por query, no escala con el tamano del cache.</li>
-  <li><strong>ANN search</strong>: $<code>1</code>$ a $<code>10\text{ ms}</code>$ en Redis para 100k entries con HNSW, $<code>0.5\text{ ms}</code>$ en numpy con 10k entries. Es donde vive el "smart" del cache.</li>
+  <li><strong>Embedding</strong>: $5$ a $20\text{ ms}$ en CPU con <code>all-MiniLM-L6-v2</code>, $1$ a $3\text{ ms}$ en GPU. Es fijo por query, no escala con el tamano del cache.</li>
+  <li><strong>ANN search</strong>: $1$ a $10\text{ ms}$ en Redis para 100k entries con HNSW, $0.5\text{ ms}$ en numpy con 10k entries. Es donde vive el "smart" del cache.</li>
   <li><strong>Threshold check</strong>: una comparacion escalar. Insignificante.</li>
 </ol>
 <p>El cuello de botella en produccion rara vez es la busqueda — es el embedding. Por eso vas a querer GPU si tienes trafico serio, o modelos mas pequenos (e.g., <code>all-MiniLM-L6-v2</code> cuantizado a ONNX) si estas atado a CPU. Esa vaina la aprendes despues de la primera factura grande.</p>
@@ -190,7 +190,7 @@ $$\text{decision}(q) = \begin{cases} \text{hit con } c^* & \text{si } \text{sim}
   <li>Consultas creativas unicas (la cache se quedara vacia).</li>
   <li>Datos en tiempo real o por sesion (cada usuario tiene contexto distinto).</li>
   <li>Queries cuya respuesta depende del historico conversacional.</li>
-  <li>Sistemas medicos o legales donde un false positive es inadmisible (necesitas $<code>\tau > 0.95</code>$ y aun asi no alcanza).</li>
+  <li>Sistemas medicos o legales donde un false positive es inadmisible (necesitas $\tau > 0.95$ y aun asi no alcanza).</li>
 </ul>
 <p>Regla practica: si tu trafico tiene una distribucion tipo Zipf (pocas queries representan muchos hits), una semantic cache paga sola. Si es uniforme-aleatorio, no vale la pena.</p>
 <h2>4. Implementacion production-ready</h2>
@@ -424,7 +424,7 @@ class SemanticCache:
             created_at=float(raw.get(b"created_at", b"0")),
             metadata=json.loads(raw.get(b"metadata", b"{}")),
         )</code></pre>
-<p>Esta implementacion usa numpy in-memory para el ANN search (suficiente hasta ~50k entries en CPU moderna con $<code>d=384</code>$). Si te pasas de eso, salta a FAISS con <code>IndexHNSWFlat</code> o <code>IndexIVFPQ</code> — la API publica no cambia.</p>
+<p>Esta implementacion usa numpy in-memory para el ANN search (suficiente hasta ~50k entries en CPU moderna con $d=384$). Si te pasas de eso, salta a FAISS con <code>IndexHNSWFlat</code> o <code>IndexIVFPQ</code> — la API publica no cambia.</p>
 <h2>5. Ejemplo de uso</h2>
 <pre><code class="language-python">cache = SemanticCache(threshold=0.83, ttl_seconds=3600)
 
@@ -456,21 +456,21 @@ cache.set(
     "cuentame un chiste sobre cafe colombiano",
     "¿Que hace un grano de cafe en la comisaria? ¡Lo decomisan!",
 )</code></pre>
-<p>Mira la salida esperada: en el primer lookup, <code>sim</code> deberia estar cerca de $<code>0.85</code>$ a $<code>0.92</code>$ (las dos frases son semanticamente identicas aunque difieren en palabras). En el miss, veras <code>sim < 0.83</code> para todas las entradas cacheadas.</p>
+<p>Mira la salida esperada: en el primer lookup, <code>sim</code> deberia estar cerca de $0.85$ a $0.92$ (las dos frases son semanticamente identicas aunque difieren en palabras). En el miss, veras <code>sim < 0.83</code> para todas las entradas cacheadas.</p>
 <h2>6. Debugging: las tres fallas clasicas</h2>
 <ol>
-  <li><strong>Hit rate demasiado bajo</strong> — subis el threshold demasiado alto. Bajalo $<code>0.05</code>$ y medi. Si sigue bajo, tu embedding model no esta alineado con tu dominio; un <code>all-mpnet-base-v2</code> o un fine-tune sobre tus queries puede ayudar.</li>
+  <li><strong>Hit rate demasiado bajo</strong> — subis el threshold demasiado alto. Bajalo $0.05$ y medi. Si sigue bajo, tu embedding model no esta alineado con tu dominio; un <code>all-mpnet-base-v2</code> o un fine-tune sobre tus queries puede ayudar.</li>
 </ol>
 <ol>
-  <li><strong>Respuestas incorrectas en hit</strong> — threshold muy bajo o modelo de embedding desalineado. Medi <code>precision@1</code> sobre un set etiquetado de pares (query nueva, respuesta correcta) y move $<code>\tau</code>$ hasta que precision@1 ≥ $<code>0.95</code>$ en tu vertical. Pile con esto: si lo movis sin medir, estas adivinando.</li>
+  <li><strong>Respuestas incorrectas en hit</strong> — threshold muy bajo o modelo de embedding desalineado. Medi <code>precision@1</code> sobre un set etiquetado de pares (query nueva, respuesta correcta) y move $\tau$ hasta que precision@1 ≥ $0.95$ en tu vertical. Pile con esto: si lo movis sin medir, estas adivinando.</li>
 </ol>
 <ol>
   <li><strong>Latencia sin mejora</strong> — el cuello de botella es el embedding, no Redis. Pasa el modelo a GPU o a ONNX cuantizado. <code>optimum</code> de HuggingFace exporta Sentence-BERT a ONNX con una sola linea (<code>optimum-cli export onnx --model sentence-transformers/all-MiniLM-L6-v2</code>), y ONNX Runtime con quantización int8 te da ~3-4x speedup en CPU sin perder precision significativa.</li>
 </ol>
-<p>Una herramienta de diagnostico que siempre sirve: loguea <code>(query, top_similarity, hit, threshold)</code> y renderea eso en un dashboard. Vas a ver clusters de queries que casi-hit pero no llegaron a $<code>\tau</code>$ — esos son tus candidatos obvios para tuning. Si todo te queda en <code>hit=False</code> con similarity entre $<code>0.7</code>$ y $<code>0.8</code>$, tenes un problema de threshold. Si tenes un spread raro (muchas queries cerca de $<code>1.0</code>$ y muchas cerca de $<code>0.2</code>$), el cache esta funcionando — lo que falta es subir el trafico cacheable.</p>
+<p>Una herramienta de diagnostico que siempre sirve: loguea <code>(query, top_similarity, hit, threshold)</code> y renderea eso en un dashboard. Vas a ver clusters de queries que casi-hit pero no llegaron a $\tau$ — esos son tus candidatos obvios para tuning. Si todo te queda en <code>hit=False</code> con similarity entre $0.7$ y $0.8$, tenes un problema de threshold. Si tenes un spread raro (muchas queries cerca de $1.0$ y muchas cerca de $0.2$), el cache esta funcionando — lo que falta es subir el trafico cacheable.</p>
 <h2>7. Optimizaciones que importan</h2>
 <ul>
-  <li><strong>Adaptive threshold.</strong> Mantene dos $<code>\tau</code>$ distintos segun el tipo de consulta. Para respuestas factuales cortas, $<code>\tau = 0.92</code>$. Para respuestas largas o explicativas, $<code>\tau = 0.80</code>$ (mas tolerancia). Lo clasficas con el mismo embedding: distancia al centroide del cluster conocido.</li>
+  <li><strong>Adaptive threshold.</strong> Mantene dos $\tau$ distintos segun el tipo de consulta. Para respuestas factuales cortas, $\tau = 0.92$. Para respuestas largas o explicativas, $\tau = 0.80$ (mas tolerancia). Lo clasficas con el mismo embedding: distancia al centroide del cluster conocido.</li>
 </ul>
 <ul>
   <li><strong>Negativa caching.</strong> Guarda queries que NO queres responder (PII, jailbreak attempts, contenido bloqueado). Si llega algo parecido, devuelve un sentinel sin pasar por el LLM. El mismo mecanismo te sirve para "preguntas frecuentes sobre temas sensibles".</li>
@@ -479,7 +479,7 @@ cache.set(
   <li><strong>Cache stampede protection.</strong> Cuando miles de requests llegan simultaneamente con la misma query y todas hacen miss, todas llaman al LLM. Usa un Redis lock por embedding hash (<code>SET key NX EX 30</code>) para que solo uno llene el cache; los demas esperan o reintentan contra el cache recien poblado.</li>
 </ul>
 <ul>
-  <li><strong>HNSW con cuantizacion.</strong> Si pasas de 100k entries, FAISS con <code>IndexHNSWFlat</code> te da recall ~0.99 con latencia $<code>O(\log n)</code>$. Si necesitas menos memoria, <code>IndexIVFPQ</code> te baja 4x con recall ~0.95.</li>
+  <li><strong>HNSW con cuantizacion.</strong> Si pasas de 100k entries, FAISS con <code>IndexHNSWFlat</code> te da recall ~0.99 con latencia $O(\log n)$. Si necesitas menos memoria, <code>IndexIVFPQ</code> te baja 4x con recall ~0.95.</li>
 </ul>
 <ul>
   <li><strong>TTL por tipo.</strong> FAQs de soporte: 7 dias. Respuestas dinamicas de pricing: 1 hora. Hardcodea esto en <code>metadata</code> al hacer <code>set()</code> y filtra por TTL logico en <code>get()</code> cuando sea necesario invalidar selectivamente.</li>
@@ -492,7 +492,7 @@ cache.set(
 </ul>
 <h2>Conclusion</h2>
 <p>Una semantic cache no es magia, es geometria. Proyectas texto a un espacio donde la distancia aproxima significado, y luego haces nearest-neighbor con cosine similarity. Redis te da persistencia y velocidad; sentence-transformers te da representaciones decentes out-of-the-box. El 80% del valor esta en elegir bien el threshold — eso decide si ahorras dinero o si le devuelves basura al usuario.</p>
-<p>No la uses si tu trafico es creativo-unico. Usala con cabeza si tenes FAQs repetitivos. Medi precision@1 y hit rate siempre — sin metricas no sabes si $<code>\tau = 0.83</code>$ es tu numero magico o si estas regalando respuestas incorrectas.</p>
+<p>No la uses si tu trafico es creativo-unico. Usala con cabeza si tenes FAQs repetitivos. Medi precision@1 y hit rate siempre — sin metricas no sabes si $\tau = 0.83$ es tu numero magico o si estas regalando respuestas incorrectas.</p>
 <p>Recordatorio operativo que ahorra dinero real: en sistemas que ya tienen RAG, esta cache multiplica el ahorro porque evita el costo de retrieval + LLM call en simultaneo. El orden de magnitud de ahorro suele ser 3x a 10x en trafico repetitivo.</p>
 <p>Manana seguimos. Aun quedan 95 dias.</p>
   </article>

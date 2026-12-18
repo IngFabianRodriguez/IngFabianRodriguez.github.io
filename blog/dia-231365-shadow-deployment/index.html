@@ -132,22 +132,22 @@ nav {
 <p>El director observa la sala de ensayos por circuito cerrado. Mide: ¿el suplente tropieza en la misma escena del acto II donde el otro flaquea? ¿sostiene el monólogo del tercer acto sin que se le quiebre la voz? ¿se mueve con los mismos tiempos? Si en dos semanas de ensayos paralelos el suplente pasa los criterios, en la función siguiente se intercambian. Si falla, se descarta sin que nadie del público se entere.</p>
 <p>Shadow Deployment es exactamente eso, pero con tráfico HTTP en vez de actores. El <strong>elenco titular</strong> es tu modelo en producción. El <strong>elenco suplente</strong> es el modelo nuevo. El <strong>escenario paralelo</strong> es el cluster de Kubernetes donde corre la versión candidata. Y el <strong>director</strong> eres tú, observando métricas en Prometheus.</p>
 <h3>1.2 La matematica formal</h3>
-<p>Definamos las cosas sin ambigüedad. En el instante $<code>t</code>$, un request $<code>r_t</code>$ llega al ingress. Istio lo enruta al modelo primario $<code>M_p</code>$ (versión estable) <strong>y</strong> lo duplica, simultáneamente, al modelo sombra $<code>M_s</code>$ (versión candidata). El usuario recibe la respuesta de $<code>M_p</code>$. La respuesta de $<code>M_s</code>$ se captura, se compara, y se archiva.</p>
+<p>Definamos las cosas sin ambigüedad. En el instante $t$, un request $r_t$ llega al ingress. Istio lo enruta al modelo primario $M_p$ (versión estable) <strong>y</strong> lo duplica, simultáneamente, al modelo sombra $M_s$ (versión candidata). El usuario recibe la respuesta de $M_p$. La respuesta de $M_s$ se captura, se compara, y se archiva.</p>
 <p>Formalmente:</p>
 $$r_t \xrightarrow{\text{mirror}} \begin{cases} M_p(r_t) \to \text{response to user} \\ M_s(r_t) \to \text{discarded, logged, compared} \end{cases}$$
-<p>El ratio de mirror es un hiperparámetro $<code>\alpha \in [0, 1]</code>$. En producción típicamente $<code>\alpha = 1.0</code>$ (100% de los requests se duplican), porque queremos máxima señal estadística. Istio implementa $<code>\alpha</code>$ como el campo <code>mirrorPercentage.value</code> del <code>VirtualService</code>.</p>
+<p>El ratio de mirror es un hiperparámetro $\alpha \in [0, 1]$. En producción típicamente $\alpha = 1.0$ (100% de los requests se duplican), porque queremos máxima señal estadística. Istio implementa $\alpha$ como el campo <code>mirrorPercentage.value</code> del <code>VirtualService</code>.</p>
 <p>La métrica central es la <strong>tasa de desacuerdo</strong> entre modelos:</p>
 $$d = \frac{1}{N} \sum_{i=1}^{N} \mathbb{1}\!\left[\hat{y}_i^{(p)} \neq \hat{y}_i^{(s)}\right]$$
-<p>donde $<code>\mathbb{1}[\cdot]</code>$ es la función indicadora (vale 1 si verdadero, 0 si falso), $<code>N</code>$ es el número total de pares comparados, $<code>\hat{y}_i^{(p)}</code>$ es la clase predicha por el modelo primario para el request $<code>i</code>$, y $<code>\hat{y}_i^{(s)}</code>$ la del modelo sombra. Si tu tarea es clasificación multiclase con 1000 clases y $<code>d = 0.02</code>$, el modelo sombra discrepa en el 2% de los casos. Esa es tu cota superior de regresión de accuracy top-1.</p>
+<p>donde $\mathbb{1}[\cdot]$ es la función indicadora (vale 1 si verdadero, 0 si falso), $N$ es el número total de pares comparados, $\hat{y}_i^{(p)}$ es la clase predicha por el modelo primario para el request $i$, y $\hat{y}_i^{(s)}$ la del modelo sombra. Si tu tarea es clasificación multiclase con 1000 clases y $d = 0.02$, el modelo sombra discrepa en el 2% de los casos. Esa es tu cota superior de regresión de accuracy top-1.</p>
 <p>Para distribuciones de probabilidad (no argmax), usamos <strong>KL divergence</strong> entre los softmax de ambos modelos:</p>
 $$D_{KL}\!\left(P^{(p)} \| P^{(s)}\right) = \sum_{c=1}^{C} P^{(p)}(c) \log \frac{P^{(p)}(c)}{P^{(s)}(c)}$$
-<p>donde $<code>P^{(p)}(c)</code>$ es la probabilidad asignada por el primario a la clase $<code>c</code>$, $<code>P^{(s)}(c)</code>$ la del sombra, y $<code>C</code>$ el número de clases. Si $<code>D_{KL} = 0</code>$ los modelos son idénticos. Si diverge, hay drift en las calibraciones aunque argmax coincida.</p>
-<p>Para decidir promoción usamos <strong>two-proportion z-test</strong> one-sided. Bajo hipótesis nula $<code>H_0: d \leq d_0</code>$ (la tasa real de desacuerdo es aceptable):</p>
+<p>donde $P^{(p)}(c)$ es la probabilidad asignada por el primario a la clase $c$, $P^{(s)}(c)$ la del sombra, y $C$ el número de clases. Si $D_{KL} = 0$ los modelos son idénticos. Si diverge, hay drift en las calibraciones aunque argmax coincida.</p>
+<p>Para decidir promoción usamos <strong>two-proportion z-test</strong> one-sided. Bajo hipótesis nula $H_0: d \leq d_0$ (la tasa real de desacuerdo es aceptable):</p>
 $$z = \frac{\hat{d} - d_0}{\sqrt{\dfrac{d_0(1 - d_0)}{N}}}$$
-<p>donde $<code>\hat{d} = d_{\text{observada}}</code>$, $<code>d_0</code>$ es el threshold máximo permitido, y $<code>N</code>$ el tamaño muestral. Promovemos si $<code>p_{\text{value}} = 1 - \Phi(z) > \alpha_{\text{significancia}}</code>$ (típicamente $<code>\alpha_{\text{significancia}} = 0.05</code>$, donde $<code>\Phi(\cdot)</code>$ es la CDF de la normal estándar).</p>
-<p>El tamaño muestral mínimo para detectar una diferencia $<code>\Delta = d_1 - d_0</code>$ con poder $<code>1 - \beta = 0.8</code>$ es:</p>
+<p>donde $\hat{d} = d_{\text{observada}}$, $d_0$ es el threshold máximo permitido, y $N$ el tamaño muestral. Promovemos si $p_{\text{value}} = 1 - \Phi(z) > \alpha_{\text{significancia}}$ (típicamente $\alpha_{\text{significancia}} = 0.05$, donde $\Phi(\cdot)$ es la CDF de la normal estándar).</p>
+<p>El tamaño muestral mínimo para detectar una diferencia $\Delta = d_1 - d_0$ con poder $1 - \beta = 0.8$ es:</p>
 $$N_{\min} = \left(\frac{Z_{\alpha/2}\sqrt{2\bar{p}(1-\bar{p})} + Z_{\beta}\sqrt{p_1(1-p_1) + p_0(1-p_0)}}{\Delta}\right)^2$$
-<p>donde $<code>\bar{p} = (p_0 + p_1)/2</code>$, $<code>Z_{\alpha/2}</code>$ es el cuantil de la normal estándar (1.96 para $<code>\alpha = 0.05</code>$), y $<code>Z_{\beta} = 0.84</code>$ para poder 0.8. Con $<code>d_0 = 0.05</code>$, $<code>\Delta = 0.01</code>$, te da $<code>N_{\min} \approx 15{,}300</code>$ requests. Por eso Shadow corre durante días, no horas.</p>
+<p>donde $\bar{p} = (p_0 + p_1)/2$, $Z_{\alpha/2}$ es el cuantil de la normal estándar (1.96 para $\alpha = 0.05$), y $Z_{\beta} = 0.84$ para poder 0.8. Con $d_0 = 0.05$, $\Delta = 0.01$, te da $N_{\min} \approx 15{,}300$ requests. Por eso Shadow corre durante días, no horas.</p>
 <h2>2. Como Istio resuelve esto por vos</h2>
 <p>Istio implementa shadow a nivel del sidecar Envoy. Cuando declarás <code>mirror</code> en un <code>VirtualService</code>, el sidecar intercepta la request antes de mandarla al upstream, hace una copia binaria exacta de los headers y body, y la inyecta como nueva request al subset sombra con <code>x-request-id</code> distinto y flag <code>x-envoy-internal: true</code>. El response del subset sombra <strong>se ignora completamente</strong> ni bien llega al sidecar; nunca toca el código de aplicación del upstream ni el response que verá el usuario.</p>
 <p>El flujo, paso por paso:</p>
@@ -161,7 +161,7 @@ $$N_{\min} = \left(\frac{Z_{\alpha/2}\sqrt{2\bar{p}(1-\bar{p})} + Z_{\beta}\sqrt
 <p>Lo crítico: el sombra corre con su <strong>propio pool de pods</strong>, su <strong>propio ServiceAccount</strong>, sus <strong>propios recursos</strong>. Si el modelo sombra tiene un memory leak brutal y empieza a OOMKill, <strong>el primario sigue sirviendo sin interrupción</strong>. Esa es la diferencia con canary: en canary el sombra recibe tráfico real de usuarios y un porcentaje falla en producción; en shadow el sombra recibe tráfico paralelo invisible y el costo es tuyo, no del usuario.</p>
 <h2>3. Istio: Uso Directo y Casos de Control Fino</h2>
 <p>El mínimo viable en Istio es un <code>VirtualService</code> con dos subsets vía <code>DestinationRule</code>. El control fino aparece cuando necesitás headers de tracing, filtros de payload, o sampling no uniforme.</p>
-<p>Caso de control fino: si tu modelo es pesado (LLM, vision transformer), no podés permitir $<code>\alpha = 1.0</code>$ en producción porque duplicás costo de GPU. Solución: submuestrear por header.</p>
+<p>Caso de control fino: si tu modelo es pesado (LLM, vision transformer), no podés permitir $\alpha = 1.0$ en producción porque duplicás costo de GPU. Solución: submuestrear por header.</p>
 <pre><code class="language-yaml">apiVersion: networking.istio.io/v1beta1
 kind: VirtualService
 metadata:
@@ -194,7 +194,7 @@ spec:
             host: llm-serving.ml-prod.svc.cluster.local
             subset: v3-stable
           weight: 100</code></pre>
-<p>El truco está en el primer <code>match</code>: solo los requests con header <code>x-shadow-eligible: true</code> se duplican. Tu application code (o un Lua filter en Envoy) decide qué tanto del tráfico marcar como elegible. Si estás en un free tier y querés cuidar GPU, marcás solo el 5% y eso te da $<code>\alpha_{\text{effective}} = 0.05</code>$ sobre el tráfico total.</p>
+<p>El truco está en el primer <code>match</code>: solo los requests con header <code>x-shadow-eligible: true</code> se duplican. Tu application code (o un Lua filter en Envoy) decide qué tanto del tráfico marcar como elegible. Si estás en un free tier y querés cuidar GPU, marcás solo el 5% y eso te da $\alpha_{\text{effective}} = 0.05$ sobre el tráfico total.</p>
 <h2>4. Implementacion Production-Ready: ShadowEval</h2>
 <h3>4.1 Tipos y protocolos</h3>
 <p>Definimos los contratos de datos y los endpoints del sidecar que captura las predicciones sombra.</p>
@@ -583,7 +583,7 @@ def mirror_rag_query(query: str, top_k: int = 5):
 #   Last State:     Terminated
 #   Reason:         OOMKilled
 #   Exit Code:      137</code></pre>
-<p>Causa raiz: el sombra recibe $<code>\alpha \cdot R</code>$ requests adicionales (con $<code>\alpha = 1.0</code>$, $<code>R = 100\%</code>$ del tráfico primario). Si el primario tiene 3 réplicas con <code>requests.memory: 4Gi</code>, el sombra necesita las mismas 3 réplicas <strong>pero dimensionadas para su propio consumo</strong>. No las recicla del primario.</p>
+<p>Causa raiz: el sombra recibe $\alpha \cdot R$ requests adicionales (con $\alpha = 1.0$, $R = 100\%$ del tráfico primario). Si el primario tiene 3 réplicas con <code>requests.memory: 4Gi</code>, el sombra necesita las mismas 3 réplicas <strong>pero dimensionadas para su propio consumo</strong>. No las recicla del primario.</p>
 <p>Soluciones:</p>
 <ol>
   <li><strong>HPA específico para el subset sombra</strong> basado en tráfico paralelo:</li>
@@ -658,8 +658,8 @@ def mirror_rag_query(query: str, top_k: int = 5):
 <p>Mirror 100% no escala para LLMs. La opción es muestrear pero <strong>sin sesgar</strong> la distribución. Si muestreás los últimos N requests, capturás bursts pero perdés usuarios únicos. Si muestreás el primer request de cada sesión, perdés longitudinalidad.</p>
 <p>La forma correcta es <strong>hash determinístico de user_id</strong>:</p>
 $$b(u) = \frac{H(\text{user\_id}) \bmod 10^4}{10^4}, \quad \text{shadow if } b(u) < \alpha$$
-<p>donde $<code>H(\cdot)</code>$ es SHA-256, $<code>b(u)</code>$ es el bucket normalizado en $<code>[0, 1)</code>$, y $<code>\alpha</code>$ es el sampling rate. Esto garantiza: misma persona siempre cae en el mismo bucket, distribución uniforme sobre el espacio de usuarios, $<code>\alpha \cdot |\text{users}|</code>$ siempre cae en shadow.</p>
-<p>Trade-off: si tu base de usuarios tiene colas largas (pocos power users con mucho tráfico), terminás con shadow coverage desigual. La solución es <strong>doble hashing</strong>: $<code>H(\text{user\_id}) \oplus H(\text{tenant\_id})</code>$ para estabilizar entre tenants grandes y chicos.</p>
+<p>donde $H(\cdot)$ es SHA-256, $b(u)$ es el bucket normalizado en $[0, 1)$, y $\alpha$ es el sampling rate. Esto garantiza: misma persona siempre cae en el mismo bucket, distribución uniforme sobre el espacio de usuarios, $\alpha \cdot |\text{users}|$ siempre cae en shadow.</p>
+<p>Trade-off: si tu base de usuarios tiene colas largas (pocos power users con mucho tráfico), terminás con shadow coverage desigual. La solución es <strong>doble hashing</strong>: $H(\text{user\_id}) \oplus H(\text{tenant\_id})$ para estabilizar entre tenants grandes y chicos.</p>
 <h3>7.2 Pre-warm del modelo sombra con trafico sintetico</h3>
 <p>Antes de activar el mirror en producción, corré 10 minutos de tráfico sintético en staging <strong>idéntico</strong> al de producción (replay de logs). Esto evita el cold start del primer request real, que en modelos grandes puede ser 5-10x la latencia steady-state.</p>
 <p>Trade-off: si tu modelo no es determinista en el cold path (compilaciones lazy, kernels CUDA first-call), el warm-up te da métricas falsas positivas. Solución: descartá las primeras 1000 muestras sombra vía flag <code>x-shadow-warmup: skip</code> que el application code respeta.</p>
@@ -668,16 +668,16 @@ $$b(u) = \frac{H(\text{user\_id}) \bmod 10^4}{10^4}, \quad \text{shadow if } b(u
 <p>Resumen bullets para que te quede claro:</p>
 <ul>
   <li><strong>Istio VirtualService + DestinationRule</strong> te da el mirror nativo sin tocar código de aplicación. Configurar <code>mirrorPercentage</code>, subsets, y <code>timeout</code> agresivo.</li>
-  <li><strong>La métrica de promoción es two-proportion z-test sobre <code>disagreement_rate</code></strong>, no "se siente bien en Grafana". Necesitás $<code>N \geq 15k</code>$ muestras para $<code>\Delta = 0.01</code>$.</li>
+  <li><strong>La métrica de promoción es two-proportion z-test sobre <code>disagreement_rate</code></strong>, no "se siente bien en Grafana". Necesitás $N \geq 15k$ muestras para $\Delta = 0.01$.</li>
   <li><strong>El sombra no comparte recursos con el primario</strong>. Si el sombra OOMKilla, el primario sigue sirviendo. Por eso es seguro.</li>
   <li><strong>Sampling hash determinístico</strong> te permite escalar shadow a LLMs sin duplicar 100% de costo de GPU.</li>
   <li><strong>Dimensioná el sombra para su propio tráfico</strong>, no heredes los límites del primario. Si el primario tiene 3 réplicas con 4Gi, el sombra necesita otras 3 con su propio dimensionamiento.</li>
 </ul>
 <p>Mini-checklist antes de promover un modelo shadow a primario:</p>
 <ul>
-  <li>[ ] $<code>N \geq 15{,}000</code>$ muestras en ventana de 24h</li>
-  <li>[ ] $<code>d \leq d_0</code>$ con $<code>p_{\text{value}} > 0.05</code>$</li>
-  <li>[ ] $<code>\bar{D}_{KL} \leq 0.08</code>$ nats</li>
+  <li>[ ] $N \geq 15{,}000$ muestras en ventana de 24h</li>
+  <li>[ ] $d \leq d_0$ con $p_{\text{value}} > 0.05$</li>
+  <li>[ ] $\bar{D}_{KL} \leq 0.08$ nats</li>
   <li>[ ] Regresión de latencia P99 < 20%</li>
   <li>[ ] Sin OOMKills en pods sombra en últimas 24h</li>
   <li>[ ] Sin errores 5xx en sombra > 0.1%</li>

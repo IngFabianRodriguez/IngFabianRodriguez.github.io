@@ -124,17 +124,17 @@ nav {
   <article class="article-body">
 <h2>Introduccion: cuando un solo radar no alcanza</h2>
 <p>Si alguna vez viste una torre de control aereo real, sabes que los controladores no confian en un solo sistema para saber donde esta cada avion. Tienen el radar primario, el famoso "skin paint", que rebota la senal en el fuselaje y devuelve posicion cruda sin cooperacion de la aeronave. Y tienen el radar secundario, que interroga al transponder de a bordo y obtiene identificacion, altitud y velocidad. Ninguno de los dos miente por si mismo, pero cada uno tiene puntos ciegos: el primario falla con lluvia intensa o con ecos de terreno, el secundario se cae cuando el transponder se dana o cuando el piloto lo apaga.</p>
-<p>Que hace el controlador? No promedia los dos radares como si fueran el mismo instrumento. No le pone pesos tipo $<code>0.7</code>$ y $<code>0.3</code>$ a las lecturas. Lo que hace es <strong>mirar las dos listas de trazas ordenadas por sospechoso, anotar en que posicion aparece cada avion en cada lista, y construir una lista unificada</strong> donde los aviones que aparecen arriba en los dos radares suben, y los que solo aparecen en uno bajan. Eso, exactamente eso, es Reciprocal Rank Fusion, y es probablemente la tecnica de fusion de retrieval mas usada en produccion hoy en dia.</p>
+<p>Que hace el controlador? No promedia los dos radares como si fueran el mismo instrumento. No le pone pesos tipo $0.7$ y $0.3$ a las lecturas. Lo que hace es <strong>mirar las dos listas de trazas ordenadas por sospechoso, anotar en que posicion aparece cada avion en cada lista, y construir una lista unificada</strong> donde los aviones que aparecen arriba en los dos radares suben, y los que solo aparecen en uno bajan. Eso, exactamente eso, es Reciprocal Rank Fusion, y es probablemente la tecnica de fusion de retrieval mas usada en produccion hoy en dia.</p>
 <p>RRF aparece en Elasticsearch desde la version 8.8, en OpenSearch, en Pinecone (con <code>rerank</code> sobre <code>sparse_dense</code>), en Weaviate con <code>HybridSearch</code>, en Qdrant con <code>HybridSearch</code> y en los SDK de LangChain, LlamaIndex y Haystack. La razon es simple: convierte el problema de "como sumo scores incompatibles?" en un problema mucho mas facil, "¿como combino rangos?". Y los rangos, por definicion, ya estan normalizados.</p>
-<p>En este articulo vamos a bajar a tierra la matematica, vamos a ver por que $<code>k=60</code>$ es el default y no un numero magico de un paper viejo, vamos a escribir un motor de fusion production-ready y vamos a discutir cuando RRF es la respuesta correcta y cuando te conviene un reranker real tipo Cohere Rerank 3 o un cross-encoder local tipo <code>bge-reranker-v2-m3</code>.</p>
+<p>En este articulo vamos a bajar a tierra la matematica, vamos a ver por que $k=60$ es el default y no un numero magico de un paper viejo, vamos a escribir un motor de fusion production-ready y vamos a discutir cuando RRF es la respuesta correcta y cuando te conviene un reranker real tipo Cohere Rerank 3 o un cross-encoder local tipo <code>bge-reranker-v2-m3</code>.</p>
 <h2>1. Que es Reciprocal Rank Fusion</h2>
 <h3>1.1 La analogia cotidiana</h3>
 <p>Imaginate la torre de control del aeropuerto El Dorado en Bogota una noche de tormenta. El radar primario esta devolviendo trazas con mucho clutter: blobs que podrian ser avion o podrian ser precipitacion. El radar secundario esta devolviendo un 70% de la flota porque varios transponders se cayeron con la descarga atmosferica.</p>
 <p>El controlador no tiene una "medida comun" para comparar las dos fuentes. La lectura del radar primario es potencia de retorno en dBm, la del secundario es identificador Mode-S. <strong>No se pueden sumar ni promediar</strong>. Pero las dos fuentes producen listas ordenadas: "estos son los 10 blancos mas probables ordenados por retorno de radar" y "estos son los 10 blancos mas probables ordenados por identificacion valida".</p>
 <p>RRF es la regla que usa el controlador para cruzar las dos listas. Por cada avion candidato, mira su posicion (rango) en cada lista, y le asigna un puntaje:</p>
 <ul>
-  <li>Si aparece en el puesto 1 de la lista A, suma $<code>1 / (k + 1)</code>$.</li>
-  <li>Si aparece en el puesto 5 de la lista B, suma $<code>1 / (k + 5)</code>$.</li>
+  <li>Si aparece en el puesto 1 de la lista A, suma $1 / (k + 1)$.</li>
+  <li>Si aparece en el puesto 5 de la lista B, suma $1 / (k + 5)$.</li>
   <li>Suma los aportes de todas las listas.</li>
 </ul>
 <p>Los candidatos que aparecen alto en <strong>varias</strong> listas acumulan mucho puntaje. Los que solo aparecen alto en una, menos. Los que aparecen bajos o no aparecen, casi nada. El resultado es una lista unificada reordenada por puntaje acumulado. Sin promediar dBm con identificadores. Sin asumir distribuciones comparables. Solo rangos. <strong>De una</strong>, sin pedirte que calibres nada previamente.</p>
@@ -143,14 +143,14 @@ nav {
 $$\text{RRF}(d) = \sum_{r=1}^{R} \frac{1}{k + \text{rank}_r(d)}$$
 <p>donde:</p>
 <ul>
-  <li>$<code>\text{rank}_r(d)</code>$ es la posicion 1-indexed de $d$ en la lista $L_r$. Si $d$ no aparece en $L_r$, el termino correspondiente se omite (o se trata como $R$ si se quiere incluir un piso).</li>
-  <li>$<code>k</code>$ es una constante de suavizado que controla cuanto penaliza los rangos bajos. El valor canonico es $<code>k = 60</code>$, propuesto por Cormack, Clarke y Buettcher en "Reciprocal Rank Fusion outperforms Condorcet and individual Rank Learning Methods" (SIGIR 2009).</li>
+  <li>$\text{rank}_r(d)$ es la posicion 1-indexed de $d$ en la lista $L_r$. Si $d$ no aparece en $L_r$, el termino correspondiente se omite (o se trata como $R$ si se quiere incluir un piso).</li>
+  <li>$k$ es una constante de suavizado que controla cuanto penaliza los rangos bajos. El valor canonico es $k = 60$, propuesto por Cormack, Clarke y Buettcher en "Reciprocal Rank Fusion outperforms Condorcet and individual Rank Learning Methods" (SIGIR 2009).</li>
 </ul>
-<p>La formula es contraintuitiva al principio porque parece que da mas peso a los rangos bajos, pero es al reves: cuando $<code>k=60</code>$ y el rango es 1, el aporte es $<code>1/61 \approx 0.0164</code>$. Cuando el rango es 10, el aporte es $<code>1/70 \approx 0.0143</code>$. La diferencia es pequena, lo cual hace que RRF sea robusto a pequenas variaciones de ranking. Si usaras $<code>k=0</code>$, la diferencia entre rango 1 y rango 10 seria $<code>1/1</code>$ vs $<code>1/10</code>$, una caida del 90% que haria la fusion inestable.</p>
-<p><strong>Por que suma y no promedio?</strong> Porque suma preserva la senal de fuentes multiples. Si un documento aparece en el top 5 de <strong>tres</strong> listas, su puntaje es aproximadamente $<code>3 \times 1/65</code>$, mientras que un documento top-1 de una sola lista y ausente en las demas obtiene $<code>1/61</code>$. El documento consistente gana. Esto implementa el principio de "evidencia multiple es mas fuerte que evidencia unica", que es exactamente lo que queres en retrieval.</p>
+<p>La formula es contraintuitiva al principio porque parece que da mas peso a los rangos bajos, pero es al reves: cuando $k=60$ y el rango es 1, el aporte es $1/61 \approx 0.0164$. Cuando el rango es 10, el aporte es $1/70 \approx 0.0143$. La diferencia es pequena, lo cual hace que RRF sea robusto a pequenas variaciones de ranking. Si usaras $k=0$, la diferencia entre rango 1 y rango 10 seria $1/1$ vs $1/10$, una caida del 90% que haria la fusion inestable.</p>
+<p><strong>Por que suma y no promedio?</strong> Porque suma preserva la senal de fuentes multiples. Si un documento aparece en el top 5 de <strong>tres</strong> listas, su puntaje es aproximadamente $3 \times 1/65$, mientras que un documento top-1 de una sola lista y ausente en las demas obtiene $1/61$. El documento consistente gana. Esto implementa el principio de "evidencia multiple es mas fuerte que evidencia unica", que es exactamente lo que queres en retrieval.</p>
 <p><strong>Version con pesos por fuente</strong> (Weighted RRF):</p>
 $$\text{wRRF}(d) = \sum_{r=1}^{R} w_r \cdot \frac{1}{k + \text{rank}_r(d)}$$
-<p>donde $\sum w_r = 1$ si queres que el output sea comparable entre queries, aunque esto no es estrictamente necesario. Los pesos $w_r$ dejan introducir preferencia por fuente (por ejemplo, $<code>w_{dense} = 1.5 \cdot w_{sparse}</code>$ si confias mas en el embedding para tu dominio).</p>
+<p>donde $\sum w_r = 1$ si queres que el output sea comparable entre queries, aunque esto no es estrictamente necesario. Los pesos $w_r$ dejan introducir preferencia por fuente (por ejemplo, $w_{dense} = 1.5 \cdot w_{sparse}$ si confias mas en el embedding para tu dominio).</p>
 <h2>2. Mecanismo interno y flujo</h2>
 <p>El flujo de un sistema hibrido con RRF es estricto y secuencial:</p>
 <pre><code class="language-text">                          +--------------+
@@ -215,25 +215,25 @@ $$\text{wRRF}(d) = \sum_{r=1}^{R} w_r \cdot \frac{1}{k + \text{rank}_r(d)}$$
   <td>Linear combination</td>
   <td>Si (min-max, z-score)</td>
   <td>Si (la distribucion lo determina)</td>
-  <td>$<code>O(R \cdot N)</code>$</td>
+  <td>$O(R \cdot N)$</td>
 </tr>
 <tr>
   <td>RRF</td>
   <td>No (solo rangos)</td>
   <td>Si (k lo controla)</td>
-  <td>$<code>O(R \cdot N \cdot \log N)</code>$ por la deduplicacion</td>
+  <td>$O(R \cdot N \cdot \log N)$ por la deduplicacion</td>
 </tr>
 <tr>
   <td>Condorcet</td>
   <td>No</td>
   <td>No</td>
-  <td>$<code>O(R \cdot N^2)</code>$</td>
+  <td>$O(R \cdot N^2)$</td>
 </tr>
 <tr>
   <td>CombMNZ</td>
   <td>Si</td>
   <td>Si (MNZ = number of non-zero)</td>
-  <td>$<code>O(R \cdot N)</code>$</td>
+  <td>$O(R \cdot N)$</td>
 </tr>
 </tbody>
 </table>
@@ -425,7 +425,7 @@ ensemble = EnsembleRetriever(
 )
 
 results = ensemble.invoke("como configurar Reciprocal Rank Fusion en Pinecone")</code></pre>
-<p><code>EnsembleRetriever</code> de LangChain envuelve RRFFusion exactamente con la formula que vimos. El parametro <code>c</code> es el suavizado $<code>k</code>$.</p>
+<p><code>EnsembleRetriever</code> de LangChain envuelve RRFFusion exactamente con la formula que vimos. El parametro <code>c</code> es el suavizado $k$.</p>
 <h3>Ejemplo 3: Weighted RRF para ajustar dominio</h3>
 <pre><code class="language-python">weights = normalize_weights({"bm25": 1.0, "dense": 2.0})
 weighted_lists = [
@@ -440,11 +440,11 @@ fused = RRFFusion(k=60).fuse(weighted_lists, top_n=10)</code></pre>
 <p>Si tu dominio es codigo o nombres propios exactos, subi <code>bm25</code>. Si es lenguaje natural con reformulaciones, subi <code>dense</code>. Mide con NDCG@10 sobre un gold set antes de tocar los pesos en produccion, no a ojo.</p>
 <h2>6. Debugging: las tres fallas clasicas</h2>
 <p><strong>Falla 1: k muy bajo produce rankings erraticos</strong></p>
-<p>Sintoma: dos queries casi identicas devuelven ordenes muy distintos. Causa: con $<code>k=0</code>$, la diferencia entre rango 1 ($<code>1/1 = 1.0</code>$) y rango 5 ($<code>1/5 = 0.2</code>$) es 5x, lo que hace que micro-cambios en los retrievers exploten en el orden final. <strong>Solucion</strong>: volve a $<code>k=60</code>$. Si queres mas sensibilidad, bajalo a $<code>k=30</code>$. Nunca abajo de $<code>k=10</code>$ salvo que estes haciendo research.</p>
+<p>Sintoma: dos queries casi identicas devuelven ordenes muy distintos. Causa: con $k=0$, la diferencia entre rango 1 ($1/1 = 1.0$) y rango 5 ($1/5 = 0.2$) es 5x, lo que hace que micro-cambios en los retrievers exploten en el orden final. <strong>Solucion</strong>: volve a $k=60$. Si queres mas sensibilidad, bajalo a $k=30$. Nunca abajo de $k=10$ salvo que estes haciendo research.</p>
 <p><strong>Falla 2: top-K insuficiente en alguna fuente</strong></p>
 <p>Sintoma: el gold document no aparece en el top-N final aunque sabes que existe en el corpus. Causa: si tu BM25 devuelve top-10 y tu dense top-10, el documento relevante puede estar en el puesto 11 de ambas y RRF nunca lo ve. <strong>Solucion</strong>: pedi top-50 o top-100 a cada fuente y deja que RRF haga el recorte. La deduplicacion es barata.</p>
 <p><strong>Falla 3: scores no monotonos con documentos faltantes</strong></p>
-<p>Sintoma: cuando un documento aparece en una sola fuente con rank=1, su puntaje RRF es $<code>1/(k+1)</code>$. Cuando aparece en dos fuentes con rank=10, su puntaje es $<code>2/(k+10)</code>$. Si $<code>k=60</code>$, el primero da $<code>1/61 \approx 0.0164</code>$ y el segundo $<code>2/70 \approx 0.0286</code>$, lo cual es correcto: el consistente gana. Pero si $<code>k=0</code>$, el primero da $<code>1/1 = 1</code>$ y el segundo $<code>2/10 = 0.2</code>$: el documento "relevante en una fuente" aplasta al "relevante en dos". <strong>Solucion</strong>: monitorea la proporcion de documentos que aparecen en multiples fuentes vs los que aparecen solo en una. Si la proporcion cae bajo 30% en el top-N final, algo anda mal.</p>
+<p>Sintoma: cuando un documento aparece en una sola fuente con rank=1, su puntaje RRF es $1/(k+1)$. Cuando aparece en dos fuentes con rank=10, su puntaje es $2/(k+10)$. Si $k=60$, el primero da $1/61 \approx 0.0164$ y el segundo $2/70 \approx 0.0286$, lo cual es correcto: el consistente gana. Pero si $k=0$, el primero da $1/1 = 1$ y el segundo $2/10 = 0.2$: el documento "relevante en una fuente" aplasta al "relevante en dos". <strong>Solucion</strong>: monitorea la proporcion de documentos que aparecen en multiples fuentes vs los que aparecen solo en una. Si la proporcion cae bajo 30% en el top-N final, algo anda mal.</p>
 <h2>7. Optimizaciones reales</h2>
 <p><strong>1. Top-K adaptativo por fuente</strong>. Si BM25 es tu punto fuerte (codigo, SKUs), pedile top-100. Si dense es ruidoso, pedile top-30. No simetrico. <strong>Al toque</strong> esto te baja latencia sin perder recall.</p>
 <p><strong>2. Pre-filtrado con metadata</strong>. Si tu store soporta filtros pre-query (Elasticsearch filter context, Pinecone metadata filter, Qdrant payload filter), aplicalos antes de la busqueda. Recuperar 10k docs y despues filtrar a 100 es tirar CPU.</p>
@@ -455,7 +455,7 @@ fused = RRFFusion(k=60).fuse(weighted_lists, top_n=10)</code></pre>
 <h2>Conclusion</h2>
 <p>RRF no es magia ni un paper mas de information retrieval: es una decision de ingenieria. Cuando los scores de tus retrievers son incompatibles, cuando necesitas robustez ante cambios menores de ranking, y cuando tu presupuesto de latencia no admite un reranker caro como segunda etapa, RRF te da una fusion que funciona <strong>sin pedirte que normalices distribuciones que no conoces</strong>.</p>
 <p>No te va a ganar un benchmark de NDCG contra un cross-encoder bien afinado. No te va a salvar si tus retrievers son malos. Lo que te garantiza es una propiedad muy concreta: <strong>dado un conjunto de listas ranqueadas, el orden fusionado respeta la consistencia entre fuentes</strong>. Y eso, en produccion, vale mas que cualquier promesa de marketing sobre "AI-powered hybrid search".</p>
-<p>Probalo en tu corpus. Mide NDCG@10 y MRR con un gold set de al menos 200 queries anotadas. Ajusta $<code>k</code>$ entre 30 y 90 barriendo. Recien despues de eso considera agregar un reranker de segunda etapa. Y si te toca defender la eleccion en un review tecnico, la formula $<code>\sum 1/(k + \text{rank}_r)</code>$ es tu mejor aliada: corta el hype de un plumazo.</p>
+<p>Probalo en tu corpus. Mide NDCG@10 y MRR con un gold set de al menos 200 queries anotadas. Ajusta $k$ entre 30 y 90 barriendo. Recien despues de eso considera agregar un reranker de segunda etapa. Y si te toca defender la eleccion en un review tecnico, la formula $\sum 1/(k + \text{rank}_r)$ es tu mejor aliada: corta el hype de un plumazo.</p>
 <p>Pilas con esto: el proximo paso natural es mirar <strong>Rank-Biased Overlap (RBO)</strong> para medir cuan estables son los rankings de cada retriever individual antes de fusionarlos. Si tus dos fuentes estan de acuerdo en el 80% del top-K, RRF te va a dar poco margen. Si estan de acuerdo solo en el 30%, RRF te va a dar mucho. Mide primero, fusiona despues.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
