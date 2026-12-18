@@ -120,9 +120,9 @@ nav {
   <article class="article-body">
 <h2>Cuando el Algoritmo Decide, ¿Quién es Responsable?</h2>
 
-<p>En un tribunal de Rotterdam, un sistema de IA recomendaba sentencias. En un hospital de Boston, otro decidía qué pacientes recibían cuidados intensivos. En una ciudad de China, el sistema de crédito social determinaba quién podía viajar. En los tres casos, cuando las cosas salieron mal, nadie sabía exactamente quién era responsable: ¿el desarrollador del algoritmo, la empresa que lo compró, el gobierno que lo implementó?</p>
+<p>Imagina tres escenarios (ilustrativos, no son casos documentados). En un tribunal de Rotterdam, un sistema de IA recomendaba sentencias. En un hospital de Boston, otro decidía qué pacientes recibían cuidados intensivos. En una ciudad de China, el sistema de crédito social determinaba quién podía viajar. En los tres casos, cuando las cosas salieron mal, nadie sabía exactamente quién era responsable: ¿el desarrollador del algoritmo, la empresa que lo compró, el gobierno que lo implementó?</p>
 
-<p>La ética en IA no es un tema académico. Es el problema más práctico que tenemos. Y el 85% de las empresas que deployan IA lo ignoran hasta que algo sale mal públicamente.</p>
+<p>La ética en IA no es un tema académico. Es el problema más práctico que tenemos. Y la mayoría de las empresas que deployan IA lo ignoran hasta que algo sale mal públicamente.</p>
 
 <h2>Los 5 Dilemas Éticos Fundamentales</h2>
 
@@ -224,17 +224,16 @@ class BiasDetector:
         y_pred: np.ndarray,
         sensitive_attr: pd.Series
     ) -> float:
-        """Calibración por grupo: P(Y=1 | pred=1, grupo) ≈ P(Y=1 | grupo)."""
-        scores = []
+        """Calibración por grupo: P(Y=1 | pred=1, grupo) debe ser parecida entre grupos."""
+        ppv_by_group = []
         for group in sensitive_attr.unique():
-            mask = sensitive_attr == group
-            if sum(mask) > 0:
-                pred_pos_rate = y_pred[mask].mean()
-                true_pos_rate = y_true[mask].mean()
-                if pred_pos_rate > 0:
-                    calibration = min(true_pos_rate / pred_pos_rate, 2.0)  # Cap at 2
-                    scores.append(abs(1 - calibration))
-        return 1 - np.mean(scores) if scores else 1.0
+            mask = (sensitive_attr == group).to_numpy()
+            predicted_positive = mask & (y_pred == 1)
+            if predicted_positive.sum() > 0:
+                ppv_by_group.append(y_true[predicted_positive].mean())
+        if len(ppv_by_group) < 2:
+            return 1.0
+        return 1 - (max(ppv_by_group) - min(ppv_by_group))
 
 # Ejemplo de uso
 detector = BiasDetector(protected_attributes=['gender', 'race', 'age'])
@@ -262,14 +261,16 @@ for attr, m in metrics.items():
 
 <h3>2. Transparencia y Explicabilidad</h3>
 
-<p>El 70% de los modelos en producción son black boxes. Nadie sabe exactamente por qué el modelo rechazó tu préstamo, aprobó tu cirugía, o flagged tu transacción como fraudulenta. Y en muchos casos, ni siquiera el desarrollador puede explicarlo.</p>
+<p>Buena parte de los modelos en producción son black boxes. Nadie sabe exactamente por qué el modelo rechazó tu préstamo, aprobó tu cirugía, o flagged tu transacción como fraudulenta. Y en muchos casos, ni siquiera el desarrollador puede explicarlo.</p>
 
-<p>Regulation como el GDPR exigen "explicable AI" para decisiones automatizadas que afectan individuos. Pero hacer un modelo interpretable sin sacrificar performance es difícil.</p>
+<p>Regulaciones como el GDPR (art. 22 y 15) dan derecho a pedir intervención humana y a recibir información significativa sobre la lógica de las decisiones automatizadas que afectan individuos. Pero hacer un modelo interpretable sin sacrificar performance es difícil.</p>
 
 <pre><code class="language-python">"""
 Explicabilidad de modelos con SHAP
 Framework para entender predicciones.
 """
+
+from typing import Dict, List
 
 import shap
 import numpy as np
@@ -314,7 +315,9 @@ class ModelExplainer:
         
         # Para clasificación, usar clase positiva
         if isinstance(shap_vals, list):
-            shap_vals = shap_vals[1]  # Clase positiva
+            shap_vals = shap_vals[1]  # Clase positiva (shap < 0.45)
+        elif getattr(shap_vals, 'ndim', 2) == 3:
+            shap_vals = shap_vals[:, :, 1]  # shap >= 0.45: (muestras, features, clases)
         
         feature_importance = [
             {
@@ -358,13 +361,13 @@ for item in explanation:
 
 <h3>3. Privacidad y Consentimiento</h3>
 
-<p>Los modelos de ML memorizan datos de entrenamiento. En algunos casos, pueden regurgitar datos específicos si les preguntas de la forma correcta. Esto viola expectativas razonable de privacidad.</p>
+<p>Los modelos de ML memorizan datos de entrenamiento. En algunos casos, pueden regurgitar datos específicos si les preguntas de la forma correcta. Esto viola expectativas razonables de privacidad.</p>
 
 <p>Reglamentos como GDPR, CCPA, y Ley de Habeas Data en Colombia establecen que:</p>
 
 <ul>
 <li>Los individuos tienen derecho a saber qué datos se usan sobre ellos</li>
-<li>Tienen derecho a corregir datos inaccurate</li>
+<li>Tienen derecho a corregir datos inexactos</li>
 <li>Tienen derecho a borrar sus datos ("right to be forgotten")</li>
 <li>El consentimiento debe ser informado y revocable</li>
 </ul>
@@ -409,20 +412,28 @@ class PrivacyPreservingML:
         epochs: int = 100
     ) -> np.ndarray:
         """
-        Entrena modelo lineal con gradient descent differentially private.
+        Entrena modelo lineal con gradient descent differentially private
+        (didáctico: clipping por ejemplo + ruido Laplace, con el epsilon
+        repartido entre las épocas por composición básica; en producción
+        usa DP-SGD con Opacus o TF Privacy).
         """
         n_features = X.shape[1]
         weights = np.zeros(n_features)
-        sensitivity = 2 * learning_rate / len(X)  # Bound on gradient
+        clip = 1.0  # norma máxima del gradiente de cada ejemplo
+        sensitivity = 2 * clip / len(X)  # cota del gradiente promedio
+        epsilon_step = epsilon / epochs  # composición básica
         
         for epoch in range(epochs):
-            # Gradient sin ruido
+            # Gradiente por ejemplo, recortado a norma <= clip
             predictions = X @ weights
             errors = predictions - y
-            gradient = X.T @ errors / len(X)
+            per_example = X * errors[:, None]
+            norms = np.linalg.norm(per_example, axis=1, keepdims=True)
+            per_example = per_example / np.maximum(1.0, norms / clip)
+            gradient = per_example.mean(axis=0)
             
             # Añadir ruido Laplace
-            noise = PrivacyPreservingML.add_laplace_noise(sensitivity, epsilon, n_features)
+            noise = PrivacyPreservingML.add_laplace_noise(sensitivity, epsilon_step, n_features)
             noisy_gradient = gradient + noise
             
             # Update
@@ -438,11 +449,12 @@ class PrivacyPreservingML:
         delta: float
     ) -> PrivacyBudget:
         """
-        Computa el presupuesto de privacidad usado.
-        Usa composition theorem para DP.
+        Devuelve el presupuesto de privacidad declarado (ilustrativo).
+        La contabilidad real de epochs y sample_rate (moments accountant / RDP)
+        la calculan Opacus o TF Privacy; aquí no se calcula.
         """
-        # Subsampled Gaussian mechanism
-        sigma = np.sqrt(2 * np.log(1.25 / delta)) / (epsilon * sample_rate)
+        # Sigma del mecanismo gaussiano clásico por paso (sensibilidad 1)
+        sigma = np.sqrt(2 * np.log(1.25 / delta)) / epsilon
         
         return PrivacyBudget(epsilon=epsilon, delta=delta)
 
@@ -466,7 +478,7 @@ print(f"Presupuesto de privacidad: {budget}")</code></pre>
 
 <p>Cuando un coche autónomo mata a alguien, ¿quién es responsable? ¿El fabricante del carro? ¿El desarrollador del software? ¿El dueño del carro? ¿El gobierno que aprobó el vehículo?</p>
 
-<p>No existe todavía un marco legal claro en ningún país. Pero frameworks como la EU AI Act están intentando definir quién responde por qué.</p>
+<p>En la mayoría de los países no existe todavía un marco legal claro para esto. Pero frameworks como la EU AI Act están intentando definir quién responde por qué.</p>
 
 <ul>
 <li><strong>High-risk AI systems:</strong> Requieren evaluación de conformidad, registro, documentación, y monitoreo continuo</li>
@@ -476,14 +488,14 @@ print(f"Presupuesto de privacidad: {budget}")</code></pre>
 
 <h3>5. Impacto en el Empleo y Desigualdad</h3>
 
-<p>El 60% de las occupations actuales tendrán algún componente automatizado en los próximos 10 años. No significa que desaparecerán, pero cambiarán.</p>
+<p>Según McKinsey (2017), cerca del 60% de las ocupaciones tienen al menos el 30% de sus actividades automatizables con tecnología ya existente. No significa que desaparecerán, pero cambiarán.</p>
 
 <p>El riesgo: la automatización beneficia desproporcionadamente a quienes poseen capital (dueños de empresas, stockholders) sobre quienes viven de su trabajo. Sin intervención, la desigualdad aumenta.</p>
 
 <h2>Frameworks Éticos para IA Responsable</h2>
 
 <ul>
-<li><strong>IEEE Ethically Aligned Design:</strong> Principios éticos para sistemas autônomos e inteligentes</li>
+<li><strong>IEEE Ethically Aligned Design:</strong> Principios éticos para sistemas autónomos e inteligentes</li>
 <li><strong>OECD AI Principles:</strong> Principios intergovernmental para IA trustworthy</li>
 <li><strong>EU AI Act:</strong> Regulación comprehensiva de IA en Europa</li>
 <li><strong>NIST AI Risk Management Framework:</strong> Framework del gobierno de US para gestionar riesgos de IA</li>
@@ -491,12 +503,12 @@ print(f"Presupuesto de privacidad: {budget}")</code></pre>
 
 <h2>Cómo Implementar Ética en Tu Proyecto</h2>
 
-<p>No es opcional. regulatorias como GDPR y EU AI Act lo exigen. Y más importante, es lo correcto.</p>
+<p>No es opcional. Regulaciones como GDPR y EU AI Act lo exigen. Y más importante, es lo correcto.</p>
 
 <ol>
 <li><strong>Data audit:</strong> Revisa tus datos por sesgos antes de entrenar</li>
 <li><strong>Fairness testing:</strong> Evalúa performance por grupo demográfico</li>
-<li><strong>Explainability:</strong> Usa SHAP, LIME, o modelos intrínsecamente interpretables cuando sea possible</li>
+<li><strong>Explainability:</strong> Usa SHAP, LIME, o modelos intrínsecamente interpretables cuando sea posible</li>
 <li><strong>Documentation:</strong> Mantén model cards con limitaciones y casos de uso intended</li>
 <li><strong>Human oversight:</strong> Diseña flujos donde humanos pueden override decisiones</li>
 <li><strong>Privacy by design:</strong> Usa differential privacy, federated learning, o data minimization</li>
@@ -517,7 +529,7 @@ print(f"Presupuesto de privacidad: {budget}")</code></pre>
 
 <hr>
 
-<p><em>En Rotterdam, el tribunal ahora tiene un equipo de 5 personas dedicadas exclusivamente a auditar las decisiones algorítmicas. En Boston, cada recomendación del sistema de triaje pasa por un médico que puede override. En China, el debate sobre el crédito social escala al nivel más alto del gobierno. El 15% que toma ethics en serio. Listo para el día 303.</em></p>
+<p><em>Volviendo a los escenarios ilustrativos del inicio: en Rotterdam, el tribunal ahora tiene un equipo de 5 personas dedicadas exclusivamente a auditar las decisiones algorítmicas. En Boston, cada recomendación del sistema de triaje pasa por un médico que puede override. En China, el debate sobre el crédito social escala al nivel más alto del gobierno. El 15% que toma ethics en serio. Listo para el día 303.</em></p>
   </article>
 
   <script>

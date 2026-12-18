@@ -119,12 +119,12 @@ nav {
 
   <article class="article-body">
     <h2>Intro — Fine-tuning Accesible</h2>
-    <p>Qué tal, parce. Día 313. Hoy vamos a hablar de QLoRA, que es como hacer fine-tuning de un modelo grande pero sin necesitar una GPU del tamaño de una nevera. QLoRA = Quantized Low-Rank Adaptation, y es la técnica que permitió que personas como usted y como yo podamos afinar modelos de 7B, 13B, incluso 70B parámetros en una sola GPU de 24GB.</p>
+    <p>Qué tal, parce. Día 313. Hoy vamos a hablar de QLoRA, que es como hacer fine-tuning de un modelo grande pero sin necesitar una GPU del tamaño de una nevera. QLoRA = Quantized Low-Rank Adaptation, y es la técnica que permitió que personas como usted y como yo podamos afinar modelos de 7B, 13B y hasta 33B parámetros en una sola GPU de 24GB (y de 65B-70B en una de 48GB).</p>
 
     <p>El problema con fine-tuning normal es que requiere actualizar TODOS los parámetros del modelo. Si su modelo tiene 7 mil millones de parámetros, está actualizando 7B números. QLoRA reduce dramáticamente ese costo.</p>
 
     <h2>La Magia de QLoRA</h2>
-    <p>QLoRA combina tres tricks en uno:</p>
+    <p>QLoRA combina cuatro tricks en uno:</p>
     <ul>
       <li><strong>Quantization</strong>: Reducir la precisión de los pesos de 16-bit a 4-bit</li>
       <li><strong>Low-Rank Adaptation</strong>: Solo entrenar adapters pequeños, no el modelo completo</li>
@@ -133,35 +133,43 @@ nav {
     </ul>
 
     <p>La fórmula clave:</p>
-    <p>$$h = W_0 x + \Delta W x = W_0 x + BAx$$</p>
-    <p>donde $W_0$ está congelado y solo $A$ y $B$ se entrenan. Esto reduce parámetros de $\Delta W \in \mathbb{R}^{d \times k}$ a solo $A \in \mathbb{R}^{r \times k}$ y $B \in \mathbb{R}^{d \times r}$ donde $r \ll \min(d, k)$.</p>
+    <p>$$h = W_0 x + \Delta W x = W_0 x + \frac{\alpha}{r} BAx$$</p>
+    <p>donde $W_0$ está congelado y solo $A$ y $B$ se entrenan. Esto reduce parámetros de $\Delta W \in \mathbb{R}^{d \times k}$ a solo $A \in \mathbb{R}^{r \times k}$ y $B \in \mathbb{R}^{d \times r}$ donde $r \ll \min(d, k)$, y $\alpha$ es el factor de escala (<code>lora_alpha</code>).</p>
 
     <h2>4-Bit NormalFloat Quantization</h2>
     <p>QLoRA usa NF4 (4-bit NormalFloat), un tipo de cuantización óptimo para pesos normalmente distribuidos:</p>
-    <p>$$\text{NF4}[i] = \text{sign}(x) \cdot \frac{-Q[i] + Q[i+1]}{2}$$</p>
+    <p>$$q_i = \frac{1}{2}\left(Q_X\left(\frac{i}{2^k+1}\right) + Q_X\left(\frac{i+1}{2^k+1}\right)\right)$$</p>
 
-    <p>El proceso de cuantización:</p>
-    <pre><code class="language-python">def quantize_nf4(tensor, quantile_boundaries):
+    <p>donde $Q_X$ es la función de cuantiles de la normal estándar y $k=4$ bits (los 16 niveles resultantes se normalizan a $[-1, 1]$). Cada bloque de 64 pesos se divide por su valor absoluto máximo antes de buscar el nivel más cercano. El proceso de cuantización:</p>
+    <pre><code class="language-python">import torch
+
+# Los 16 niveles de NF4: cuantiles de una normal N(0,1), normalizados a [-1, 1]
+NF4_LEVELS = torch.tensor([
+    -1.0000, -0.6962, -0.5251, -0.3949, -0.2844, -0.1848, -0.0911, 0.0000,
+     0.0796,  0.1609,  0.2461,  0.3379,  0.4407,  0.5626,  0.7230, 1.0000,
+])
+
+def quantize_nf4(tensor, block_size=64):
     """
-    Cuantiza tensor a 4-bit NormalFloat.
+    Cuantiza un tensor a 4-bit NormalFloat, por bloques.
+    Retorna (índices de 4 bits, absmax por bloque).
     """
-    # Calcular cuantiles para 16 valores (4-bit = 2^4 = 16 niveles)
-    num_bits = 4
-    num_values = 2 ** num_bits  # 16 niveles
+    flat = tensor.flatten()
+    pad = (-flat.numel()) % block_size
+    flat = torch.cat([flat, flat.new_zeros(pad)])
+    blocks = flat.view(-1, block_size)
     
-    # Cuantiles igualmente espaciados
-    quantiles = torch.linspace(0, 1, num_values + 1)
+    # Normalizar cada bloque a [-1, 1] con su absmax (la "constante de cuantización")
+    absmax = blocks.abs().amax(dim=1, keepdim=True)
+    normalized = blocks / absmax
     
-    # Boundarios basados en la distribución de los datos
-    boundaries = torch.quantile(tensor.abs(), quantiles[1:-1])
-    
-    # Asignar cada valor a un nivel
-    indexes = torch.bucketize(tensor.abs(), boundaries)
-    
-    # Escalar para el rango NF4
-    qtensor = (indexes.float() - 7.5) / 7.5  # Normalizar a [-1, 1]
-    
-    return qtensor * tensor.sign()</code></pre>
+    # Asignar cada valor al nivel NF4 más cercano
+    indexes = (normalized.unsqueeze(-1) - NF4_LEVELS).abs().argmin(dim=-1)
+    return indexes.to(torch.uint8), absmax
+
+def dequantize_nf4(indexes, absmax, shape):
+    blocks = NF4_LEVELS[indexes.long()] * absmax
+    return blocks.flatten()[:torch.Size(shape).numel()].view(shape)</code></pre>
 
     <h2>Implementación con bitsandbytes</h2>
     <pre><code class="language-python">import torch
@@ -181,8 +189,7 @@ model_name = "meta-llama/Llama-2-7b-hf"
 model = AutoModelForCausalLM.from_pretrained(
     model_name,
     quantization_config=bnb_config,
-    device_map="auto",
-    trust_remote_code=True
+    device_map="auto"
 )
 
 # Preparar para entrenamiento con k-bit
@@ -211,7 +218,7 @@ model = get_peft_model(model, lora_config)
 model.print_trainable_parameters()</code></pre>
 
     <h2>Double Quantization</h2>
-    <p>QLoRA también cuantiza los constante de cuantización (los valores de normalización). Esto puede parecer overkill pero ahorra memoria adicional:</p>
+    <p>QLoRA también cuantiza las constantes de cuantización (los valores de normalización). Esto puede parecer overkill pero ahorra memoria adicional (según el paper, ~0.37 bits por parámetro, unos 3 GB en un modelo de 65B):</p>
     <pre><code class="language-python"># Double quantization: también cuantizar los cambios de cuantización
 class DoubleQuantize:
     def __init__(self, nbits=4):
@@ -236,8 +243,7 @@ class DoubleQuantize:
         return scale_int, max_val / 127</code></pre>
 
     <h2>Entrenamiento con QLoRA</h2>
-    <pre><code class="language-python">from transformers import TrainingArguments
-from peft import LoraConfig, get_peft_model
+    <pre><code class="language-python">from transformers import Trainer, TrainingArguments
 import torch
 
 # Config de entrenamiento
@@ -272,16 +278,16 @@ trainer.train()</code></pre>
     <h2>Comparación de Memoria</h2>
     <p>El ahorro de memoria es dramático:</p>
     <ul>
-      <li><strong>Fine-tuning normal (7B)</strong>: ~28GB GPU</li>
+      <li><strong>Fine-tuning normal (7B)</strong>: del orden de 100GB GPU (28GB son solo los pesos en FP32; el resto es Adam, gradientes y activaciones)</li>
       <li><strong>QLoRA (7B)</strong>: ~6GB GPU</li>
-      <li><strong>Fine-tuning normal (65B)</strong>: >400GB (imposible en una sola GPU)</li>
+      <li><strong>Fine-tuning normal (65B)</strong>: >780GB según el paper de QLoRA (imposible en una sola GPU)</li>
       <li><strong>QLoRA (65B)</strong>: ~48GB GPU</li>
     </ul>
 
     <h2>Errores Comunes</h2>
     <h3>Error 1: Usar el Wrong Rank</h3>
-    <p><strong>El error</strong>: Usar rank=8 porque "menos es más rápido". El modelo no aprende lo suficiente.</p>
-    <p><strong>El fix</strong>: Rank 64 es un buen default para la mayoría de casos. Para modelos pequeños, incluso rank 128 puede ser necesario.</p>
+    <p><strong>El error</strong>: Elegir el rank por intuición, por ejemplo rank=8 porque "menos es más rápido", sin medir contra tu tarea.</p>
+    <p><strong>El fix</strong>: Rank 64 es un buen default (el del paper), pero el paper encontró que, adaptando todas las capas lineales, el rank casi no cambia el resultado final. Prueba 16, 64 y 128 con tu dataset y mide.</p>
 
     <h3>Error 2: No Usar bf16</h3>
     <p><strong>El error</strong>: Usar fp16 para el entrenamiento. Esto causa overflow en gradientes grandes.</p>

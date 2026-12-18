@@ -158,37 +158,35 @@ class DynamicQuantizer:
     """Quantization dinámica para pesos de LLM."""
     
     @staticmethod
-    def quantize_tensor(x: torch.Tensor, dtype: torch.dtype = torch.int8) -> tuple[torch.Tensor, float]:
+    def quantize_tensor(x: torch.Tensor, bits: int = 8) -> tuple[torch.Tensor, float]:
         """
-        Cuantiza un tensor a INT8/INT4.
-        Retorna (tensor_cuantizado, scale_factor)
+        Cuantiza un tensor a INT8 o INT4 (simétrico, un scale por tensor).
+        Retorna (tensor_cuantizado, scale_factor).
+        PyTorch no tiene dtype INT4 usable: los valores de 4 bits (rango [-7, 7])
+        se guardan aquí en int8; en la práctica se empaquetan dos por byte.
         """
+        if bits not in (4, 8):
+            raise ValueError(f"bits={bits} no soportado")
+        
         # Calcular scale factor
         max_val = x.abs().max().item()
-        
-        if dtype == torch.int8:
-            qmax = 127.0
-        elif dtype == torch.int4:
-            qmax = 7.0
-        else:
-            raise ValueError(f"dtype {dtype} no soportado")
-        
+        qmax = 2 ** (bits - 1) - 1  # 127 para INT8, 7 para INT4
         scale = max_val / qmax
         
         # Cuantizar
-        x_quant = torch.round(x / scale).to(dtype)
+        x_quant = torch.round(x / scale).to(torch.int8)
         
         return x_quant, scale
     
     @staticmethod
-    def dequantize_tensor(x_quant: torch.Tensor, scale: float, dtype: torch.dtype = torch.int8) -> torch.Tensor:
+    def dequantize_tensor(x_quant: torch.Tensor, scale: float) -> torch.Tensor:
         """Descuantiza un tensor."""
         x_fp32 = x_quant.float() * scale
         return x_fp32
 
 # Ejemplo de uso
 weight = torch.randn(512, 512) * 2.5  # Pesos simulados
-w_quant, scale = DynamicQuantizer.quantize_tensor(weight, dtype=torch.int8)
+w_quant, scale = DynamicQuantizer.quantize_tensor(weight, bits=8)
 w_dequant = DynamicQuantizer.dequantize_tensor(w_quant, scale)
 
 print(f"Original shape: {weight.shape}, dtype: {weight.dtype}")
@@ -227,7 +225,7 @@ class QATModel(nn.Module):
         return self
 
 # Durante entrenamiento, los pesos se mantienen en FP32 pero simulan quantization
-# En deployment, se convierte a INT8/INT4</code></pre>
+# En deployment, se convierte a INT8 (INT4 con este flujo requiere torchao)</code></pre>
 
     <h2>GPTQ — Quantization de Post-Entrenamiento</h2>
     <p>GPTQ es una técnica popular para cuantizar LLMs post-entrenamiento sin reentrenar. Funciona muy bien para modelos de 7B-70B.</p>
@@ -254,33 +252,27 @@ model = AutoModelForCausalLM.from_pretrained(
 model.save_pretrained("./llama-2-7b-4bit")</code></pre>
 
     <h2>AWQ — Activation-Aware Quantization</h2>
-    <p>AWQ asume que no todos los pesos son iguales de importantes. Ignora el 1% de los pesos más importantes y cuantiza el resto. Esto reduce significativamente la degradación de accuracy.</p>
+    <p>AWQ asume que no todos los pesos son iguales de importantes: cerca del 1% de los canales (identificados por la magnitud de las <em>activaciones</em>, no de los pesos) concentra casi todo el error. En vez de ignorarlos, los escala antes de cuantizar para reducir su error relativo, y luego cuantiza todo en INT4. Esto reduce significativamente la degradación de accuracy.</p>
     <pre><code class="language-python"># AWQ implementation conceptual
-def awq_quantize(weights, activations=None, q_bit=4):
+def awq_quantize(weights, activations, q_bit=4, alpha=0.5):
     """
-    AWQ: Ignora pesos menos importantes para preservar accuracy.
+    Esbozo de AWQ: escala los canales de entrada según la magnitud de la
+    ACTIVACIÓN antes de cuantizar, para proteger los canales críticos.
+    weights: [out, in]   activations: [n_tokens, in]
     """
-    # Encontrar pesos importantes (los que tienen mayor magnitud)
-    # En práctica se usa la activación como proxy
-    if activations is not None:
-        importance = (activations.abs().mean(dim=0)).pow(2)
-    else:
-        importance = weights.abs().mean(dim=0)
+    # Importancia por canal de entrada, medida con las activaciones
+    importance = activations.abs().mean(dim=0)  # [in]
+    s = importance.pow(alpha).clamp(min=1e-5)   # factor de escala por canal
     
-    # Scaling factors
-    scales = importance / importance.max()
+    # Escalar pesos (W * s) y cuantizar por fila (canal de salida)
+    w_scaled = weights * s
+    max_val = w_scaled.abs().amax(dim=1, keepdim=True)
+    scale = max_val / (2 ** (q_bit - 1) - 1)
+    w_q = torch.round(w_scaled / scale) * scale
     
-    # Cuantizar solo el 99% menos importante
-    q_weights = weights.clone()
-    mask = scales < 0.99  # Ignorar top 1%
-    
-    for i in range(weights.shape[0]):
-        if mask[i]:
-            max_val = weights[i].abs().max()
-            scale = max_val / (2 ** (q_bit - 1) - 1)
-            q_weights[i] = torch.round(weights[i] / scale) * scale
-    
-    return q_weights</code></pre>
+    # En inferencia la activación se divide por s (se fusiona con la capa anterior);
+    # aquí devolvemos los pesos ya reescalados para comparar con los originales
+    return w_q / s</code></pre>
 
     <h2>Errores Comunes</h2>
     <h3>Error 1: Cuantizar Todo a INT4</h3>

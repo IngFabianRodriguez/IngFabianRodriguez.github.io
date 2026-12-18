@@ -119,8 +119,8 @@ nav {
 
   <article class="article-body">
 <h2>☕ Intro</h2>
-<p>Qué más, parce. Día 318 y hoy hablamos de GRPO — Group Relative Policy Optimization. Si PPO fue la revolución en RL, GRPO es la evolución que el 75% no conoce pero que DeepSeek popularizó. La diferencia clave: en vez de usar un reward absoluto, GRPO usa relative rewards dentro de un group de muestras.</p>
-<p>La intuición es simple pero poderosa: en vez de preguntar "¿qué tan bueno es este output?", preguntamos "¿este output es mejor o peor que los otros outputs que generamos para la misma pregunta?". Eso elimina la necesidad de un reward model separado en muchos casos.</p>
+<p>Qué más, parce. Día 318 y hoy hablamos de GRPO — Group Relative Policy Optimization. Si PPO fue la revolución en RL, GRPO es la evolución que muchos no conocen pero que DeepSeek popularizó (nació en DeepSeekMath y se hizo famoso con DeepSeek-R1). La diferencia clave: en vez de usar un reward absoluto, GRPO usa relative rewards dentro de un group de muestras.</p>
+<p>La intuición es simple pero poderosa: en vez de preguntar "¿qué tan bueno es este output?", preguntamos "¿este output es mejor o peor que los otros outputs que generamos para la misma pregunta?". Eso elimina la necesidad del value model (critic) y, con rewards verificables (tests que pasan, respuesta exacta), también la del reward model aprendido.</p>
 <hr>
 <h2>📐 La Idea Central de Group Relative</h2>
 <p>En PPO tradicional, necesitas un reward signal para cada acción. Ese reward viene de:</p>
@@ -140,7 +140,7 @@ nav {
 <p>Vamos al código. La implementación de GRPO tiene estos componentes:</p>
 <pre><code class="language-python">"""
 GRPO - Group Relative Policy Optimization
-Implementación basada en DeepSeek-V3 paper
+Implementación simplificada basada en DeepSeekMath / DeepSeek-R1
 """
 
 import torch
@@ -149,6 +149,7 @@ import torch.nn.functional as F
 import numpy as np
 from typing import List, Dict, Tuple, Optional
 from dataclasses import dataclass
+import copy
 import math
 
 
@@ -157,7 +158,7 @@ class GRPOConfig:
     """Configuración para GRPO"""
     # Hiperparámetros principales
     group_size: int = 8                    # Muestras por grupo (G)
-    beta: float = 0.04                    # Factor de KL penalty (similar a PPO's clip)
+    beta: float = 0.04                    # Peso del KL penalty contra el modelo de referencia
     gamma: float = 1.0                    # Discount factor para rewards
     num_update_steps: int = 1              # Updates por grupo
     epsilon_range: Tuple[float, float] = (0.2, 0.2)  # (lower, upper) bounds
@@ -189,6 +190,7 @@ class GRPOGroup:
         self.log_probs = log_probs  # log π_old(a|s) para cada output
         
         # Computar statistics del grupo
+        self.eps = 1e-8
         self.reward_mean = np.mean(rewards)
         self.reward_std = np.std(rewards) + self.eps
         
@@ -213,90 +215,70 @@ class GRPOGroup:
 class GRPOObjective:
     """
     GRPO objective con 3 componentes:
-    1. Policy gradient con advantages relativos al grupo
-    2. KL penalty para no alejar demasiado de la policy anterior
-    3. Marginal likelihood para regularización
+    1. Advantages relativos al grupo (z-score de los rewards del mismo prompt)
+    2. Clipped surrogate objective (igual que PPO)
+    3. KL penalty contra el modelo de REFERENCIA (no contra la policy anterior)
     """
-    
+
     def __init__(self, config: GRPOConfig):
         self.config = config
-    
+
     def compute_loss(
         self,
-        policy_logits: torch.Tensor,           # (batch_size, vocab_size) - logits de la nueva policy
-        old_log_probs: torch.Tensor,            # (batch_size,) - log probs de la old policy
-        actions: torch.Tensor,                  # (batch_size,) - acciones tomadas
+        new_log_probs: torch.Tensor,            # (N,) log π_θ de cada output (suma de tokens)
+        old_log_probs: torch.Tensor,            # (N,) log π_old de cada output
+        ref_log_probs: torch.Tensor,            # (N,) log π_ref de cada output (modelo congelado)
         group_rewards: List[List[float]],       # [[r1, r2, ..., rG], ...] un grupo por prompt
         return_dict: bool = True
-    ) -> Tuple[torch.Tensor, Dict]:
+    ) -&gt; Tuple[torch.Tensor, Dict]:
         """
         Computa el GRPO loss.
-        
+        Versión simplificada a nivel de secuencia: cada output completo es una
+        "acción". El GRPO real calcula el ratio y el KL token por token.
+
         Args:
-            policy_logits: Logits de la policy actual para cada sample
-            old_log_probs: Log probs de la policy anterior para cada sample  
-            actions: Las acciones tomadas (token IDs)
+            new_log_probs: log prob de cada output bajo la policy actual (con gradiente)
+            old_log_probs: log prob bajo la policy que generó los samples
+            ref_log_probs: log prob bajo el modelo de referencia
             group_rewards: Rewards organizados por grupo (cada grupo = samples del mismo prompt)
-        
+
         Returns:
             loss, metrics dict
         """
-        batch_size = policy_logits.shape[0]
-        
-        # 1. Log probs de la nueva policy para las acciones tomadas
-        log_probs_new = F.log_softmax(policy_logits, dim=-1)
-        log_probs_new = log_probs_new.gather(1, actions.unsqueeze(1)).squeeze()  # (batch_size,)
-        
-        # 2. Construir grupos y computar relative advantages
+        # 1. Relative advantages: z-score dentro de cada grupo
         advantages = []
-        sample_to_group_idx = []
-        
-        group_start = 0
-        for group_idx, group_reward in enumerate(group_rewards):
-            group_size = len(group_reward)
-            group_end = group_start + group_size
-            
-            # Relative advantage: z-score dentro del grupo
+        for group_reward in group_rewards:
             group_mean = np.mean(group_reward)
             group_std = np.std(group_reward) + self.config.eps
-            
+
             for r in group_reward:
                 if self.config.advantage_norm:
                     adv = (r - group_mean) / group_std
                 else:
                     adv = r - group_mean
                 advantages.append(adv)
-                sample_to_group_idx.append(group_idx)
-            
-            group_start = group_end
-        
-        advantages = torch.FloatTensor(advantages).to(policy_logits.device)
-        
-        # 3. Policy gradient con advantages relativos
-        # El ratio es: π_new(a) / π_old(a)
-        # En log space: exp(log π_new - log π_old)
-        ratio = torch.exp(log_probs_new - old_log_probs)
-        
-        # 4. Clipped objective (similar a PPO pero con relative advantages)
-        # GRPO no usa clip externo, usa KL penalty en cambio
-        policy_loss_unclipped = ratio * advantages
-        policy_loss_clipped = self._apply_clip(ratio, policy_loss_unclipped)
-        policy_loss = -torch.min(policy_loss_unclipped, policy_loss_clipped).mean()
-        
-        # 5. KL penalty: asegurar que π_new no se aleje mucho de π_old
-        # D_KL(π_old || π_new) = Σ π_old * log(π_old/π_new)
-        # Versión simplificada usando log probs
-        with torch.no_grad():
-            old_log_probs_expanded = old_log_probs.unsqueeze(1)  # (batch, 1)
-            kl_penalty = self.config.beta * F.kl_div(
-                log_probs_new.unsqueeze(1),  # log π_new
-                old_log_probs_expanded,      # log π_old (como target)
-                reduction='batchmean'
-            )
-        
-        # 6. Total loss
+
+        advantages = torch.tensor(
+            advantages, dtype=new_log_probs.dtype, device=new_log_probs.device
+        )
+
+        # 2. Clipped surrogate (igual que PPO, pero con advantages relativos)
+        # El ratio es π_new(o) / π_old(o); en log space: exp(log π_new - log π_old)
+        ratio = torch.exp(new_log_probs - old_log_probs)
+        lower, upper = self.config.epsilon_range
+        surr1 = ratio * advantages
+        surr2 = torch.clamp(ratio, 1 - lower, 1 + upper) * advantages
+        policy_loss = -torch.min(surr1, surr2).mean()
+
+        # 3. KL penalty contra el modelo de referencia, con el estimador
+        # no sesgado de DeepSeekMath: D_KL ≈ π_ref/π - log(π_ref/π) - 1
+        log_ratio_ref = ref_log_probs - new_log_probs
+        kl = torch.exp(log_ratio_ref) - log_ratio_ref - 1
+        kl_penalty = self.config.beta * kl.mean()
+
+        # 4. Total loss
         loss = policy_loss + kl_penalty
-        
+
         # Metrics
         metrics = {
             'total_loss': loss.item(),
@@ -307,31 +289,22 @@ class GRPOObjective:
             'mean_ratio': ratio.mean().item(),
             'clipped_fraction': self._compute_clipped_fraction(ratio)
         }
-        
+
         if return_dict:
             return loss, metrics
         return loss
-    
-    def _apply_clip(self, ratio: torch.Tensor, loss: torch.Tensor) -> torch.Tensor:
-        """
-        Aplica clipping en el ratio (similar a PPO).
-        En GRPO, el clipping es más suave - usa un rango [1-ε, 1+ε].
-        """
-        lower, upper = self.config.epsilon_range
-        clipped_ratio = torch.clamp(ratio, 1 - lower, 1 + upper)
-        return clipped_ratio * (loss / (ratio + self.config.eps))
-    
-    def _compute_clipped_fraction(self, ratio: torch.Tensor) -> float:
+
+    def _compute_clipped_fraction(self, ratio: torch.Tensor) -&gt; float:
         """Qué fracción de samples están en el rango clippeado"""
         lower, upper = self.config.epsilon_range
-        clipped = ((ratio < (1 - lower)) | (ratio > (1 + upper))).float()
+        clipped = ((ratio &lt; (1 - lower)) | (ratio &gt; (1 + upper))).float()
         return clipped.mean().item()
 
 
 class GRPOAgent:
     """
     Agente que usa GRPO para optimizar policy.
-    
+
     El workflow es:
     1. Para cada prompt, generar G samples (group_size)
     2. Obtener rewards para cada sample (puede ser de un reward model o del environment)
@@ -339,7 +312,7 @@ class GRPOAgent:
     4. Actualizar policy con GRPO objective
     5. Repetir
     """
-    
+
     def __init__(
         self,
         model: nn.Module,
@@ -350,37 +323,40 @@ class GRPOAgent:
         self.tokenizer = tokenizer
         self.config = config
         self.objective = GRPOObjective(config)
-        
-        # Old model para KL penalty (copia de la current model)
-        self.old_model = type(model)(**model.config).__dict__
-        self._sync_old_model()
-    
-    def _sync_old_model(self):
-        """Copiar pesos del modelo actual al old model"""
-        # En práctica, esto es un deep copy o un EMA update
-        # Por simplicidad, aquí solo marcamos la necesidad
-        pass
-    
+
+        # Modelo de referencia (congelado) para el KL penalty
+        self.ref_model = copy.deepcopy(model).eval()
+        for p in self.ref_model.parameters():
+            p.requires_grad_(False)
+
+    @staticmethod
+    def _sequence_log_probs(model: nn.Module, input_ids: torch.Tensor) -&gt; torch.Tensor:
+        """Suma de log probs de los tokens de la secuencia (el logit t predice el token t+1)."""
+        logits = model(input_ids).logits[:, :-1]
+        log_probs = F.log_softmax(logits, dim=-1)
+        token_log_probs = log_probs.gather(2, input_ids[:, 1:].unsqueeze(2)).squeeze(2)
+        return token_log_probs.sum()
+
     @torch.no_grad()
     def generate_group(
-        self, 
-        prompt: str, 
+        self,
+        prompt: str,
         group_size: int,
         max_length: int = 512,
         temperature: float = 1.0,
         top_p: float = 0.9
-    ) -> List[Dict]:
+    ) -&gt; List[Dict]:
         """
         Generar un grupo de G samples para un prompt.
-        
+
         Returns:
             List of dicts con 'output', 'log_probs', 'reward'
         """
         results = []
-        
+
         # Tokenize prompt una vez
         input_ids = self.tokenizer(prompt, return_tensors="pt").input_ids
-        
+
         for _ in range(group_size):
             # Generar un sample
             output_ids = self.model.generate(
@@ -391,17 +367,12 @@ class GRPOAgent:
                 top_p=top_p,
                 pad_token_id=self.tokenizer.pad_token_id
             )
-            
+
             output_text = self.tokenizer.decode(output_ids[0], skip_special_tokens=True)
-            
-            # Compute log probs para el output (para ratio computation)
-            outputs = self.model(output_ids)
-            log_probs = F.log_softmax(outputs.logits, dim=-1)
-            
-            # Log prob de cada token
-            output_log_probs = log_probs.gather(2, output_ids.unsqueeze(2)).squeeze()
-            total_log_prob = output_log_probs.sum().item()
-            
+
+            # Log prob de la secuencia bajo la policy actual (π_old para el ratio)
+            total_log_prob = self._sequence_log_probs(self.model, output_ids).item()
+
             results.append({
                 'prompt': prompt,
                 'output': output_text,
@@ -409,33 +380,33 @@ class GRPOAgent:
                 'log_probs': total_log_prob,
                 'tokens': output_ids[0].tolist()
             })
-        
+
         return results
-    
+
     def compute_rewards(
-        self, 
-        generated_group: List[Dict], 
+        self,
+        generated_group: List[Dict],
         reward_fn
-    ) -> List[float]:
+    ) -&gt; List[float]:
         """
         Computar rewards para cada sample del grupo.
-        reward_fn es una función: (prompt, output) -> float
+        reward_fn es una función: (prompt, output) -&gt; float
         """
         rewards = []
         for gen in generated_group:
             r = reward_fn(gen['prompt'], gen['output'])
             rewards.append(r)
         return rewards
-    
+
     def update(
         self,
         groups_data: List[Dict],
         optimizer: torch.optim.Optimizer,
         reward_fn=None
-    ) -> Dict:
+    ) -&gt; Dict:
         """
         Una actualización de GRPO.
-        
+
         groups_data: lista de dicts, cada uno con:
             - 'prompt': el prompt original
             - 'samples': lista de samples (cada uno con output, log_probs, tokens)
@@ -443,58 +414,53 @@ class GRPOAgent:
         """
         all_losses = []
         all_metrics = []
-        
+
         for group_data in groups_data:
-            prompt = group_data['prompt']
             samples = group_data['samples']
             rewards = group_data['rewards']
-            
+
             if reward_fn is not None:
                 # Recomputar rewards con reward_fn si se provee
                 rewards = self.compute_rewards(samples, reward_fn)
-            
+
             # Organizar por grupo para GRPO
             group_rewards = [rewards]  # Un grupo por prompt
-            
-            # Concatenar todos los samples del grupo
-            all_input_ids = torch.cat([s['input_ids'] for s in samples], dim=0)
-            all_actions = all_input_ids[:, 1:]  # Shift left for prediction
-            all_log_probs_old = torch.FloatTensor([s['log_probs'] for s in samples])
-            
-            # Forward pass
-            outputs = self.model(all_input_ids)
-            logits = outputs.logits[:, :-1]  # (batch, seq_len-1, vocab)
-            
-            # Flatten para loss computation
-            logits_flat = logits.reshape(-1, logits.size(-1))
-            actions_flat = all_actions.reshape(-1)
-            log_probs_old_flat = all_log_probs_old.repeat(all_actions.shape[1])
-            
+
+            # Log probs de cada sample: old (guardadas), nueva (con gradiente) y referencia
+            old_log_probs = torch.tensor([s['log_probs'] for s in samples])
+            new_log_probs = torch.stack([
+                self._sequence_log_probs(self.model, s['input_ids']) for s in samples
+            ])
+            with torch.no_grad():
+                ref_log_probs = torch.stack([
+                    self._sequence_log_probs(self.ref_model, s['input_ids']) for s in samples
+                ])
+
             # Compute GRPO loss
             loss, metrics = self.objective.compute_loss(
-                logits_flat,
-                log_probs_old_flat,
-                actions_flat,
+                new_log_probs,
+                old_log_probs,
+                ref_log_probs,
                 group_rewards
             )
-            
+
             # Update
             optimizer.zero_grad()
             loss.backward()
-            
+
             # Gradient clipping
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
-            
+
             optimizer.step()
-            
+
             all_losses.append(loss.item())
             all_metrics.append(metrics)
-        
+
         # Promediar métricas
         avg_metrics = {}
         for key in all_metrics[0].keys():
             avg_metrics[key] = np.mean([m[key] for m in all_metrics])
-        
+
         return {
             'mean_loss': np.mean(all_losses),
             **avg_metrics
@@ -540,11 +506,11 @@ def grpo_reward_function(prompt: str, output: str) -> float:
 <hr>
 <h2>🔢 Por Qué GRPO Funciona Mejor que PPO en Algunos Casos</h2>
 <h3>Ventaja 1: No necesita value function</h3>
-<p>PPO requiere un value network separado para computar advantages ($A = Q - V$). Entrenar ese value network es costoso y puede introducir sesgo. GRPO elimina esta necesidad usando relative rewards dentro del grupo.</p>
+<p>PPO requiere un value network separado (del tamaño del modelo) para computar advantages ($A = Q - V$). Entrenar ese value network es costoso y puede introducir sesgo. GRPO elimina esta necesidad usando relative rewards dentro del grupo.</p>
 <h3>Ventaja 2: Más estable con rewards ruidosos</h3>
-<p>Si el reward signal tiene ruido (que es común cuando viene de humanos o de un modelo imperfecto), el z-score normalization dentro del grupo reduce el impacto del ruido absoluto.</p>
-<h3>Ventaja 3: Reward hacking reducido</h3>
-<p>En PPO, un reward model imperfecto puede ser explotado. En GRPO, como solo importan las comparaciones relativas, es más difícil "hackear" el sistema con outputs que maximicen reward absoluto pero sean malos comparativamente.</p>
+<p>Si el reward signal tiene ruido (que es común cuando viene de humanos o de un modelo imperfecto), el z-score normalization dentro del grupo quita el efecto de la escala y el offset del reward entre prompts, aunque no elimina el ruido en sí.</p>
+<h3>Ojo: GRPO no elimina el reward hacking</h3>
+<p>Si el reward es explotable, el ranking relativo dentro del grupo también lo es: la política aprende a producir lo que el reward premia, sea bueno o no. Por eso DeepSeek-R1 usó rewards basados en reglas verificables (respuesta correcta, formato) en lugar de un reward model aprendido.</p>
 <h3>La matemática detrás</h3>
 <p>En GRPO, para un grupo de size $G$:</p>
 <p>$$\bar{r}_g = \frac{1}{G}\sum_{i=1}^G r_i$$</p>
@@ -572,7 +538,7 @@ group1_rewards = [r(prompt1, o1), r(prompt1, o2)]
 group2_rewards = [r(prompt2, o3), r(prompt2, o4)]
 # Computar relative advantages DENTRO de cada grupo</code></pre>
 <h3>❌ Error 3: No usar KL penalty</h3>
-<p>GRPO no usa clipping como PPO, pero necesita el KL penalty para controlar el tamaño de las actualizaciones. Sin él, la policy puede divergir.</p>
+<p>GRPO conserva el clipping de PPO y además agrega un KL penalty contra el modelo de referencia, que evita que la policy se aleje demasiado del modelo inicial. Sin él, la policy puede divergir.</p>
 <pre><code class="language-python"># Config con KL penalty apropiado
 config = GRPOConfig(
     beta=0.04,  # No muy alto (no aprende) ni muy bajo (explota)
@@ -585,10 +551,10 @@ config = GRPOConfig(
 <ul>
 <li>✅ <strong>GRPO usa relative rewards</strong> — compara outputs dentro del mismo grupo, no rewards absolutos</li>
 <li>✅ <strong>No necesita value function</strong> — elimina una red completa de la arquitectura</li>
-<li>✅ <strong>Más estable con rewards ruidosos</strong> — el z-score reduce impacto del ruido</li>
-<li>✅ <strong>Reward hacking reducido</strong> — difícil explotar relative comparisons</li>
+<li>✅ <strong>Rewards normalizados por grupo</strong> — el z-score quita escala y offset entre prompts</li>
+<li>⚠️ <strong>Reward hacking sigue ahí</strong> — si el reward es explotable, el ranking relativo también</li>
 <li>⚠️ <strong>Group size importa</strong>: $G \geq 8$ para ranking significativo</li>
-<li>⚠️ <strong>KL penalty es crítico</strong> — controla el step size代替 clipping de PPO</li>
+<li>⚠️ <strong>KL penalty es crítico</strong> — mantiene la policy cerca del modelo de referencia (el clipping de PPO sigue controlando el step size)</li>
 </ul>
 <p>GRPO es particularmente útil cuando:</p>
 <ul>

@@ -119,19 +119,19 @@ nav {
 
   <article class="article-body">
 <h2>🤔 Qué Son los Adaptadores en Fine-Tuning</h2>
-<p>Cuando fazemos fine-tuning de un LLM, tenemos dos opciones principales: actualizar todos los parámetros (full fine-tuning) o añadir небольшую cantidad de parámetros nuevos y solo entrenarlos a ellos (adapters). Los adaptadores son el segundo tipo — pequeñas redes que aprendemos y que modifican el comportamiento del modelo sin tocar sus pesos originales.</p>
+<p>Cuando hacemos fine-tuning de un LLM, tenemos dos opciones principales: actualizar todos los parámetros (full fine-tuning) o añadir una pequeña cantidad de parámetros nuevos y solo entrenarlos a ellos (adapters). Los adaptadores son el segundo tipo — pequeñas redes que aprendemos y que modifican el comportamiento del modelo sin tocar sus pesos originales.</p>
 <p>Esto es crucial porque:</p>
 <ul>
-<li><strong>Eficiencia de memoria</strong>: Un modelo de 7B parámetros en full fine-tuning necesita ~28GB en FP32. Con adaptadores, solo necesitas unos pocos MB.</li>
+<li><strong>Eficiencia de memoria</strong>: Un modelo de 7B parámetros en full fine-tuning necesita ~28GB solo para los pesos en FP32 (con gradientes y estados de Adam, del orden de 100GB). Con adaptadores, lo que entrenas y guardas son decenas de MB (el modelo base sigue en memoria, congelado).</li>
 <li><strong>Multitarea</strong>: Puedes entrenar adaptadores separados para diferentes tareas y swapearlos según necesites.</li>
 <li><strong>Preservación de conocimiento</strong>: Al no modificar los pesos originales, el modelo no "olvida" lo que ya sabía.</li>
 </ul>
 <hr>
 <h2>🔧 Prefix Tuning: Prompts Entrenables</h2>
-<p>Prefix tuning es una técnica donde añadimos un sequence de tokens entrenables al inicio de cada capa de atención. Durante el pre-training, el modelo aprende a generar hidden states, y el prefix tuning inserta un pequeño MLP que genera estos tokens entrenables.</p>
+<p>Prefix tuning es una técnica donde añadimos una secuencia de vectores entrenables (virtual tokens) como prefijo de las keys y values de cada capa de atención. El modelo base queda congelado. Para estabilizar el entrenamiento, el prefix se reparametriza con un pequeño MLP, que se descarta al terminar: solo se guarda el prefix resultante.</p>
 <p>La formula del prefix es:</p>
-<p>$$h' = [P_\theta; h]$$</p>
-<p>Donde $P_\theta$ son los parámetros del prefix y $h$ son los hidden states originales del modelo.</p>
+<p>$$K' = [P_K; K], \quad V' = [P_V; V]$$</p>
+<p>Donde $P_K$ y $P_V$ son los prefijos entrenables de keys y values de cada capa, y $K$, $V$ son los originales del modelo.</p>
 <h3>Ventajas de Prefix Tuning</h3>
 <ul>
 <li><strong>Flexibilidad</strong>: Puede capturar información contextual de manera más granular porque se inserta en cada capa.</li>
@@ -139,34 +139,40 @@ nav {
 </ul>
 <h3>Desventajas</h3>
 <ul>
-<li><strong>Parámetros adicionales</strong>: Necesita guardar el estado del MLP para regenerar los embeddings del prefix.</li>
+<li><strong>Consume contexto</strong>: Los tokens del prefix ocupan espacio de la ventana de contexto y se procesan en cada forward.</li>
 <li><strong>Complejidad</strong>: Implementar prefix tuning correctamente requiere más trabajo que LoRA.</li>
 </ul>
-<pre><code class="language-python">class PrefixTuningLayer(nn.Module):
+<pre><code class="language-python">import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class PrefixTuningLayer(nn.Module):
     def __init__(self, prefix_length: int, hidden_size: int, prefix_dim: int = 512):
         super().__init__()
         self.prefix_length = prefix_length
-        # MLP para generar los prefix tokens
+        # Embeddings entrenables del prefix (uno por posición del prefix)
+        self.prefix_embedding = nn.Embedding(prefix_length, hidden_size)
+        # MLP de reparametrización: se descarta tras el entrenamiento
         self.prefix_mlp = nn.Sequential(
             nn.Linear(hidden_size, prefix_dim),
             nn.Tanh(),
-            nn.Linear(prefix_dim, prefix_length * 2 * hidden_size)  # *2 for k and v
+            nn.Linear(prefix_dim, 2 * hidden_size)  # *2 for k and v
         )
     
     def forward(self, batch_size: int):
         # Generar prefix tokens
-        prefix_tokens = self.prefix_mlp(
-            torch.zeros(batch_size, self.prefix_length, hidden_size, device=device)
-        )
+        idx = torch.arange(self.prefix_length, device=self.prefix_embedding.weight.device)
+        prefix_tokens = self.prefix_mlp(self.prefix_embedding(idx))  # [prefix_length, 2*hidden]
+        prefix_tokens = prefix_tokens.unsqueeze(0).expand(batch_size, -1, -1)
         # Split into key and value projections
-        k_prefix, v_prefix = prefix_tokens.chunk(2, dim=-1)
+        k_prefix, v_prefix = prefix_tokens.chunk(2, dim=-1)  # [batch, prefix_length, hidden]
         return k_prefix, v_prefix</code></pre>
 <hr>
 <h2>🎯 LoRA: Adaptadores de Bajo Rango</h2>
 <p>LoRA (Low-Rank Adaptation) propone una idea diferente: en lugar de añadir tokens nuevos, descomponemos las actualizaciones de los pesos en matrices de bajo rango. Para una capa lineal con pesos $W$, en lugar de actualizar $W$ directamente, aprendemos una descomposición $W + BA$ donde $B \in \mathbb{R}^{d \times r}$ y $A \in \mathbb{R}^{r \times k}$ con $r \ll \min(d, k)$.</p>
-<p>La formula核心 es:</p>
-<p>$$h = W_0 x + \Delta W x = W_0 x + BAx$$</p>
-<p> donde $B$ y $A$ son las matrices entrenables de bajo rango.</p>
+<p>La formula central es:</p>
+<p>$$h = W_0 x + \Delta W x = W_0 x + \frac{\alpha}{r} BAx$$</p>
+<p> donde $B$ y $A$ son las matrices entrenables de bajo rango y $\alpha / r$ es el factor de escala.</p>
 <h3>Ventajas de LoRA</h3>
 <ul>
 <li><strong>Simplicidad</strong>: Solo dos matrices por capa, fácil de implementar y debuggear.</li>
@@ -176,7 +182,7 @@ nav {
 <h3>Desventajas</h3>
 <ul>
 <li><strong>Limitación de rango</strong>: Si la actualización óptima de los pesos requiere una matriz de rank alto, LoRA puede no ser suficiente.</li>
-<li><strong>Scope limitado</strong>: Solo modifica las capas de atención (q, k, v, o), no afecta representaciones intermedias.</li>
+<li><strong>Hay que elegir dónde aplicarlo</strong>: Adaptar solo q y v (lo clásico) rinde menos que adaptar todas las capas lineales, atención y MLP.</li>
 </ul>
 <pre><code class="language-python">class LoRALinear(nn.Module):
     def __init__(self, in_features: int, out_features: int, rank: int = 4, alpha: float = 1.0):
@@ -194,16 +200,16 @@ nav {
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Original forward
         base_output = F.linear(x, self.weight, bias=None)
-        # LoRA update
-        lora_output = (self.lora_B @ self.lora_A) @ x.T
-        return base_output + self.scaling * lora_output.T</code></pre>
+        # LoRA update: x -> A -> B (nunca se construye BA completa)
+        lora_output = F.linear(F.linear(x, self.lora_A), self.lora_B)
+        return base_output + self.scaling * lora_output</code></pre>
 <hr>
 <h2>📊 Comparación Directa</h2>
 <p>Vamos a comparar ambas técnicas en múltiples dimensiones:</p>
 <ul>
 <li><strong>Número de parámetros</strong>: LoRA típicamente usa menos parámetros. Para un modelo 7B con rank=4, LoRA ~4M parámetros vs Prefix ~8-20M según la longitud del prefix.</li>
 <li><strong>Memoria de entrenamiento</strong>: Ambos reducen significativamente vs full fine-tuning, pero LoRA suele ser más eficiente.</li>
-<li><strong>Calidad</strong>: En la mayoría de tareas, ambas técnicas logran resultados similares. Prefix tuning puede ser mejor en tareas que requieren cambios estructurales profundos.</li>
+<li><strong>Calidad</strong>: En la mayoría de tareas, LoRA iguala o supera a prefix tuning, que además suele ser más sensible a la inicialización y a la longitud del prefix.</li>
 <li><strong>Latencia de inferencia</strong>: LoRA no añade latencia en inference si se mergean los pesos. Prefix siempre añade latencia porque necesita procesar los tokens de prefix.</li>
 </ul>
 <hr>
@@ -213,7 +219,7 @@ nav {
 <li><strong>Usa LoRA cuando</strong>: Quieres eficiencia máxima, necesitas cambiar adaptadores frecuentemente, tu tarea es relativamente simple y localizada.</li>
 <li><strong>Usa Prefix Tuning cuando</strong>: Necesitas control más granular sobre las representaciones, tu tarea requiere cambios en múltiples niveles del modelo, estás dispuesto a sacrificar algo de eficiencia por flexibilidad.</li>
 </ul>
-<p>En la práctica, muchas implementaciones modernas usan variantes híbridas o QLoRA (LoRA con cuantización) que combina lo mejor de ambos mundos.</p>
+<p>En la práctica, muchas implementaciones modernas usan LoRA o QLoRA (LoRA sobre un modelo base cuantizado a 4 bits), que reduce todavía más la memoria.</p>
 <hr>
 <h2>🏁 Cierre</h2>
 <p>Tanto prefix tuning como LoRA son herramientas poderosas para adaptar LLMs eficientemente. La elección entre ellas depende de tu constraints específicos de memoria, latencia, y la naturaleza de la tarea. LoRA es generalmente el default recomendado por su simplicidad y eficiencia, pero prefix tuning sigue siendo relevante para casos que requieren más control.</p>

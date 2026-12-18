@@ -144,7 +144,7 @@ nav {
 
     <p>La formula de importancia por magnitud:</p>
     <p>$$I_{i,j} = |w_{i,j}|^p$$</p>
-    <p>donde $p$ es típicamente 1 o 2 para penalizar más los pesos grandes.</p>
+    <p>donde $p$ es típicamente 1 o 2 (norma L1 o L2). Al ordenar pesos individuales el ranking no cambia con $p$; importa cuando agrupas (filtros, canales) y mides su norma.</p>
 
     <h2>Implementación en PyTorch</h2>
     <pre><code class="language-python">import torch
@@ -171,10 +171,12 @@ model = PrunableMLP(784, 256, 10)
 def print_sparsity(model):
     num_params = 0
     num_zeros = 0
-    for name, param in model.named_parameters():
-        if 'weight' in name:
-            num_params += param.numel()
-            num_zeros += (param == 0).sum().item()
+    for module in model.modules():
+        if isinstance(module, nn.Linear):
+            # module.weight ya incluye la máscara cuando hay pruning activo
+            # (los parámetros weight_orig conservan los valores originales)
+            num_params += module.weight.numel()
+            num_zeros += (module.weight == 0).sum().item()
     sparsity = 100. * num_zeros / num_params
     print(f"Sparsity total: {sparsity:.2f}%")
     print(f"Parámetros totales: {num_params:,}")
@@ -211,39 +213,39 @@ print_sparsity(model)</code></pre>
     """
     for name, module in model.named_modules():
         if isinstance(module, nn.Linear) and 'fc3' not in name:  # No podar última capa
-            # Calcular norma L2 de cada fila (canal)
-            weight = module.weight.data
-            norms = torch.norm(weight, p=2, dim=1)  # shape: [out_features]
+            # Poda el prune_ratio de filas (neuronas de salida) con menor norma L2
+            prune.ln_structured(module, name='weight', amount=prune_ratio, n=2, dim=0)
             
-            # Encontrar el umbral
-            threshold = torch.quantile(norms, prune_ratio)
-            
-            # Crear mask: 1 = mantener, 0 = podar
-            mask = (norms > threshold).float().unsqueeze(1)  # [out_features, 1]
-            
-            # Aplicar pruning
-            prune.CustomFromMask.apply(module, 'weight', mask.float())
-            
-            print(f"Capa {name}: {mask.sum().item()}/{len(mask)} canales mantienen")
+            kept = (module.weight.abs().sum(dim=1) > 0).sum().item()
+            print(f"Capa {name}: {kept}/{module.out_features} canales mantienen")
 
 structured_channel_pruning(model, prune_ratio=0.3)</code></pre>
 
     <h2>Iterative Pruning con Re-entrenamiento</h2>
     <p>El pruning más efectivo se hace de forma iterativa: poda un poco, re-entrena, repite.</p>
-    <pre><code class="language-python">def iterative_pruning(model, train_loader, test_loader, device,
+    <pre><code class="language-python">def get_sparsity(model):
+    """Fracción de pesos en cero de las capas Linear."""
+    weights = [m.weight for m in model.modules() if isinstance(m, nn.Linear)]
+    return sum((w == 0).sum().item() for w in weights) / sum(w.numel() for w in weights)
+
+def iterative_pruning(model, train_loader, test_loader, device,
                       target_sparsity=0.9, steps=10, finetune_epochs=5):
     """
-    Pruning iterativo:一步步 poda hasta alcanzar el target.
+    Pruning iterativo: paso a paso poda hasta alcanzar el target.
     """
     current_sparsity = 0.0
-    step_sparsity = (target_sparsity - current_sparsity) / steps
     
     criterion = nn.CrossEntropyLoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
     
     for step in range(steps):
         # 1. Podar un poco más
-        magnitude_pruning(model, step_sparsity)
+        next_sparsity = target_sparsity * (step + 1) / steps
+        # En torch.nn.utils.prune, un amount float es fracción de los pesos que
+        # AÚN no están podados, así que se ajusta para llegar al target acumulado
+        amount = (next_sparsity - current_sparsity) / (1 - current_sparsity)
+        magnitude_pruning(model, amount)
+        current_sparsity = next_sparsity
         
         # 2. Re-entrenar
         model.train()
@@ -275,7 +277,7 @@ structured_channel_pruning(model, prune_ratio=0.3)</code></pre>
     return model</code></pre>
 
     <h2> Lottery Ticket Hypothesis</h2>
-    <p>La Lottery Ticket Hypothesis (Frankle & Carbin, 2019) dice que toda red neuronal grande contiene una sub-red más pequeña que, si se inicializa correctamente, puede entrenar para alcanzar accuracy similar.</p>
+    <p>La Lottery Ticket Hypothesis (Frankle & Carbin, 2019) dice que una red neuronal densa, inicializada al azar, contiene una sub-red más pequeña que, entrenada de forma aislada desde sus pesos de inicialización originales, puede alcanzar accuracy similar.</p>
 
     <p>Para encontrarla:</p>
     <ol>

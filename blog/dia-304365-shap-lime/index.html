@@ -120,7 +120,7 @@ nav {
   <article class="article-body">
     <h2>Intro - El Modelo Perfecto Que Nunca Llegó a Producción</h2>
     <p>Hace un mes un amigo me contó con orgullo que había entrenado un modelo de ML que predecía con 94% de accuracy la churning de clientes para una empresa de telecom en Medellín. "Es increíble", me dijo. Le pregunté: "¿Y dónde está corriendo?" Me miró con ojos de cordero: "¿Cómo que dónde está corriendo? Está en mi laptop, funcionando perfecto."</p>
-    <p>Ahí está el problema. El 85% de los modelos de ML nunca llegan a producción. Se quedan en notebooks, en laptops, en repositorios que nadie mira. Y el verdadero trabajo —deploy, monitoring, maintenance— es lo que el 85% ignora porque prefiere quedarse en la zona de confort de Jupyter.</p>
+    <p>Ahí está el problema. Según cifras que circulan en la industria (entre 85% y 87%), la gran mayoría de los modelos de ML nunca llegan a producción. Se quedan en notebooks, en laptops, en repositorios que nadie mira. Y el verdadero trabajo —deploy, monitoring, maintenance— es lo que el 85% ignora porque prefiere quedarse en la zona de confort de Jupyter.</p>
     <p>Hoy vamos a hablar de "The Last Mile" de ML: cómo pasar del modelo en tu laptop a producción, cómo monitorear para detectar drift, cómo hacer A/B testing, y cómo el 15% que sí hace esto bien está dejando atrás al 85%.</p>
 
     <h2>La Arquitectura de un Sistema ML en Producción</h2>
@@ -162,7 +162,7 @@ nav {
       <li><strong>Model Server:</strong> Sirve predicciones con baja latencia</li>
       <li><strong>Feature Store:</strong> Gestiona features para training e inference</li>
       <li><strong>Model Registry:</strong> Versiona modelos y metadatos</li>
-      <li><strong>Monitoring:</strong> Detecta drift, degrdación de performance</li>
+      <li><strong>Monitoring:</strong> Detecta drift, degradación de performance</li>
       <li><strong>CI/CD:</strong> Automatiza deployment de nuevos modelos</li>
     </ul>
 
@@ -171,6 +171,7 @@ nav {
 from typing import List, Dict, Optional, Any, Callable
 from datetime import datetime, timedelta
 from enum import Enum
+import os
 import pickle
 import hashlib
 import json
@@ -261,6 +262,7 @@ class ModelRegistry:
     
     def __init__(self, storage_path: str = "./models"):
         self.storage_path = storage_path
+        os.makedirs(storage_path, exist_ok=True)
         self.models: Dict[str, ModelVersion] = {}
         self.production_model: Optional[str] = None
         self.staging_model: Optional[str] = None
@@ -371,7 +373,7 @@ class DriftDetector:
                     "std": self._std(values)
                 }
         
-        # Calcular drift (PSI - Population Stability Index)
+        # Calcular drift (versión simple; el PSI real compara histogramas por bins)
         drift_scores = {}
         for key in self.baseline_stats.keys():
             if key in current_stats:
@@ -383,7 +385,7 @@ class DriftDetector:
                     drift = abs(current["mean"] - baseline["mean"]) / abs(baseline["mean"])
                     drift_scores[key] = drift
         
-        # PSI para predicción
+        # Drift de la predicción (misma métrica simple)
         if self.current_window:
             preds = [s["prediction"] for s in self.current_window]
             pred_mean = sum(preds) / len(preds)
@@ -460,6 +462,11 @@ class MLServer:
             features_used=list(features.keys())
         )
 
+class DummyModel:
+    """Modelo de juguete (a nivel de módulo para poder serializarlo con pickle)."""
+    def predict(self, X):
+        return [0.85] * len(X)
+
 # Ejemplo de uso
 def demo_ml_pipeline():
     """Demuestra pipeline completo de ML production."""
@@ -480,14 +487,9 @@ def demo_ml_pipeline():
         feature_store.register_feature(feat, [stats["mean"]] * 100)
     
     drift_detector = DriftDetector(baseline_stats)
-    server = MLServer(registry, feature_store, drift_detector)
     
     # 2. Entrenar y registrar modelo
     # (En producción real, esto vendría de un pipeline de training)
-    class DummyModel:
-        def predict(self, X):
-            return [0.85] * len(X)
-    
     dummy_model = DummyModel()
     registry.register_model(
         model=dummy_model,
@@ -500,6 +502,9 @@ def demo_ml_pipeline():
     
     # 3. Promover a producción
     registry.promote_to_production("v1.0.0")
+    
+    # El server carga el modelo en producción al arrancar, así que va después de promover
+    server = MLServer(registry, feature_store, drift_detector)
     
     # 4. Hacer predicciones
     features = {"age": 32, "income": 55000, "tenure": 18}
@@ -528,7 +533,7 @@ def demo_ml_pipeline():
     <h2>Los 3 Errores Que el 85% Comete</h2>
 
     <h3>Error 1: No Tener Feature Store</h3>
-    <p>El error más común. La gente entrena con features bonitas en pandas, y luego en producción las calcula diferente — o no las calcula du all. Training-serving skew es el asesino silencioso de modelos en producción.</p>
+    <p>El error más común. La gente entrena con features bonitas en pandas, y luego en producción las calcula diferente — o no las calcula en absoluto. Training-serving skew es el asesino silencioso de modelos en producción.</p>
     <p><strong>¿Por qué está mal?</strong> Si las features que usas en training son diferentes de las que usas en inference, tu modelo está prediciendo con basura. Garbage in, garbage out — pero de forma sutil y difícil de detectar.</p>
     <p><strong>La solución:</strong> Usa un feature store (Feast, Tecton, o built-in) que sirva las mismas features para training e inference.</p>
     <pre><code class="language-python">class SimpleFeatureStore:
@@ -721,8 +726,8 @@ class ABTestManager:
         
         self.tests[test_id] = config
         self.results[test_id] = {
-            "control": {"predictions": [], "labels": []},
-            "treatment": {"predictions": [], "labels": []}
+            "control": {"predictions": [], "labels": [], "labeled_predictions": []},
+            "treatment": {"predictions": [], "labels": [], "labeled_predictions": []}
         }
         
         return config
@@ -762,6 +767,7 @@ class ABTestManager:
         self.results[test_id][variant]["predictions"].append(prediction)
         if label is not None:
             self.results[test_id][variant]["labels"].append(label)
+            self.results[test_id][variant]["labeled_predictions"].append(prediction)
     
     def evaluate_test(self, test_id: str) -> Dict:
         """Evalúa resultado de un A/B test."""
@@ -806,8 +812,11 @@ class ABTestManager:
         
         if control_labels and treatment_labels:
             # Calcular error si hay labels
-            control_error = sum((p - l) ** 2 for p, l in zip(control_preds, control_labels)) / len(control_labels)
-            treatment_error = sum((p - l) ** 2 for p, l in zip(treatment_preds, treatment_labels)) / len(treatment_labels)
+            # Solo las predicciones que tienen label (alineadas con sus labels)
+            control_labeled = res["control"]["labeled_predictions"]
+            treatment_labeled = res["treatment"]["labeled_predictions"]
+            control_error = sum((p - l) ** 2 for p, l in zip(control_labeled, control_labels)) / len(control_labels)
+            treatment_error = sum((p - l) ** 2 for p, l in zip(treatment_labeled, treatment_labels)) / len(treatment_labels)
             
             metrics["control_mse"] = control_error
             metrics["treatment_mse"] = treatment_error
@@ -836,7 +845,7 @@ def demo_ab_testing():
     print(f"Traffic: {test.traffic_percentage * 100}%")
     
     # Simular requests
-    for i in range(10000):
+    for i in range(20000):
         variant = manager.get_model_for_request("churn_model_v2")
         if variant:
             # Simular predicción

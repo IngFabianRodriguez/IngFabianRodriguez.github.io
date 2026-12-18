@@ -120,7 +120,7 @@ nav {
   <article class="article-body">
 <h2>🎯 Por Que State Space Models?</h2>
 <p>Hagale pues, parcero. Los transformers han dominado deep learning por años, pero tienen un problema fundamental: la complejidad es O(n²) en la longitud de secuencia. Para secuencias de 1M tokens esto es prohibitive. State Space Models (SSMs) prometen O(n) linear — permitiendo procesar secuencias extremadamente largas de manera eficiente.</p>
-<p>SSMs no son nuevos: vienen de la teoría de control y sistemas dinámicos. Lo nuevo es que мы渗ns aprenderlos end-to-end con deep learning, dando origen a arquitecturas como Mamba que compiten con transformers.</p>
+<p>SSMs no son nuevos: vienen de la teoría de control y sistemas dinámicos. Lo nuevo es que podemos aprenderlos end-to-end con deep learning, dando origen a arquitecturas como Mamba que compiten con transformers.</p>
 <hr>
 <h2>📐 La Matematica De SSMs</h2>
 <p>Un State Space Model continuo representa un sistema dinámico:</p>
@@ -136,7 +136,7 @@ nav {
 <p>Para hacer esto discreto (computable), discretizamos con un paso $\Delta$:</p>
 <p>$$x_{t} = \bar{\mathbf{A}}x_{t-1} + \bar{\mathbf{B}}u_t$$</p>
 <p>$$y_t = \mathbf{C}x_t + \mathbf{D}u_t$$</p>
-<p>con $\bar{\mathbf{A}} = e^{\mathbf{A}\Delta}$ y $\bar{\mathbf{B}} = \mathbf{A}^{-1}(e^{\mathbf{A}\Delta} - I)\mathbf{B}\Delta$.</p>
+<p>con $\bar{\mathbf{A}} = e^{\mathbf{A}\Delta}$ y $\bar{\mathbf{B}} = \mathbf{A}^{-1}(e^{\mathbf{A}\Delta} - I)\mathbf{B}$ (zero-order hold).</p>
 <hr>
 <h2>🔄 La Conexion Con RNNs</h2>
 <p>Un SSM es esencialmente una RNN sofisticada. La diferencia clave: los parámetros A, B, C son learned y optimizados, no fija. Esto permite que el modelo aprenda representaciones de estado óptimas.</p>
@@ -147,6 +147,7 @@ nav {
 <h2>🔬 Implementacion de SSM Basico</h2>
 <pre><code class="language-python">import torch
 import torch.nn as nn
+import math
 import torch.nn.functional as F
 import numpy as np
 
@@ -165,24 +166,24 @@ class StateSpaceModel(nn.Module):
         # C: matriz de salida (1 x d_state)
         # D: skip connection (scalar)
         
-        # Inicialización tipo HiPPO (para buena memoria)
+        # Inicialización simple: autovalores reales negativos (estables)
+        # (HiPPO real usa una matriz estructurada específica)
         A = np.zeros((d_state, d_state), dtype=np.float32)
         for i in range(d_state):
             for j in range(d_state):
                 if i >= j:
                     A[i, j] = -(i + 1)
-        A = A / (dt_max - dt_min) * 0.5  # Escala
         
         self.A = nn.Parameter(torch.tensor(A, dtype=torch.float32))
         self.B = nn.Parameter(torch.randn(d_state, 1) * 0.1)
         self.C = nn.Parameter(torch.randn(1, d_state) * 0.1)
         self.D = nn.Parameter(torch.zeros(1))
         
-        # Paso de discretización aprendible
-        self.log_dt = nn.Parameter(torch.tensor(0.0))
+        # Paso de discretización aprendible, inicializado entre dt_min y dt_max
+        self.log_dt = nn.Parameter(torch.tensor(math.log((dt_min * dt_max) ** 0.5)))
     
     def discretize(self):
-        """Discretiza las matrices contínuas usando zero-order hold."""
+        """Discretiza las matrices continuas (aproximación de Euler de zero-order hold)."""
         dt = torch.exp(self.log_dt)
         # A_discreto = exp(A * dt) ≈ I + A * dt (para dt pequeño)
         I = torch.eye(self.d_state, device=self.A.device)
@@ -209,7 +210,7 @@ class StateSpaceModel(nn.Module):
             h = A_bar @ h.unsqueeze(-1) + B_bar @ u_t.unsqueeze(-1)
             h = h.squeeze(-1)  # [batch, d_state]
             
-            y_t = self.C @ h.unsqueeze(-1) + self.D * u_t
+            y_t = (self.C @ h.unsqueeze(-1)).squeeze(-1) + self.D * u_t  # [batch, 1]
             outputs.append(y_t.squeeze(-1))
         
         output = torch.stack(outputs, dim=1)  # [batch, seq_len]
@@ -262,15 +263,11 @@ print(f"Final state shape: {final_state.shape}")</code></pre>
         self.x_proj = nn.Linear(self.d_inner, d_state * 2 + 1, bias=False)  # B, C, dt
         self.out_proj = nn.Linear(self.d_inner, d_model, bias=False)
         
-        # Inicialización de A (HiPPO)
-        A = np.zeros((d_state, self.d_inner), dtype=np.float32)
-        for i in range(d_state):
-            for j in range(self.d_inner):
-                if i >= j:
-                    A[i, j] = -(i + 1) * (j + 1)
-        self.A_log = nn.Parameter(torch.tensor(A, dtype=torch.float32))
+        # Inicialización de A (S4D-real, como en el Mamba original): A = -exp(A_log) con A_log = log(1..d_state)
+        A = torch.arange(1, d_state + 1, dtype=torch.float32).unsqueeze(1).repeat(1, self.d_inner)
+        self.A_log = nn.Parameter(torch.log(A))  # [d_state, d_inner]
         
-        self.dt_bias = nn.Parameter(torch.zeros(d_state))
+        self.dt_bias = nn.Parameter(torch.zeros(1))
     
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
@@ -314,7 +311,7 @@ print(f"Final state shape: {final_state.shape}")</code></pre>
         La implementación real usa parallel scan algorithm.
         """
         # Esta es una versión simplificada
-        # La implementación real usa torch.scan con parallel scan
+        # La implementación real es un kernel CUDA fusionado con parallel scan
         batch_size, seq_len, d_inner = x.shape
         d_state = A.shape[0]
         
@@ -325,7 +322,7 @@ print(f"Final state shape: {final_state.shape}")</code></pre>
             # Selección de parámetros en tiempo t
             B_t = B[:, t, :]  # [batch, d_state]
             C_t = C[:, t, :]  # [batch, d_state]
-            dt_t = dt[:, t, None]  # [batch, 1]
+            dt_t = dt[:, t, None, None]  # [batch, 1, 1]
             
             # Discretizar
             dA = torch.exp(dt_t * A)  # [d_state, d_inner]
@@ -348,10 +345,10 @@ print(f"Input: {x.shape}")
 print(f"Output: {y.shape}")</code></pre>
 <hr>
 <h2>📊 SSM vs Transformer</h2>
-<h3>Complexidad</h3>
+<h3>Complejidad</h3>
 <p>$$O_{transformer} = O(n^2 \cdot d) \quad \text{(attention)}$$
 $$O_{SSM} = O(n \cdot d \cdot d_{state}) \quad \text{(linear scan)}$$</p>
-<p>Para secuencias largas (n >> d * d_state), SSM es dramatically más eficiente.</p>
+<p>Para secuencias largas (n >> d_state), SSM es dramatically más eficiente.</p>
 <h3>Trade-offs</h3>
 <ul>
 <li><strong>SSM</strong>: O(n) en inference, pero no tiene access exacto a tokens anteriores como attention</li>
@@ -369,7 +366,7 @@ $$O_{SSM} = O(n \cdot d \cdot d_{state}) \quad \text{(linear scan)}$$</p>
 <hr>
 <h2>⚠️ Limitaciones Actuales</h2>
 <h3>📝 Copy Task Difficulty</h3>
-<p>SSMs struggle con tareas que requieren copiar exactamente un token visto hace mucho. Por ejemplo: "记住: ABC... [10K tokens]... 记住: ABC" — el modelo debe copiar ABC exactamente. Attention puede hacer esto trivialmente, SSM tiene dificultad.</p>
+<p>SSMs struggle con tareas que requieren copiar exactamente un token visto hace mucho. Por ejemplo: "Recuerda: ABC... [10K tokens]... Recuerda: ABC" — el modelo debe copiar ABC exactamente. Attention puede hacer esto trivialmente, SSM tiene dificultad.</p>
 <h3>🎯 Benchmarks Mixtos</h3>
 <p>En algunos benchmarks Mamba iguala o supera transformers, pero en otros (especialmente tareas que requieren matching preciso) pierde. La combinación con attention (Jamba-style) parece ser el futuro.</p>
 <hr>
@@ -382,7 +379,7 @@ $$O_{SSM} = O(n \cdot d \cdot d_{state}) \quad \text{(linear scan)}$$</p>
 <li><strong>Futuro</strong>: Arquitecturas híbridas SSM + Attention</li>
 </ul>
 <p>El campo está evolucionando rápido. La pregunta no es "SSM vs Transformer" sino cómo combinar lo mejor de ambos mundos.</p>
-<p>Mañana en el Día 307 hablamos de <strong>Flash Attention</strong> — cómo hacer attention 10x más rápido. Va a estar锋利.</p>
+<p>Mañana en el Día 307 hablamos de <strong>LLM Semantic Search</strong> — cómo buscar por significado y no por palabras exactas. Va a estar muy bueno.</p>
 <hr>
 <p><em>#365DaysOfAI #StateSpaceModels #Mamba #SSM #DeepLearning #Architecture</em></p>
   </article>

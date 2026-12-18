@@ -129,7 +129,7 @@ $$n_{input} = 2{,}000 \times 100{,}000 = 2 \times 10^{8} \text{ tokens input}$$
 $$n_{output} = 800 \times 100{,}000 = 8 \times 10^{7} \text{ tokens output}$$
 <p>A precios vigentes de GPT-4o (<span class="usd">$</span>2.50 por millon de input, <span class="usd">$</span>10.00 por millon de output):</p>
 $$C = \frac{2 \times 10^{8} \times \$2.50 + 8 \times 10^{7} \times \$10.00}{10^{6}} = \$500 + \$800 = \$1{,}300 / \text{mes}$$
-<p>Eso no es exagerado, eso es un SaaS B2B pequeno. Ahora multiplica por un millon de usuarios con cinco consultas al dia y termina mirando una factura de medio millon de dolares al mes que nadie en el equipo supo modelar. Y eso sin retries, sin embeddings, sin razonamiento.</p>
+<p>Eso no es exagerado, eso es un SaaS B2B pequeno. Ahora multiplica por un millon de usuarios con cinco consultas al dia y termina mirando una factura de casi dos millones de dolares al mes (150 millones de llamadas a unos <span class="usd">$</span>0.013 cada una) que nadie en el equipo supo modelar. Y eso sin retries, sin embeddings, sin razonamiento.</p>
 <p>En este articulo vamos a abrir esa caja negra. Vamos a hacer las cuentas que el blog corporativo de OpenAI no te hace, escribir codigo production-ready para medir, alertar y optimizar, y desmontar los mitos de "ahorra el 90% cambiando de modelo" (a veces si, a veces es un placebo disfrazado de optimizacion).</p>
 <h2>1. Anatomia matematica de una llamada a OpenAI</h2>
 <h3>1.1 La analogia cotidiana: la arepa industrial (version contable)</h3>
@@ -212,9 +212,9 @@ $$\text{ROI}_{LLM} = \frac{\text{Valor generado por outcome} - C_{mensual}}{\tex
 </tr>
 <tr>
   <td>o1-mini</td>
-  <td>$3.00</td>
-  <td>$12.00</td>
-  <td>$1.50</td>
+  <td>$1.10</td>
+  <td>$4.40</td>
+  <td>$0.55</td>
 </tr>
 </tbody>
 </table>
@@ -275,8 +275,8 @@ $$\text{ROI}_{LLM} = \frac{\text{Valor generado por outcome} - C_{mensual}}{\tex
   }
 }</code></pre>
 <p>Esto es lo que OpenAI te cobra. No hay componente oculto, pero tampoco hay forma de auditar si el conteo es correcto mas alla de confiar en su tok counter. Por eso necesitas tu propio conteo, lo vemos en la seccion 4. La regla de facturacion actual es:</p>
-$$C = (n_{regular} + n_{cached} \cdot 0.5 + n_{creation} \cdot 1.0) \cdot p_i + n_{output} \cdot p_o + n_{reasoning} \cdot p_o$$
-<p>Los tokens cacheados cuestan el 50% del precio normal, pero los tokens que se usan por primera vez (cache creation) cuestan 100% (y en algunos tiers un pequeno cargo extra de escritura). Cada vez que rotas el prefijo del prompt, invalidas el cache y arrancas de cero.</p>
+$$C = (n_{regular} + n_{cached} \cdot 0.5 + n_{creation} \cdot 1.0) \cdot p_i + n_{output} \cdot p_o$$
+<p>Los tokens cacheados cuestan el 50% del precio normal, pero los tokens que se usan por primera vez (cache creation) cuestan 100% (y en algunos tiers un pequeno cargo extra de escritura). Cada vez que rotas el prefijo del prompt, invalidas el cache y arrancas de cero. Ojo: <code>completion_tokens</code> ya incluye los <code>reasoning_tokens</code> (el desglose es un subconjunto), asi que no se suman aparte: en el ejemplo de arriba el output facturable son 450 tokens, no 650.</p>
 <h2>3. Uso directo: leyendo el pricing de OpenAI</h2>
 <p>El pricing real no se lee en una tabla estatica. OpenAI publica un <a href="https://openai.com/api/pricing">pricing calculator</a> que te deja estimar el costo mensual segun tokens. Pilas con esto: lo que esta en la tabla de marketing es la tarifa base; los descuentos por volumen existen a partir de cierto umbral y se negocian caso a caso. Lo que te ofrezcan en una llamada, no lo publiques en un slide compartido o te cae el procurement y pierdes el descuento.</p>
 <p>Para hacer cuentas rapidas en consola:</p>
@@ -333,7 +333,7 @@ monthly_no_cache = estimate_monthly_cost(
     p_output=10.00,
 )
 print(f"GPT-4o sin cache: ${monthly_no_cache}")</code></pre>
-<p>Con cache hit del 60% ahorras ~<span class="usd">$</span>575/mes en este escenario, lo que extrapolado a un millon de llamadas son <span class="usd">$</span>5.750/mes. Eso paga el sueldo de un junior.</p>
+<p>Con cache hit del 60% ahorras ~<span class="usd">$</span>187/mes en este escenario (de ~<span class="usd">$</span>1.225 a ~<span class="usd">$</span>1.037), lo que extrapolado a un millon de llamadas son ~<span class="usd">$</span>1.875/mes. Eso paga el sueldo de un junior.</p>
 <h2>4. Implementacion production-ready</h2>
 <p>Donde la mayoria se queda en "ya se la formula". Ahora viene la parte donde uno se embolata.</p>
 <h3>4.1 Tipos: el lenguaje del dinero</h3>
@@ -385,10 +385,15 @@ class ModelPricing:
                 p_reasoning=Decimal("60.00"),
             ),
             ModelTier.O1_MINI: cls(
-                p_input=Decimal("3.00"),
-                p_output=Decimal("12.00"),
-                p_cached_input=Decimal("1.50"),
-                p_reasoning=Decimal("12.00"),
+                p_input=Decimal("1.10"),
+                p_output=Decimal("4.40"),
+                p_cached_input=Decimal("0.55"),
+                p_reasoning=Decimal("4.40"),
+            ),
+            ModelTier.GPT_4_TURBO: cls(
+                p_input=Decimal("10.00"),
+                p_output=Decimal("30.00"),
+                p_cached_input=Decimal("10.00"),  # sin descuento por cache
             ),
         }
         return prices[model]
@@ -410,7 +415,8 @@ class TokenUsage:
 
     @property
     def total_output_tokens(self) -&gt; int:
-        return self.completion_tokens + self.reasoning_tokens
+        # completion_tokens ya incluye los reasoning_tokens
+        return self.completion_tokens
 
     @classmethod
     def from_api_response(cls, usage: dict) -&gt; TokenUsage:
@@ -872,7 +878,7 @@ calc = CostCalculator()
 trivial_usage = TokenUsage(prompt_tokens=500, completion_tokens=100)
 research_usage = TokenUsage(
     prompt_tokens=500,
-    completion_tokens=100,
+    completion_tokens=2100,  # 100 visibles + 2000 de razonamiento
     reasoning_tokens=2000,
 )
 
@@ -882,7 +888,7 @@ research_cost = calc.calculate(ModelTier.O1, research_usage)
 print(f"Trivial (GPT-4o-mini): ${trivial_cost}")
 print(f"Research (o1): ${research_cost}")
 print(f"Ratio: {research_cost / trivial_cost:.0f}x")</code></pre>
-<p>El ratio te dice algo brutal: una sola query "compleja" a o1 puede costar 500 queries triviales a GPT-4o-mini. Si tu sistema embutio complejidad sin discriminar, te quiebras.</p>
+<p>El ratio te dice algo brutal: una sola query "compleja" a o1 puede costar casi 1.000 queries triviales a GPT-4o-mini. Si tu sistema embutio complejidad sin discriminar, te quiebras.</p>
 <h2>6. Debugging: cuando la factura llega y no cuadra</h2>
 <p><strong>Sintoma 1: el costo subio 10x de un dia para otro sin razon aparente.</strong></p>
 <p>Diagnostico mas probable: algun deploy metio un system prompt gigante o rompio el cache. Verificar:</p>
@@ -911,7 +917,7 @@ if today.total_cost &gt; yesterday.total_cost * 5:
     )[:3]:
         print(f"  {model}: ${cost}")</code></pre>
 <p><strong>Sintoma 2: el output se siente mas caro de lo esperado.</strong></p>
-<p>Si $\text{output} / \text{input} > 2.0$, tienes un problema de verbosidad. El modelo esta escribiendo novelas en vez de responder estructurado.</p>
+<p>Si $\text{output} / \text{input} &gt; 0.5$, tienes un problema de verbosidad. El modelo esta escribiendo novelas en vez de responder estructurado.</p>
 <pre><code class="language-python"># debug/output_ratio.py
 def output_input_ratio(breakdown) -&gt; float:
     if breakdown.total_input_tokens == 0:
@@ -921,7 +927,7 @@ def output_input_ratio(breakdown) -&gt; float:
 # Si ratio &gt; 0.5 en generacion, revisa tus prompts.
 # Si ratio &lt; 0.1, probablemente estas clasificando/etiquetando bien.</code></pre>
 <p><strong>Sintoma 3: el <code>cached_tokens</code> nunca crece.</strong></p>
-<p>Si configuraste prompt caching pero $\text{cached} / \text{prompt} < 0.3$, hay tres causas posibles:</p>
+<p>Si configuraste prompt caching pero $\text{cached} / \text{prompt} &lt; 0.3$, hay tres causas posibles:</p>
 <ol>
   <li>Tu prefijo cambia entre requests (revisa que el system prompt vaya PRIMERO y no tenga timestamps).</li>
   <li>Estas rotando a otro modelo entre requests (cache es por modelo).</li>

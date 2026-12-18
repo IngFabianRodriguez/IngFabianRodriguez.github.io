@@ -119,13 +119,13 @@ nav {
 
   <article class="article-body">
     <h2>Intro — El Problema de Fine-tuning Todo</h2>
-    <p>Qué tal, parce. Día 314. Hoy vamos a hablar de Adapter Methods, que son una familia de técnicas para adaptar modelos pre-entrenados sin modificar todos sus parámetros. El problema con fine-tuning tradicional es que actualiza TODOS los parámetros del modelo. Si usted quiere que su modelo de 7B parámetros sepa algo nuevo, tiene que actualizar 7B números. Los adapters le permiten actualizar solo unos pocos millones.</p>
+    <p>Qué tal, parce. Día 314. Hoy vamos a hablar de Adapter Methods, que son una familia de técnicas para adaptar modelos pre-entrenados sin modificar todos sus parámetros. El problema con fine-tuning tradicional es que actualiza TODOS los parámetros del modelo. Si usted quiere que su modelo de 7B parámetros sepa algo nuevo, tiene que actualizar 7B números. Los adapters le permiten actualizar solo una fracción pequeña (típicamente 1-3%).</p>
 
     <p>Piénselo como aprender un nuevo idioma: no necesita cambiar cómo funciona su cerebro completo, solo agregar nuevas conexiones neurales. Los adapters son esas nuevas conexiones.</p>
 
     <h2>Arquitectura de un Adapter</h2>
     <p>Un adapter básico es un módulo pequeño que se inserta en cada capa del transformer:</p>
-    <p>$$h_{new} = h_{old} + f(W_{down} \cdot h_{old}) \cdot W_{up}$$</p>
+    <p>$$h_{new} = h_{old} + W_{up} \cdot f(W_{down} \cdot h_{old})$$</p>
     <p>donde:</p>
     <ul>
       <li><strong>$W_{down}$</strong>: Proyección hacia dimensión menor (bottleneck)</li>
@@ -136,7 +136,11 @@ nav {
     <h2>Tipos de Adapters</h2>
     <h3>Bottleneck Adapter</h3>
     <p>El adapter tradicional con bottleneck:</p>
-    <pre><code class="language-python">class BottleneckAdapter(nn.Module):
+    <pre><code class="language-python">import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class BottleneckAdapter(nn.Module):
     def __init__(self, d_model, reduction_factor=16):
         super().__init__()
         bottleneck_dim = d_model // reduction_factor  # ej: 4096 / 16 = 256
@@ -192,12 +196,12 @@ nav {
         h = self.up_project(h)
         return x + self.gamma * h</code></pre>
 
-    <h2>Compilación de Adapters</h2>
-    <p>Un problema con múltiples adapters es que cada uno puede interferir con los otros. CompILATE propone un método para combinarlos:</p>
-    <p>$$\alpha_i = \text{softmax}(W_\alpha [h; p_i])$$</p>
-    <p>donde $p_i$ es el vector de prompt para el adapter $i$.</p>
+    <h2>Combinando Adapters con un Router</h2>
+    <p>Un problema con múltiples adapters es que cada uno puede interferir con los otros. Una opción es un router aprendido que pondera sus salidas (idea tipo mixture-of-adapters):</p>
+    <p>$$\alpha = \text{softmax}(W_\alpha [h; p])$$</p>
+    <p>donde $p$ es un vector que identifica la tarea (de tamaño igual al número de adapters).</p>
 
-    <pre><code class="language-python">class CompILATEAdapter(nn.Module):
+    <pre><code class="language-python">class MixtureOfAdapters(nn.Module):
     def __init__(self, d_model, num_adapters, reduction_factor=16):
         super().__init__()
         self.num_adapters = num_adapters
@@ -222,10 +226,9 @@ nav {
     
     def forward(self, x, task_prompts=None):
         # Calcular pesos de combinación
-        if task_prompts is not None:
-            combined = torch.cat([x, task_prompts], dim=-1)
-        else:
-            combined = x
+        if task_prompts is None:
+            task_prompts = x.new_zeros(x.shape[0], self.num_adapters)
+        combined = torch.cat([x, task_prompts], dim=-1)
         
         weights = self.router(combined)  # [batch, num_adapters]
         weights = torch.softmax(weights, dim=-1)
@@ -244,16 +247,10 @@ nav {
         super().__init__()
         self.num_tasks = num_tasks
         
-        # Query para atención
+        # Query viene del estado actual; keys y values, de la salida de cada adapter
         self.query = nn.Linear(d_model, d_model)
-        
-        # Llaves y valores de cada adapter (pre-computados)
-        self.adapter_keys = nn.ParameterList([
-            nn.Parameter(torch.randn(d_model)) for _ in range(num_tasks)
-        ])
-        self.adapter_values = nn.ParameterList([
-            nn.Parameter(torch.randn(d_model)) for _ in range(num_tasks)
-        ])
+        self.key = nn.Linear(d_model, d_model)
+        self.value = nn.Linear(d_model, d_model)
     
     def forward(self, x, adapter_outputs):
         """
@@ -263,29 +260,28 @@ nav {
         # Query del estado actual
         q = self.query(x)  # [batch, seq, d_model]
         
-        # Calcular atención sobre adapters
-        attn_scores = torch.einsum('bsd,bd->bs', q, self.adapter_keys)
-        attn_weights = F.softmax(attn_scores, dim=-1)
+        # Atención por token sobre las salidas de los adapters
+        outs = torch.stack(adapter_outputs, dim=2)  # [batch, seq, num_tasks, d_model]
+        k = self.key(outs)
+        v = self.value(outs)
+        attn_scores = torch.einsum('bsd,bsnd->bsn', q, k) / q.shape[-1] ** 0.5
+        attn_weights = F.softmax(attn_scores, dim=-1)  # [batch, seq, num_tasks]
         
-        # Combinar outputs de adapters
-        fused = torch.zeros_like(x)
-        for i, adapter_out in enumerate(adapter_outputs):
-            fused += attn_weights[:, i:i+1] * adapter_out
-        
-        return fused</code></pre>
+        # Combinar valores de los adapters
+        return torch.einsum('bsn,bsnd->bsd', attn_weights, v)</code></pre>
 
     <h2>Adapters vs LoRA</h2>
     <p>Comparando los dos enfoques:</p>
     <ul>
       <li><strong>LoRA</strong>: $h = W_0 x + BAx$ donde $B \in \mathbb{R}^{d \times r}$, $A \in \mathbb{R}^{r \times k}$</li>
-      <li><strong>Adapter</strong>: $h = W_0 x + f(W_{down}W_{up})x$ con no linealidad</li>
+      <li><strong>Adapter</strong>: $h = h_0 + W_{up} f(W_{down} h_0)$ con $h_0 = W_0 x$, con no linealidad</li>
     </ul>
-    <p>LoRA es más parameter-efficient para atención, adapters son más expresivos pero más pesados.</p>
+    <p>LoRA es más parameter-efficient para atención, adapters son más expresivos pero más pesados. Además, LoRA se puede fusionar en $W_0$ y no añade latencia en inferencia; un adapter sí agrega cómputo en cada capa.</p>
 
     <h2>Errores Comunes</h2>
     <h3>Error 1: Poner Adapters en Todas las Capas</h3>
     <p><strong>El error</strong>: Insertar adapters en cada capa del modelo. Esto puede causar sobreajuste y ralentizar la inferencia.</p>
-    <p><strong>El fix</strong>: Solo poner adapters en las últimas N capas o en las capas de atención. Experimente con 2-4 capas para modelos grandes.</p>
+    <p><strong>El fix</strong>: Solo poner adapters en las últimas N capas o en las capas de atención. Experimente quitando los de las primeras capas (AdapterDrop muestra que casi no se pierde calidad).</p>
 
     <h3>Error 2: No Usar Inicialización Cero</h3>
     <p><strong>El error</strong>: Inicializar los pesos del adapter aleatoriamente. Esto puede destruir la representación pre-entrenada al inicio del entrenamiento.</p>
@@ -301,7 +297,7 @@ nav {
       <li><strong>Bottleneck adapter</strong>: Proyección down-up con activación</li>
       <li><strong>Parallel adapter</strong>: En paralelo con atención</li>
       <li><strong>LayerScale</strong>: Escalado por capa</li>
-      <li><strong>CompILATE</strong>: Combina múltiples adapters dinámicamente</li>
+      <li><strong>Mixture of adapters</strong>: Combina múltiples adapters con un router</li>
       <li><strong>AdapterFusion</strong>: Atención sobre outputs de adapters</li>
     </ul>
 

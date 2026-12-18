@@ -156,7 +156,7 @@ class QueryExpansionRetriever:
         """
         prompt = f"""Given the following query, generate {n_expansions} different 
         reformulations that capture different aspects or interpretations.
-        Return them as a JSON array of strings.
+        Return them as a JSON object with a single key "queries" whose value is an array of strings.
         
         Query: {query}
         
@@ -171,7 +171,7 @@ class QueryExpansionRetriever:
         
         import json
         expansions = json.loads(response.choices[0].message.content)
-        return list(expansions.values())[:n_expansions]
+        return expansions["queries"][:n_expansions]
     
     def vector_search(self, query, top_k=50):
         """Busqueda por embeddings."""
@@ -234,7 +234,7 @@ retriever = QueryExpansionRetriever(documents, embedder)
 results = retriever.search("optimizacion de queries PostgreSQL", top_k=10)</code></pre>
 
     <h2>Multi-Method Retrieval: No Confies en Solo Uno</h2>
-    <p>El error del 60%: usar solo embeddings o solo BM25. La realidad: diferentes methods rinden mejor para diferentes queries. La solucion: multi-method retrieval con learned fusion.</p>
+    <p>El error mas comun: usar solo embeddings o solo BM25. La realidad: diferentes methods rinden mejor para diferentes queries. La solucion: multi-method retrieval con fusion ponderada.</p>
     <pre><code class="language-python">class MultiMethodRetriever:
     """
     Combina multiples metodos de retrieval:
@@ -280,7 +280,7 @@ results = retriever.search("optimizacion de queries PostgreSQL", top_k=10)</code
     
     def search(self, query, top_k=20, method_weights=None):
         """
-        Retrieval con weights aprendidos para cada metodo.
+        Retrieval con pesos configurables para cada metodo (ajustalos con tu test set).
         """
         if method_weights is None:
             method_weights = {"dense": 0.4, "sparse": 0.3, "keyword": 0.3}
@@ -296,10 +296,11 @@ results = retriever.search("optimizacion de queries PostgreSQL", top_k=10)</code
         
         # Sparse retrieval
         if self.sparse_retriever:
-            results = self.sparse_retriever.search(query, top_k=top_k)
-            for rank, (idx, score) in enumerate(results):
+            bm25_scores = self.sparse_retriever.get_scores(query.lower().split())  # BM25Okapi
+            top_indices = np.argsort(bm25_scores)[::-1][:top_k]
+            for rank, idx in enumerate(top_indices):
                 fused_scores[idx] = fused_scores.get(idx, 0) + \
-                    method_weights["sparse"] * score / np.log(rank + 2)
+                    method_weights["sparse"] * float(bm25_scores[idx]) / np.log(rank + 2)
         
         # Keyword search
         results = self.keyword_search(query, top_k=top_k)
@@ -327,7 +328,7 @@ results = multi.search("PostgreSQL query optimization", top_k=10)</code></pre>
     <p>Hay varias formas de fusionar scores de multiples retrieval methods. La mas robusta: Reciprocal Rank Fusion (RRF) y CombMNZ.</p>
     <pre><code class="language-python">def reciprocal_rank_fusion(results_lists, k=60):
     """
-    Reciprocal Rank Fusion: combina rankings multiplicando por 1/(k+rank).
+    Reciprocal Rank Fusion: combina rankings sumando 1/(k+rank) de cada lista.
     
     k=60 es el estandar (constante de suavizado).
     """
@@ -344,9 +345,9 @@ results = multi.search("PostgreSQL query optimization", top_k=10)</code></pre>
 
 def combmnz_fusion(results_lists):
     """
-    CombMNZ (Combination with Multiple Normalized Scores):
-    Suma los scores normalizados multiplicado por el numero de 
-    metodos que retornaron el documento.
+    CombMNZ (CombSUM x Number of Non-zero):
+    Suma los scores normalizados (min-max por lista) y lo multiplica por el
+    numero de metodos que retornaron el documento.
     
     Bonus: documentos retornados por mas metodos obtienen mayor score.
     """
@@ -354,6 +355,8 @@ def combmnz_fusion(results_lists):
     method_count = {}
     
     for results in results_lists:
+        scores = [r["score"] for r in results]
+        min_score, max_score = min(scores), max(scores)
         for result in results:
             doc_id = result["document"]
             normalized = (result["score"] - min_score) / (max_score - min_score + 1e-8)
@@ -370,9 +373,9 @@ def combmnz_fusion(results_lists):
 
 def distribution_based_fusion(results_lists):
     """
-    Distribution-Based Score Fusion (DBSF):
-    Convierte scores a percentiles y promedia.
-    Robusto a outliers en scores.
+    Variante simple de fusion por distribucion:
+    convierte scores a percentiles y promedia. Robusto a outliers.
+    (El DBSF de Qdrant normaliza cada lista con media +/- 3 desviaciones estandar.)
     """
     all_scores = []
     doc_scores = {}
@@ -518,7 +521,7 @@ keyword_results = keyword_search(query)
 fused = reciprocal_rank_fusion([dense_results, sparse_results, keyword_results])</code></pre>
 
     <h3>Error 3: No Evaluar Recall</h3>
-    <p><strong>El problema:</strong> Sin medir recall, no sabes quantos documentos relevantes estas perdiendo. Puedes tener precision del 90% pero recall del 20%.</p>
+    <p><strong>El problema:</strong> Sin medir recall, no sabes cuantos documentos relevantes estas perdiendo. Puedes tener precision del 90% pero recall del 20%.</p>
     <p><strong>La solucion:</strong> Crear ground truth con documentos relevantes para cada query y medir Recall@K y MRR.</p>
     <pre><code class="language-python"># Wrong: solo mirar precision
 results = retriever.search(query, top_k=10)

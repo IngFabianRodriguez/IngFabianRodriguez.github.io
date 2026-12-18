@@ -119,31 +119,31 @@ nav {
 
   <article class="article-body">
 <h2>☕ Intro</h2>
-<p>Qué más, parcero. Día 317 y hoy hablamos de PPO — Proximal Policy Optimization. Si has estado haciendo reinforcement learning, probablemente ya has escuchado de esto. Y si no, hoy te explico por qué el 90% de los papers de RL usan PPO como baseline y por qué es el algoritmo que el 85% de la gente implementa sin entender bien la magia detrás del "clip".</p>
+<p>Qué más, parcero. Día 317 y hoy hablamos de PPO — Proximal Policy Optimization. Si has estado haciendo reinforcement learning, probablemente ya has escuchado de esto. Y si no, hoy te explico por qué la mayoría de los papers de RL usan PPO como baseline y por qué es un algoritmo que mucha gente implementa sin entender bien la magia detrás del "clip".</p>
 <p>PPO no es solo otro algoritmo de policy gradient. Es la solución a un problema fundamental: cómo actualizar la política sin que el entrenamiento explote. Y la respuesta — el clip — es elegantemente simple.</p>
 <hr>
 <h2>📐 El Problema con Policy Gradient Tradicional</h2>
 <p>En vanilla policy gradient, actualizamos la política en la dirección del gradiente:</p>
 <p>$$\nabla_\theta J(\theta) = \mathbb{E}_{\tau \sim \pi_\theta}[ \nabla_\theta \log \pi_\theta(a|s) \cdot R(\tau) ]$$</p>
 <p>Pero hay un problema grave: las actualizaciones pueden ser muy grandes y destruir una política que estaba funcionando bien. Es como si tu modelo aprendiera a jugar Atari perfectamente y de pronto, tras una actualización agresiva, solo sepa pulsar botones al azar.</p>
-<p>Esto se llama el <strong>credit assignment problem</strong> exacerbado: una actualización puede arruinar meses de entrenamiento.</p>
+<p>Es el problema de la sensibilidad al tamaño del paso: una sola actualización mala puede arruinar horas o días de entrenamiento, y como los datos se recolectan con la política actual, una política rota genera datos rotos.</p>
 <h3>La solución: Trust Region</h3>
-<p>Trust Region Policy Optimization (TRPO) propuso resolver esto limitando el tamaño de las actualizaciones. Pero TRPO tiene un problema práctico: es computacionalmente pesado porque usa constrain optimization con un solver separado.</p>
-<p>PPO简化 esto con una idea brillante: en lugar de un constraint, usa un clip en la función objetivo.</p>
+<p>Trust Region Policy Optimization (TRPO) propuso resolver esto limitando el tamaño de las actualizaciones. Pero TRPO tiene un problema práctico: es computacionalmente pesado porque resuelve una optimización con restricción (KL) usando gradiente conjugado y line search.</p>
+<p>PPO simplifica esto con una idea brillante: en lugar de un constraint, usa un clip en la función objetivo.</p>
 <hr>
 <h2>🔧 La Función Objetivo de PPO</h2>
 <p>La idea central de PPO es la "clipped surrogate objective". Definimos:</p>
 <p>$$L^{CLIP}(\theta) = \mathbb{E}_t \left[ \min\left( r_t(\theta) \cdot A_t, \text{clip}(r_t(\theta), 1-\epsilon, 1+\epsilon) \cdot A_t \right) \right]$$</p>
 <p>Donde:</p>
 <ul>
-<li><strong>$r_t(\theta) = \frac{\pi_\theta(a_t|s_t)}{\pi_{\theta_{old}}(a_t|s_t)}$</strong> es el ratio de probabilidad (新旧策略的概率比)</li>
+<li><strong>$r_t(\theta) = \frac{\pi_\theta(a_t|s_t)}{\pi_{\theta_{old}}(a_t|s_t)}$</strong> es el ratio de probabilidad entre la política nueva y la vieja</li>
 <li><strong>$\epsilon$</strong> es típicamente 0.1 o 0.2</li>
 <li><strong>$A_t$</strong> es el advantage estimate</li>
 </ul>
-<p>El clip asegura que si $r_t(\theta)$ se sale del rango $[1-\epsilon, 1+\epsilon]$, no import cuánto más improbable o probable sea la acción, el gradiente se vuelve cero.</p>
+<p>El clip asegura que si $r_t(\theta)$ se sale del rango $[1-\epsilon, 1+\epsilon]$ en la dirección que favorece el advantage, no importa cuánto más probable o improbable se vuelva la acción: el gradiente se vuelve cero.</p>
 <h3>Intuición Visual</h3>
 <p>Sin clip: si una acción era improbable ($\pi_{old}$ baja) pero resulta tener advantage positivo, el ratio $r_t$ puede volverse muy grande y causar una actualización gigante.</p>
-<p>Con clip: aunque $r_t$ sea muy grande, solo computamos el gradiente con el valor clippeado — la función es "flattened" fuera del rango $[\epsilon, 1+\epsilon]$.</p>
+<p>Con clip: aunque $r_t$ sea muy grande, solo computamos el gradiente con el valor clippeado — la función es "flattened" fuera del rango $[1-\epsilon, 1+\epsilon]$.</p>
 <pre><code class="language-python">"""
 PPO Clip Objective - Implementación simplificada
 """
@@ -204,7 +204,7 @@ def compute_advantages(rewards: np.ndarray, values: np.ndarray, gamma: float = 0
     
     # GAE computation
     last_advantage = 0
-    for t in reversed(range(n - 1)):
+    for t in reversed(range(n)):
         # TD error: δ_t = r_t + γV(s_{t+1}) - V(s_t)
         delta = rewards[t] + gamma * values[t + 1] - values[t]
         # A_t = δ_t + γλ A_{t+1}
@@ -260,7 +260,7 @@ class PPOTrainer:
             rewards: (n_steps,)
             values_old: (n_steps + 1,)
         """
-        states = batch['states']
+        states = torch.as_tensor(batch['states'], dtype=torch.float32)
         actions = batch['actions']
         old_log_probs = batch['old_log_probs']
         rewards = batch['rewards']
@@ -302,10 +302,10 @@ class PPOTrainer:
                 log_probs = torch.log_softmax(action_logits, dim=-1)
                 
                 # Log prob de las acciones tomadas
-                new_log_probs = log_probs.gather(1, mb_actions.unsqueeze(1)).squeeze()
+                new_log_probs = log_probs.gather(1, mb_actions.unsqueeze(1)).squeeze(1)
                 
                 # Value estimate
-                values_pred = self.value_network(mb_states).squeeze()
+                values_pred = self.value_network(mb_states).squeeze(-1)
                 
                 # 3. Compute PPO loss
                 policy_loss = ppo_clip_loss(
@@ -348,7 +348,7 @@ class PPOTrainer:
 <h3>Caso 1: Acción buena con advantage positivo</h3>
 <p>Si $A_t > 0$ (la acción fue mejor que el promedio):</p>
 <ul>
-<li>Queremos увеличить la probabilidad de esa acción</li>
+<li>Queremos aumentar la probabilidad de esa acción</li>
 <li>Si $r_t > 1+\epsilon$, el clip hace que no importe cuánto más probable sea — el gradiente se vuelve cero</li>
 <li>Esto previene que la política se vuelva too greedy demasiado rápido</li>
 </ul>
@@ -360,7 +360,8 @@ class PPOTrainer:
 </ul>
 <h3>El bound teórico</h3>
 <p>TRPO demuestra que bajo ciertas condiciones, podemos garantizar:</p>
-<p>$$J(\theta) \geq J(\theta_{old}) - \epsilon \cdot \text{kl}_{\text{max}}$$</p>
+<p>$$J(\theta) \geq L_{\theta_{old}}(\theta) - C \cdot D_{KL}^{\max}(\theta_{old}, \theta), \qquad C = \frac{4\gamma \max_{s,a}|A_{\pi}(s,a)|}{(1-\gamma)^2}$$</p>
+<p>donde $L_{\theta_{old}}$ es el surrogate sin clip: mejorar el surrogate sin alejarse demasiado en KL garantiza mejorar $J$.</p>
 <p>PPO no tiene esta garantía teórica, pero empiricalmente funciona igual de bien o mejor, y es mucho más simple de implementar y tunear.</p>
 <hr>
 <h2>⚠️ Errores Comunes y Cómo Evitarlos</h2>
@@ -369,7 +370,7 @@ class PPOTrainer:
 <pre><code class="language-python"># SIEMPRE hacer esto en PPO
 nn.utils.clip_grad_norm_(policy.parameters(), max_norm=0.5)
 nn.utils.clip_grad_norm_(value_network.parameters(), max_norm=0.5)</code></pre>
-<h3>❌ Error 2:ppo_epochs muy altos sin minibatches</h3>
+<h3>❌ Error 2: ppo_epochs muy altos sin minibatches</h3>
 <p>Si usas un solo batch grande en vez de minibatches, sobreajustas rápido a los datos collected en un solo rollout.</p>
 <pre><code class="language-python"># Configuración típica
 ppo_epochs = 10           # No mucho más de 10
@@ -388,13 +389,13 @@ advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)</code>
 <h2>📊 Resumen</h2>
 <p>Aprendimos hoy:</p>
 <ul>
-<li>✅ <strong>PPO解决 el problema de updates destructivas</strong> con un clip en la surrogate objective</li>
+<li>✅ <strong>PPO resuelve el problema de updates destructivas</strong> con un clip en la surrogate objective</li>
 <li>✅ El clip previene que la política cambie demasiado en una sola actualización</li>
 <li>✅ <strong>GAE-Lambda</strong> para estimar advantages de forma eficiente</li>
 <li>✅ <strong>Múltiples epochs</strong> sobre los datos recolectados con minibatches</li>
 <li>⚠️ <strong>Errores comunes</strong>: no clip gradients, no normalizar advantages, too many epochs</li>
 </ul>
-<p>PPO es el estado del arte en RL basado en policy gradient por una razón: es simple, estable, y funciona. Si estás haciendo RL y no estás usando PPO o SAC, probablemente estás haciendo las cosas más difíciles de lo necesario.</p>
+<p>PPO es el estándar de facto en RL basado en policy gradient por una razón: es simple, estable, y funciona. Si estás haciendo RL y no estás usando PPO o SAC, probablemente estás haciendo las cosas más difíciles de lo necesario.</p>
 <hr>
 <h2>🇨🇴 Cierre Colombiano</h2>
 <p>Mire, parcero, PPO es como el buen ajo en la cocina paisa — parece simple, pero sin eso nada sabe bien. El clip es una idea tan elegante que uno se pregunta por qué nadie se le ocurrió antes. Y lo más rico es que con 200 líneas de código usted puede tener un implementation decente. No necesita 10 dependencias ni un PhD.</p>
