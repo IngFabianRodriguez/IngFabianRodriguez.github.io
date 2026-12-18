@@ -145,7 +145,7 @@ $$
   <li>$\text{softmax}(\cdot)$: normaliza por filas, convirtiendo los scores en una distribucion de probabilidad sobre los tokens.</li>
   <li>$V \in \mathbb{R}^{n \times d_v}$: la matriz que se pondera con esos pesos para producir la salida $\mathbb{R}^{n \times d_v}$.</li>
 </ul>
-<p>El factor $\sqrt{d_k}$ no es decorativo. Si los componentes de $q$ y $k$ tienen media cero y varianza unitaria, el producto punto $q \cdot k$ tiene varianza $d_k$. Dividir por $\sqrt{d_k}$ normaliza esa varianza a 1, manteniendo el <code>softmax</code> en una region donde los gradientes son sanos. Esto lo justifica empiricamente el paper original de Vaswani et al. (2017) y se rompe spectacularmente cuando lo olvidas en <code>fp16</code>.</p>
+<p>El factor $\sqrt{d_k}$ no es decorativo. Si los componentes de $q$ y $k$ tienen media cero y varianza unitaria, el producto punto $q \cdot k$ tiene varianza $d_k$. Dividir por $\sqrt{d_k}$ normaliza esa varianza a 1, manteniendo el <code>softmax</code> en una region donde los gradientes son sanos. Esto lo justifica empiricamente el paper original de Vaswani et al. (2017) y se rompe espectacularmente cuando lo olvidas en <code>fp16</code>.</p>
 <p>En la practica, los transformers usan <strong>multi-head attention</strong>:</p>
 $$
 \text{MultiHead}(Q, K, V) = \text{Concat}(\text{head}_1, \ldots, \text{head}_h) W^O
@@ -192,8 +192,8 @@ Residual</code></pre>
 <p>Dependiendo del backend, la implementacion concreta vive en:</p>
 <ul>
   <li><code>transformers.models.llama.modeling_llama.LlamaAttention</code> (referencia legible).</li>
-  <li><code>transformers.models.llama.modeling_llama.LlamaFlashAttention2</code> (wrapper de <code>flash_attn</code>).</li>
-  <li><code>transformers.models.llama.modeling_llama.LlamaSdpaAttention</code> (usa <code>torch.nn.functional.scaled_dot_product_attention</code>).</li>
+  <li><code>transformers.models.llama.modeling_llama.LlamaFlashAttention2</code> (wrapper de <code>flash_attn</code>; en versiones recientes de <code>transformers</code> ya no es una clase aparte: <code>LlamaAttention</code> despacha segun <code>attn_implementation</code>).</li>
+  <li><code>transformers.models.llama.modeling_llama.LlamaSdpaAttention</code> (usa <code>torch.nn.functional.scaled_dot_product_attention</code>; misma nota de version).</li>
 </ul>
 <p><code>attn_implementation</code> en el config decide cual se instancia. Esto te interesa porque cada backend tiene tradeoffs distintos que veremos mas adelante.</p>
 <h2>3. HuggingFace: Uso Directo y Casos de Control Fino</h2>
@@ -218,8 +218,8 @@ with torch.no_grad():
 
 # out.attentions: tuple de longitud num_hidden_layers
 # cada elemento: (batch, num_heads, seq_len, seq_len)
-last_layer_attn = out.attentions[-1]              # (1, 12, 7, 7)
-cls_to_tokens   = last_layer_attn[0, :, 0, :]    # (12, 7)  atencion desde [CLS]
+last_layer_attn = out.attentions[-1]              # (1, 12, 9, 9): [CLS] + 7 tokens + [SEP]
+cls_to_tokens   = last_layer_attn[0, :, 0, :]    # (12, 9)  atencion desde [CLS]
 print("Suma por cabeza (debe ser 1.0):", cls_to_tokens.sum(dim=-1))</code></pre>
 <p>Casos donde <strong>necesitas</strong> control fino sobre la atencion:</p>
 <ul>
@@ -440,8 +440,8 @@ def verify_row_normalization(
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <h3>Caso 1: Verificacion numerica manual contra la formula</h3>
 <pre><code class="language-python">import torch
-from engine import SelfAttentionInspector
-from analysis import verify_row_normalization
+from attention_inspector.engine import SelfAttentionInspector
+from attention_inspector.analysis import verify_row_normalization
 
 ins = SelfAttentionInspector(
     "bert-base-uncased", backend="eager", torch_dtype=torch.float32
@@ -461,7 +461,7 @@ print(f"  Min: {W.min().item():.4f}, Max: {W.max().item():.4f}")
 print(f"  Suma fila 0: {W[0].sum().item():.6f}")  # debe ser 1.0</code></pre>
 <h3>Caso 2: Detectar cabezas "muertas" o saturadas</h3>
 <pre><code class="language-python">import torch
-from engine import SelfAttentionInspector
+from attention_inspector.engine import SelfAttentionInspector
 
 ins = SelfAttentionInspector(
     "gpt2", backend="eager", torch_dtype=torch.float32
@@ -482,8 +482,8 @@ for li, hi, m in dead_heads[:5]:
     print(f"  capa {li}, cabeza {hi}: peso medio {m:.3f}")
 ins.close()</code></pre>
 <h3>Caso 3: Diversidad entre cabezas de una misma capa</h3>
-<pre><code class="language-python">from engine import SelfAttentionInspector
-from analysis import head_diversity
+<pre><code class="language-python">from attention_inspector.engine import SelfAttentionInspector
+from attention_inspector.analysis import head_diversity
 
 ins = SelfAttentionInspector("bert-base-uncased", backend="eager")
 report = ins.inspect("Hugging Face Transformers democratize NLP.")
@@ -491,7 +491,8 @@ report = ins.inspect("Hugging Face Transformers democratize NLP.")
 for layer in [0, 6, 11]:
     div = head_diversity(report, layer)
     print(f"Capa {layer}: diversidad entre cabezas = {div:.4f}")
-# Una capa sana suele tener diversidad entre 0.05 y 0.3
+# head_diversity devuelve la similitud coseno media entre cabezas (cercano a 1 = redundantes).
+# No hay un rango "sano" universal: compara entre capas y entre modelos.
 ins.close()</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: <code>attentions</code> viene como <code>None</code></h3>
@@ -509,7 +510,7 @@ if out.attentions is None:
 </ol>
 <h3>Problema 2: <code>NaN</code> en atencion con <code>fp16</code> o <code>bf16</code></h3>
 <p>Sintoma: el loss diverge o todos los pesos de atencion colapsan a un solo token despues de algunas capas.</p>
-<p>Causa: el producto $QK^{\top}$ sin escalar produce magnitudes enormes en $d_k$ grandes (e.g., $d_k=128$ para Llama). En <code>fp16</code> eso satura a <code>+inf</code>, y <code>softmax([+inf, ..., +inf, x])</code> devuelve una distribucion degenerada.</p>
+<p>Causa: el producto $QK^{\top}$ sin escalar produce magnitudes enormes en $d_k$ grandes (e.g., $d_k=128$ para Llama). En <code>fp16</code> eso satura a <code>+inf</code>, y <code>softmax([+inf, ..., +inf, x])</code> devuelve <code>NaN</code> (porque $\infty - \infty$ no esta definido).</p>
 <p>Deteccion numerica:</p>
 <pre><code class="language-python">attn_scores = q @ k.transpose(-1, -2) / (head_dim ** 0.5)
 print(f"attn_scores max: {attn_scores.abs().max().item():.2e}")
@@ -518,7 +519,7 @@ print(f"attn_scores max: {attn_scores.abs().max().item():.2e}")
 <ol>
   <li>Usa <code>bf16</code> en lugar de <code>fp16</code> (rango dinamico mayor: 8 bits de exponente vs 5).</li>
   <li>Asegurate de que el factor $1/\sqrt{d_k}$ este aplicado <strong>antes</strong> del <code>softmax</code>.</li>
-  <li>En entrenamiento, activa <code>torch.backends.cuda.matmul.allow_tf32 = True</code> y considera <code>gradient_checkpointing</code> para permitir <code>fp32</code> en atenciones criticas.</li>
+  <li>En entrenamiento, activa <code>torch.backends.cuda.matmul.allow_tf32 = True</code> (acelera los matmuls en <code>fp32</code>) y considera <code>gradient_checkpointing</code> para compensar la memoria extra de correr las atenciones criticas en <code>fp32</code>.</li>
 </ol>
 <h3>Problema 3: La mascara causal se filtra</h3>
 <p>Sintoma: un modelo decoder-only genera tokens que claramente atendieron al futuro (incoherencia, copia del input).</p>
@@ -542,7 +543,7 @@ print("Causal OK")</code></pre>
 <ol>
   <li>Usa <code>model.generate()</code> en vez de loop manual; HF se encarga del cache.</li>
   <li>Si necesitas control fino, usa <code>past_key_values</code> correctamente y verifica que las posiciones de la mascara coincidan con la longitud acumulada (<code>cache_position</code>).</li>
-  <li>Activa <code>model.generation_config.cache_implementation = "dynamic"</code> para caches tipo TransformerLens, o <code>"static"</code> si tu batch size es fijo.</li>
+  <li>Prueba <code>model.generation_config.cache_implementation = "static"</code> (cache de tamano fijo, util con <code>torch.compile</code> y batch fijo); el valor por defecto, <code>"dynamic"</code>, crece con la secuencia.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>7.1 Elige bien el <code>attn_implementation</code></h3>
@@ -551,7 +552,7 @@ print("Causal OK")</code></pre>
   <li><strong><code>sdpa</code></strong>: usa <code>torch.nn.functional.scaled_dot_product_attention</code> de PyTorch 2+. En CUDA con fp16/bf16 activa kernels fused. Balance entre compatibilidad y performance.</li>
   <li><strong><code>flash_attention_2</code></strong>: el mas rapido, $O(n)$ en memoria gracias a tiling, y usa kernels optimizados de <code>flash-attn</code>. Requiere <code>flash-attn</code> instalado y GPU Ampere o superior.</li>
 </ul>
-<p>Trade-off principal: si necesitas <strong>inspeccionar pesos</strong> (research, probing, interpretabilidad), <code>eager</code> es tu unica opcion. Si vas a servir, <code>flash_attention_2</code> o <code>sdpa</code> te dan el doble de tokens por segundo en secuencias largas.</p>
+<p>Trade-off principal: si necesitas <strong>inspeccionar pesos</strong> (research, probing, interpretabilidad), <code>eager</code> es tu unica opcion. Si vas a servir, <code>flash_attention_2</code> o <code>sdpa</code> suelen darte bastante mas tokens por segundo en secuencias largas (mide en tu hardware).</p>
 <h3>7.2 KV cache cuantizado y compartido</h3>
 <p>Para modelos grandes en inference, el KV cache domina la memoria GPU. Dos tecnicas production-grade:</p>
 <pre><code class="language-python">from transformers import AutoModelForCausalLM, BitsAndBytesConfig
@@ -570,7 +571,7 @@ model = AutoModelForCausalLM.from_pretrained(
     attn_implementation="flash_attention_2",
     device_map="auto",
 )</code></pre>
-<p>Para reducir el KV cache especificamente, evalua <code>cache_implementation="dynamic"</code> o tecnicas como <strong>Multi-Query Attention (MQA)</strong> y <strong>Grouped-Query Attention (GQA)</strong> que comparten K/V entre cabezas, bajando el factor de $h$ (numero de cabezas de atencion) a $g$ con $g \ll h$ en el cache.</p>
+<p>Para reducir el KV cache especificamente, evalua <code>cache_implementation="quantized"</code> (requiere una libreria de cuantizacion como <code>quanto</code> o <code>hqq</code>) o tecnicas como <strong>Multi-Query Attention (MQA)</strong> y <strong>Grouped-Query Attention (GQA)</strong> que comparten K/V entre cabezas, bajando el factor de $h$ (numero de cabezas de atencion) a $g$ con $g \ll h$ en el cache.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong><code>SelfAttentionInspector</code></strong> te da inspeccion numericamente verificada de cualquier modelo HF en <code>eager</code> mode sin escribir un loop manual.</li>
@@ -587,7 +588,7 @@ assert torch.triu(attn, diagonal=1).max() &lt; 1e-6, "Filtro causal roto"</code>
 <ul>
   <li>[ ] Verificar <code>attn_implementation</code> en <code>config.json</code> antes de cada carga.</li>
   <li>[ ] Test de normalizacion por filas (<code>verify_row_normalization</code>) en CI.</li>
-  <li>[ ] Test de mascara causal para decoder-only (<code>upper.max() < 1e-6</code>).</li>
+  <li>[ ] Test de mascara causal para decoder-only (<code>upper.max() &lt; 1e-6</code>).</li>
   <li>[ ] Benchmark de throughput por backend con tu secuencia tipica.</li>
   <li>[ ] Monitoreo de entropia de atencion por capa como drift detector.</li>
 </ul>

@@ -174,7 +174,7 @@ x_3 → [RNN cell L1] → h_3^(1) ─┐
   <li><code>output</code>: tensor de forma <code>(seq_len, batch, num_directions * hidden_size)</code> con todos los estados ocultos intermedios.</li>
   <li><code>h_n</code>: tensor de forma <code>(num_layers * num_directions, batch, hidden_size)</code> con el ultimo estado oculto de cada capa y direccion.</li>
 </ul>
-<p>Si pones <code>batch_first=True</code>, las dimensiones de los dos tensores anteriores son <code>(batch, seq_len, hidden_size)</code>. No recomiendo olvidarte de eso — la mitad de los bugs en produccion con RNNs son personas que confunden el orden de las dimensiones y silenciosamente obtienen shapes distintos a los esperados.</p>
+<p>Si pones <code>batch_first=True</code>, <code>output</code> pasa a ser <code>(batch, seq_len, num_directions * hidden_size)</code>, pero <code>h_n</code> NO cambia: sigue siendo <code>(num_layers * num_directions, batch, hidden_size)</code>. No recomiendo olvidarte de eso — la mitad de los bugs en produccion con RNNs son personas que confunden el orden de las dimensiones y silenciosamente obtienen shapes distintos a los esperados.</p>
 <h2>3. <code>torch.nn.RNN</code>: Uso Directo y Casos de Control Fino</h2>
 <p>Caso directo — secuencia de 10 timesteps, batch 32, 8 features de entrada, 16 de hidden:</p>
 <pre><code class="language-python">import torch
@@ -318,7 +318,7 @@ class PulseRNN(nn.Module):
         x = torch.from_numpy(window).float().unsqueeze(0)  # (1, T, F)
         recon, _ = self.forward(x)
         error = torch.mean((x - recon) ** 2, dim=(1, 2)).item()
-        norm = max(error / (threshold_critical ** 2), 1e-9)
+        norm = max(error / threshold_critical, 1e-9)
         score = 1.0 - math.exp(-norm)
         sev = (
             Severity.CRITICAL if error &gt; threshold_critical
@@ -422,17 +422,17 @@ tagger = nn.RNN(
 # proyectas a num_tags con una Linear y opcionalmente un CRF encima
 proj = nn.Linear(256, num_tags)</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
-<h3>Problema 1 — Loss se queda en NaN desde la primera epoch</h3>
+<h3>Problema 1 — Loss que explota (y puede terminar en NaN) con inputs sin normalizar</h3>
 <p><strong>Reproduccion:</strong></p>
 <pre><code class="language-python">import torch
 from torch import nn
 
 torch.manual_seed(0)
-rnn = nn.RNN(input_size=10, hidden_size=64, num_layers=3)
+rnn = nn.RNN(input_size=10, hidden_size=64, num_layers=3, nonlinearity="relu")
 x = torch.randn(8, 50, 10) * 100  # input SIN normalizar, escala grande
-y = torch.randn(8, 50, 10)
+y = torch.randn(8, 50, 64)        # mismo shape que out: (8, 50, hidden_size)
 
-opt = torch.optim.Adam(rnn.parameters(), lr=0.01)
+opt = torch.optim.Adam(rnn.parameters(), lr=0.1)
 for step in range(5):
     out, h = rnn(x)
     loss = ((out - y) ** 2).mean()
@@ -440,7 +440,7 @@ for step in range(5):
     opt.step()
     opt.zero_grad()
     print(f"step={step} loss={loss.item():.4f} h_max={h.abs().max().item():.2e}")</code></pre>
-<p><strong>Deteccion numerica:</strong> en el primer step, <code>h_max</code> excede $10^{3}$, y para el step 3-4 <code>loss</code> reporta <code>nan</code>.</p>
+<p><strong>Deteccion numerica:</strong> en una corrida de prueba el loss salta de ~15 a ~1450 en el segundo step (con <code>h_max</code> del orden de $10^{2}$ a $10^{3}$) y despues queda atascado en ~1.0 con el estado muerto; con inputs o learning rates peores puedes terminar en <code>nan</code>. Con <code>tanh</code> el estado no puede pasar de 1 en valor absoluto, pero se satura y el gradiente se apaga.</p>
 <p><strong>Soluciones:</strong></p>
 <ol>
   <li>Normaliza los inputs: <code>x = (x - x.mean()) / x.std()</code> antes de meterlos al modelo.</li>
@@ -448,31 +448,31 @@ for step in range(5):
   <li>Inicializa <code>weight_hh</code> con matriz ortogonal (como hicimos en PulseRNN).</li>
   <li>Aplica gradient clipping: <code>torch.nn.utils.clip_grad_norm_(rnn.parameters(), max_norm=1.0)</code>.</li>
 </ol>
-<h3>Problema 2 — Hidden state siempre cerca de cero (vanishing gradient)</h3>
+<h3>Problema 2 — El gradiente no llega a los primeros pasos (vanishing gradient)</h3>
 <p><strong>Reproduccion:</strong></p>
 <pre><code class="language-python">rnn = nn.RNN(input_size=5, hidden_size=32, num_layers=1, batch_first=True)
 x = torch.randn(4, 200, 5)  # secuencia MUY larga para vanilla RNN
+x.requires_grad_(True)
 out, h = rnn(x)
+out[:, -1].sum().backward()   # que tanto influye cada paso de entrada en la ultima salida?
 
-stats = {
-    "output_std_first":  out[:, :5].std().item(),
-    "output_std_last":   out[:, -5:].std().item(),
-}
-# Esperado: output_std_last &lt;&lt; output_std_first (informacion diluida).
-# Si ultimo es &lt; 1% del primero, el hidden state ya colapso.</code></pre>
-<p><strong>Deteccion:</strong> la norma de los outputs cae monotonicamente con $t$, y <code>h_n</code> no se distingue estadisticamente de ruido.</p>
+grad_por_paso = x.grad.norm(dim=(0, 2))   # (200,): norma del gradiente por timestep
+print(grad_por_paso[[0, 100, 190, 199]])
+# En una corrida de prueba: ~0 (underflow) en t=0 y t=100, ~1e-2 en t=190 y ~3 en t=199.
+# La senal del paso 0 NO llega a la perdida: el modelo no puede aprender dependencias largas.</code></pre>
+<p><strong>Deteccion:</strong> la norma del gradiente respecto a cada timestep de entrada cae exponencialmente al alejarte del ultimo paso. El hidden state en si no se va a cero: con <code>tanh</code> sigue activo, lo que se apaga es el gradiente hacia atras.</p>
 <p><strong>Soluciones:</strong></p>
 <ol>
   <li>Cambia a <code>nn.LSTM</code> o <code>nn.GRU</code> — tienen compuertas que mitigan vanishing.</li>
   <li>Si te casas con <code>nn.RNN</code>, trunca la secuencia a 50-100 timesteps con BPTT truncado.</li>
-  <li>Inicializa <code>weight_ih</code> con <code>nn.init.kaiming_normal_</code> y <code>weight_hh</code> con <code>nn.init.orthogonal_</code>.</li>
+  <li>Inicializa <code>weight_ih</code> con <code>nn.init.kaiming_normal_</code> y <code>weight_hh</code> con <code>nn.init.orthogonal_</code> (ayuda, pero no resuelve el problema de fondo en secuencias largas).</li>
 </ol>
 <h3>Problema 3 — Inputs con shape equivocado (batch_first vs time_first)</h3>
 <pre><code class="language-python">rnn = nn.RNN(input_size=10, hidden_size=20, batch_first=True)
 x = torch.randn(50, 8, 10)  # el programador asumio (seq, batch, feat)
 out, h = rnn(x)
 # Internamente trata como (batch=50, seq=8, feat=10) -&gt; produce tensor chico,
-# downstream explota con shape mismatch yRuntimeError críptico.</code></pre>
+# downstream explota con shape mismatch y un RuntimeError criptico.</code></pre>
 <p><strong>Deteccion:</strong> los shapes de <code>output</code> y <code>h_n</code> no son lo que esperabas, o el siguiente <code>Linear</code> truena con mismatch.</p>
 <p><strong>Soluciones:</strong></p>
 <ol>
@@ -483,19 +483,20 @@ out, h = rnn(x)
 assert x.size(-1) == self.feature_dim, "feature dim mismatch"</code></pre>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>Optimizacion 1 — Cuantizacion dinamica para inferencia</h3>
-<p>Las RNNs se cuantizan bien porque la recurrencia es esencialmente lineal + <code>tanh</code> por paso, sin operaciones exoticas.</p>
+<p>La cuantizacion dinamica de PyTorch soporta <code>nn.Linear</code>, <code>nn.LSTM</code> y <code>nn.GRU</code>, pero NO el <code>nn.RNN</code> vanilla (en una prueba con PyTorch 2.16 pasarlo en el set no lo cuantiza: lo deja en float32 sin avisar). Aqui solo se cuantiza el <code>Linear</code>; si quieres cuantizar la recurrencia, usa <code>nn.LSTM</code> o <code>nn.GRU</code>.</p>
 <pre><code class="language-python">import torch.quantization as q
 
 model = PulseRNN(feature_dim=8, hidden_size=64)
 model.eval()
 qmodel = q.quantize_dynamic(
     model,
-    {nn.RNN, nn.Linear},  # solo cuantizamos RNN y Linear
+    {nn.Linear},  # nn.RNN vanilla no tiene version dinamica cuantizada
     dtype=torch.qint8,
 )
 
-# inferencia 2-4x mas rapida en CPU, ~4x menos memoria
-# trade-off: ~1-2% de degradation en el anomaly score</code></pre>
+# Ordenes de magnitud esperados (ilustrativos, mide en tu hardware):
+# inferencia algo mas rapida en CPU y menos memoria en los modulos cuantizados.
+# trade-off: algo de degradacion en el anomaly score; validalo con tus datos.</code></pre>
 <p><strong>Trade-off honesto:</strong> la cuantizacion rompe la diferenciabilidad, asi que esto es SOLO para inference. Si intentas entrenar el modelo cuantizado, gradientes se van a cero o a NaN. No hay fiesta.</p>
 <h3>Optimizacion 2 — TorchScript para servir sin overhead de Python</h3>
 <pre><code class="language-python">scripted = torch.jit.script(model)
@@ -503,15 +504,16 @@ scripted.save("pulse_rnn.pt")
 
 # en el servidor:
 # model = torch.jit.load("pulse_rnn.pt")
-# sin overhead de dispatch de Python, GIL liberado entre llamadas</code></pre>
+# sin overhead de dispatch de Python (TorchScript esta deprecado: para servir hoy
+# prefiere torch.export u ONNX)</code></pre>
 <p><strong>Trade-off:</strong> TorchScript no soporta todo. Si usas logica condicional compleja o tipos dinamicos en <code>forward</code>, te toca reescribir. Para PulseRNN, donde <code>forward</code> es directo y los tipos son estaticos, es ganancia neta.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong>Si tus datos son secuenciales y las dependencias temporales son cortas (< 50 timesteps), <code>nn.RNN</code> es mas barato en memoria y CPU que un transformer, y no necesita positional encoding.</strong></li>
   <li><strong>El truco no es la arquitectura sola — es la inicializacion ortogonal de <code>W_hh</code>, gradient clipping, y normalizacion de inputs.</strong> Skip cualquiera y te explota.</li>
   <li><strong><code>h_n</code> no es opcional en debugging:</strong> inspeccionalo siempre con <code>hidden_state_stats()</code>. Si su norma se va a cero o a infinito, el modelo no esta aprendiendo.</li>
-  <li><strong>Para anomalias en series temporales, encoder con reconstruction error sigue siendo state-of-the-art entre las opciones livianas.</strong> PulseRNN corre a 200 Hz en CPU despues de cuantizar.</li>
-  <li><strong>No le tires transformers a todo.</strong> Una RNN bien entrenada le gana en latencia, memoria y explicabilidad a un transformer de 6 capas en problemas de series temporales cortas.</li>
+  <li><strong>Para anomalias en series temporales, un encoder con reconstruction error sigue siendo una opcion liviana y razonable.</strong> PulseRNN es lo bastante pequeno para correr en streaming en CPU; mide su frecuencia maxima en tu hardware.</li>
+  <li><strong>No le tires transformers a todo.</strong> Una RNN bien entrenada suele ganarle en latencia y memoria a un transformer de 6 capas en problemas de series temporales cortas; pruebala como baseline antes de escalar.</li>
 </ul>
 <pre><code class="language-python"># checklist de salida antes de promover a produccion
 assert torch.isnan(h_n).sum() == 0, "hidden state con NaN"

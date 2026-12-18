@@ -125,8 +125,8 @@ nav {
 <h2>Introduccion: La noche que el sequence modeling me exploto en la cara</h2>
 <p>Era 2019, cliente fintech. Intentaba clasificar transacciones fraudulentas en secuencias de hasta 800 tokens: descripcion del comercio, monto, frecuencia, MCC, geo. Tenia una LSTM bi-direccional corriendo en GPU con seq_len=800. La loss bajaba, AUC en validacion se veia decente, todo parecia funcionar.</p>
 <p>Hasta que el modelo paso a produccion y la primera auditoria me llamo la atencion: el modelo estaba ignorando sistematicamente la primera mitad de la secuencia. Con seq_len=800, la informacion de los tokens 1 al 400 llegaba practicamente diluida al final, sin importar cuantas capas LSTM apilara. Eso me costo un sabado en la oficina y una conversacion muy incomoda con el head of data. (parce, ese tipo de cicatrices no se enseñan en los tutoriales de LinkedIn).</p>
-<p>Ahi entendi por que Vaswani et al. en 2017 plantearon que el cuello de botella no era la recurrencia ni la convolucion: era la forma en que moviamos la informacion a lo largo de la secuencia. La respuesta fue un mecanismo que en cada paso decidiera explicitamente a que partes de la secuencia prestarle atencion. Sin "memoria comprimida" implicita. Atencion explicita, paralelizable y con derivadas bien comportadas.</p>
-<p>Eso es <strong>attention mechanism</strong>, mi gente. La pieza que sostiene todo lo que despues se llamo Transformer, GPT, BERT, T5, y basicamente el 90% de la IA generativa que usas hoy. Este articulo te muestra la matematica sin esconder nada, como <code>torch.nn.MultiheadAttention</code> lo implementa en PyTorch, y los gotchas que te van a doler en produccion si no los conoces.</p>
+<p>Ahi entendi por que Vaswani et al. en 2017 (sobre la idea de atencion de Bahdanau et al., 2014) plantearon prescindir de la recurrencia y de la convolucion: el cuello de botella era la forma en que moviamos la informacion a lo largo de la secuencia. La respuesta fue un mecanismo que en cada paso decidiera explicitamente a que partes de la secuencia prestarle atencion. Sin "memoria comprimida" implicita. Atencion explicita, paralelizable y con derivadas bien comportadas.</p>
+<p>Eso es <strong>attention mechanism</strong>, mi gente. La pieza que sostiene todo lo que despues se llamo Transformer, GPT, BERT, T5, y buena parte de la IA generativa que usas hoy. Este articulo te muestra la matematica sin esconder nada, como <code>torch.nn.MultiheadAttention</code> lo implementa en PyTorch, y los gotchas que te van a doler en produccion si no los conoces.</p>
 <h2>1. Que es Attention Mechanism? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
 <p>Imaginate un medico de urgencias en un turno de viernes en la noche. Le acaban de llegar 40 pacientes en 10 minutos: accidente masivo en la autopista, pelea en un bar, tres infartos, dos pediatricos, un parto. El sistema de triage del hospital le exige ver a todos, asignarles gravedad, y decidir a quien atiende primero.</p>
@@ -194,7 +194,7 @@ $$
   <li><strong>Eficiencia</strong>: aplica las tres proyecciones en un solo <code>nn.Linear</code> apilando pesos en una matriz de tamaño <code>(3 * embed_dim, embed_dim)</code>. Reduce kernel launches en GPU.</li>
   <li><strong>Backend fused</strong>: en PyTorch 2.0+ hay un path optimizado con FlashAttention o memory-efficient attention. Lo activas pasando <code>need_weights=False</code> o usando <code>F.scaled_dot_product_attention</code> directamente.</li>
   <li><strong>Manejo de batch_first</strong>: podes elegir si el input es <code>(seq, batch, embed)</code> (default, herencia de LSTM) o <code>(batch, seq, embed)</code> con el flag <code>batch_first=True</code>.</li>
-  <li><strong>Causal masking automatico</strong>: con <code>is_causal=True</code> en el forward, PyTorch te construye un upper-triangular mask internamente. No tenes que generarlo a mano.</li>
+  <li><strong>Causal masking</strong>: <code>is_causal=True</code> en <code>nn.MultiheadAttention</code> es solo una pista (hint) de que <code>attn_mask</code> es causal; tienes que pasar tambien la mascara (por ejemplo con <code>nn.Transformer.generate_square_subsequent_mask</code>). Sin mascara, PyTorch lanza un error o ignora la causalidad. <code>F.scaled_dot_product_attention</code>, en cambio, si construye la mascara causal con <code>is_causal=True</code>.</li>
 </ol>
 <h2>3. <code>torch.nn.MultiheadAttention</code>: Uso Directo y Casos de Control Fino</h2>
 <p>Firma del constructor:</p>
@@ -241,8 +241,8 @@ out, _ = mha(x, x, x, attn_mask=causal_mask, is_causal=True, need_weights=False)
 <p><strong>Masks, en concreto</strong>:</p>
 <ul>
   <li><code>key_padding_mask</code>: bool tensor de shape <code>(batch, src_seq)</code>. <code>True</code> indica padding y debe ser ignorado. Internamente PyTorch pone esas posiciones en $-\infty$ antes del softmax.</li>
-  <li><code>attn_mask</code>: tensor 2D de shape <code>(tgt_seq, src_seq)</code>. <code>0</code> permite atencion, <code>-inf</code> la bloquea. Lo usas para causalidad.</li>
-  <li><code>is_causal=True</code>: shortcut para causal mask. No combines <code>is_causal=True</code> con <code>attn_mask</code> custom, PyTorch usa uno y descarta el otro.</li>
+  <li><code>attn_mask</code>: tensor 2D de shape <code>(tgt_seq, src_seq)</code>. En version float, <code>0</code> permite atencion y <code>-inf</code> la bloquea; en version bool, <code>True</code> bloquea. Lo usas para causalidad.</li>
+  <li><code>is_causal=True</code>: pista de que <code>attn_mask</code> es causal; en <code>nn.MultiheadAttention</code> se pasa junto con la mascara. En <code>F.scaled_dot_product_attention</code> es al reves: <code>is_causal=True</code> y <code>attn_mask</code> son excluyentes (lanza error).</li>
 </ul>
 <h2>4. Implementacion Production-Ready: <code>TypedMultiheadAttention</code></h2>
 <h3>4.1 Tipos y protocolos</h3>
@@ -365,6 +365,8 @@ class TypedMultiheadAttention(nn.Module):
             if query is not key or key is not value:
                 raise ValueError("CAUSAL mode requiere self-attention")
             is_causal = True
+            # nn.MultiheadAttention exige la mascara explicita junto al hint is_causal
+            attn_mask = self._build_causal_mask(query.size(1), query.device)
         elif self.mode == AttentionMode.CROSS:
             if key is query:
                 raise ValueError("CROSS mode requiere key distinta de query")
@@ -445,14 +447,16 @@ assert result.output.shape == (batch, seq_len, embed_dim)
 w = result.avg_attn_weights
 assert torch.allclose(w.sum(dim=-1), torch.ones_like(w.sum(dim=-1)), atol=1e-5)
 
-# Verificacion matematica contra formula explicita
+# Verificacion matematica contra formula explicita, usando las proyecciones del modulo
 head_dim = embed_dim // num_heads
-Q = x.view(batch, seq_len, num_heads, head_dim).transpose(1, 2) * (head_dim ** -0.5)
-K = x.view(batch, seq_len, num_heads, head_dim).transpose(1, 2)
-V = x.view(batch, seq_len, num_heads, head_dim).transpose(1, 2)
-scores = Q @ K.transpose(-2, -1)
-weights = scores.softmax(dim=-1)
-expected = (weights @ V).transpose(1, 2).reshape(batch, seq_len, embed_dim)
+inner = mha.mha
+q, k, v = torch.nn.functional.linear(x, inner.in_proj_weight, inner.in_proj_bias).chunk(3, dim=-1)
+def split(t):  # (B, S, D) -&gt; (B, H, S, head_dim)
+    return t.view(batch, seq_len, num_heads, head_dim).transpose(1, 2)
+Q, K, V = split(q) * (head_dim ** -0.5), split(k), split(v)
+weights = (Q @ K.transpose(-2, -1)).softmax(dim=-1)
+context = (weights @ V).transpose(1, 2).reshape(batch, seq_len, embed_dim)
+expected = inner.out_proj(context)
 
 assert torch.allclose(result.output, expected, atol=1e-4)
 print("OK: self-attention matematica verificada")</code></pre>
@@ -490,7 +494,7 @@ class RagFusionBlock(nn.Module):
         context_mask: torch.Tensor | None = None,  # (B, K) True=padding
     ) -&gt; torch.Tensor:
         h = self.norm(query_emb)
-        attn_out, _ = self.cross(h, context_emb, context_emb)
+        attn_out = self.cross(h, context_emb, context_emb, key_padding_mask=context_mask)
         x = query_emb + attn_out.output
         return x + self.ffn(self.norm_ffn(x))</code></pre>
 <h3>Caso 3: Causal self-attention estilo GPT (verificacion de causalidad)</h3>
@@ -542,7 +546,7 @@ def diagnose_attention(
 <p><strong>Soluciones</strong> (aplica 3 o 4 simultaneamente):</p>
 <ol>
   <li><strong>LayerNorm pre-atencion</strong> (pre-norm, como en GPT-2 / LLaMA). Reduce la magnitud de Q, K, V antes del producto punto.</li>
-  <li><strong>QK normalization</strong> dentro de attention (LLaMA-2 style): normalizar $Q$ y $K$ despues de la proyeccion, antes del producto punto. Le pone un techo a los logits.</li>
+  <li><strong>QK normalization</strong> dentro de attention (estilo ViT-22B y Gemma 3): normalizar $Q$ y $K$ despues de la proyeccion, antes del producto punto. Le pone un techo a los logits.</li>
   <li><strong>Inicializacion de las proyecciones</strong>: <code>nn.init.xavier_uniform_(layer.weight, gain=0.1)</code> en las output projections. No en las input projections.</li>
   <li><strong>Gradient clipping</strong>: <code>torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)</code> en cada step.</li>
   <li><strong>Mixed precision disciplinada</strong>: <code>torch.autocast</code> + <code>GradScaler</code> en fp16. Sin autocast, los logits se desbordan en fp16 y se pierden.</li>
@@ -570,7 +574,7 @@ def detect_attention_sink(
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>7.1 FlashAttention / Memory-Efficient Attention</h3>
-<p>PyTorch 2.0+ tiene un backend fused en <code>F.scaled_dot_product_attention</code>. En vez de materializar la matriz de atencion $A \in \mathbb{R}^{n \times m}$ en HBM, computa softmax + matmul en bloques de SRAM. Resultado: 2-4x speedup y 5-10x menos memoria.</p>
+<p>PyTorch 2.0+ tiene un backend fused en <code>F.scaled_dot_product_attention</code>. En vez de materializar la matriz de atencion $A \in \mathbb{R}^{n \times m}$ en HBM, computa softmax + matmul en bloques de SRAM. Resultado (segun el paper de FlashAttention): ~2-4x mas rapido en la atencion y memoria lineal, no cuadratica, en la longitud de secuencia.</p>
 <pre><code class="language-python"># optim/fused_attention.py
 import torch
 from torch import Tensor
@@ -644,16 +648,16 @@ class KVCache:
             self.k_cache[:, :, : self.current_len],
             self.v_cache[:, :, : self.current_len],
         )</code></pre>
-<p><strong>Trade-off</strong>: KV-cache usa $O(\text{max\_len} \cdot \text{num\_layers} \cdot \text{num\_heads} \cdot \text{head\_dim} \cdot 2)$ de memoria. En un LLaMA-13B (40 layers, 40 heads, head_dim 128, context 4096), son ~5 GB extra en fp16. En LLaMA-70B con context 100k, supera los 50 GB. Por eso existe PagedAttention (vLLM): paginacion estilo OS para evitar fragmentacion.</p>
+<p><strong>Trade-off</strong>: KV-cache usa $O(\text{max\_len} \cdot \text{num\_layers} \cdot \text{num\_heads} \cdot \text{head\_dim} \cdot 2)$ de memoria. En un LLaMA-13B (40 layers, 40 heads, head_dim 128, context 4096), son ~3.1 GiB extra en fp16 por secuencia. En un modelo tipo LLaMA-2-70B (80 layers, 8 cabezas KV por GQA, head_dim 128) con un contexto de 100k son ~33 GB por secuencia; sin GQA (64 cabezas KV) serian ~262 GB. Por eso existe PagedAttention (vLLM): paginacion estilo OS para evitar fragmentacion.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li>Si tu LSTM/GRU se queda corto en secuencias largas, el primer sospechoso no es "agregar mas capas", es cambiar a attention. La LSTM bi-direccional de mi cliente la reemplace por un encoder Transformer de 6 layers y el AUC subio 11 puntos en la primera corrida.</li>
   <li>En <code>torch.nn.MultiheadAttention</code>, usa <code>batch_first=True</code>. El default <code>(seq, batch, embed)</code> es un vestigio de los dias de LSTM y solo te va a confundir los shapes en debugging.</li>
-  <li>Para inference, activa <code>F.scaled_dot_product_attention</code> o <code>is_causal=True</code>. Ganas 2-4x en throughput sin tocar accuracy.</li>
-  <li>Si estas en long-context (>4k tokens), implementa KV-cache y considera attention sinks. Sin eso, tu modelo se cae a partir de los 2k tokens aunque el contexto oficial diga 32k.</li>
+  <li>Para inference, activa <code>F.scaled_dot_product_attention</code> o <code>is_causal=True</code>. La atencion fused es exacta (mismo resultado que la formula estandar) y suele ser bastante mas rapida; mide en tu hardware.</li>
+  <li>Si estas en long-context (>4k tokens), implementa KV-cache y considera attention sinks. Sin KV-cache la generacion se vuelve muy cara, y sin attention sinks o una ventana controlada la calidad puede degradarse al pasar el contexto con el que se entreno el modelo.</li>
   <li><strong>Mini-checklist pre-deploy</strong>: dtype coherente entre Q/K/V, <code>attn_mask</code> verificado contra el patron causal/padding correcto, gradientes con <code>clip_grad_norm_</code>, entropia de atencion mayor a 0 (no degenerada a one-hot), sinks de atencion por debajo del 30% en inference.</li>
 </ul>
-<p>Mañana seguimos con la pieza que va al lado: positional encoding, el truco que le dice a attention "este token esta antes que este otro" sin recurrencia. Si hoy guardas bien la matematica, manana se conecta solo.</p>
+<p>Mañana seguimos con el paper que lo inicio todo, Attention Is All You Need. El positional encoding, el truco que le dice a attention "este token esta antes que este otro" sin recurrencia, llega en el dia 139. Si hoy guardas bien la matematica, todo lo que viene se conecta solo.</p>
 <p>Parce, nos leemos en el dia 136.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">

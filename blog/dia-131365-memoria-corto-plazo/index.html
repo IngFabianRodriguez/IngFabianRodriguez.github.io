@@ -194,7 +194,7 @@ $$M_{KV} = 2 \cdot n_l \cdot n_h \cdot d_h \cdot L \cdot p$$
 <h2>2. Como la memoria corto plazo cambia el diseno de sistemas</h2>
 <p>La eleccion de como modelar la memoria corto plazo determina la arquitectura completa.</p>
 <p><strong>RNN (2014-2017):</strong> estado comprimido en vector fijo $h_t$. Ventaja: memoria $O(1)$ en espacio. Desventaja: entrenamiento secuencial, gradientes que se evaporan, capacidad limitada por $d_h$.</p>
-<p><strong>LSTM/GRU (2014-2015):</strong> agregan compuertas (forget, input, output) para controlar que se retiene. La celda $c_t$ actua como canal de memoria de medio plazo; $h_t$ sigue siendo corto plazo. Capacidad sigue $O(1)$ en el peor caso.</p>
+<p><strong>LSTM (1997) / GRU (2014):</strong> agregan compuertas (forget, input, output) para controlar que se retiene. La celda $c_t$ actua como canal de memoria de medio plazo; $h_t$ sigue siendo corto plazo. Capacidad sigue $O(1)$ en el peor caso.</p>
 <p><strong>Transformer (2017-presente):</strong> la "memoria" es literalmente el historial de K, V. Sin compresion: cada token se almacena verbatim. Memoria perfecta hasta $L$, pero $O(L)$ en espacio y $O(L^2)$ en compute con atencion completa. Por eso nacio sliding window attention (Mistral, 2023): limitar la atencion a los ultimos $W$ tokens, restaurando $O(L \cdot W)$ en compute.</p>
 <p><strong>Mamba / State Space Models (2023-presente):</strong> vuelta al estado comprimido, recurrencia lineal paralelizable. Estado de tamano fijo $h_t \in \mathbb{R}^{d}$, pero con mecanismo de seleccion que aprende que recordar. Promesa: $O(1)$ memoria, $O(L)$ entrenamiento, $O(1)$ inferencia por token.</p>
 <p>Conclusion de diseno: <strong>toda eleccion arquitectonica es un trade-off entre capacidad de memoria, costo computacional y paralelizabilidad</strong>. No hay almuerzo gratis.</p>
@@ -207,12 +207,12 @@ $$M_{KV} = 2 \cdot n_l \cdot n_h \cdot d_h \cdot L \cdot p$$
 </ul>
 <h3>Anti-patrones que te van a doler</h3>
 <ul>
-  <li><strong>Asumir ventana infinita.</strong> "Contrate GPT-4 con 128K y ya". A 128K, la latencia de prefill sube ~10x, el costo por token se multiplica por 8, y la calidad en el medio del contexto decae (lost-in-the-middle, Liu et al. 2023).</li>
+  <li><strong>Asumir ventana infinita.</strong> "Contrate GPT-4 con 128K y ya". A 128K, la latencia de prefill se dispara (crece al menos lineal, y hasta cuadratica con atencion completa), el costo por request crece con cada token de contexto, y la calidad en el medio del contexto decae (lost-in-the-middle, Liu et al. 2023).</li>
   <li><strong>Ignorar el costo de eviction.</strong> Si intentas mantener "toda la conversacion" recargando contexto cada turno, tu latencia crece linealmente y tu factura tambien. Esa vaina revienta el budget.</li>
   <li><strong>No medir donde falla la memoria.</strong> Sin un test set con dependencias de largo alcance, no sabes si tu ventana de 4K te alcanza o te quedas corto. Pilas con esto.</li>
 </ul>
 <h2>4. Trade-offs en produccion</h2>
-<p>La matriz de decision real:</p>
+<p>La matriz de decision, con ordenes de magnitud ilustrativos (varian segun modelo, hardware y proveedor):</p>
 <table>
 <thead>
 <tr>
@@ -229,7 +229,7 @@ $$M_{KV} = 2 \cdot n_l \cdot n_h \cdot d_h \cdot L \cdot p$$
 </tr>
 <tr>
   <td>Costo por 1K tokens</td>
-  <td>~$0.001</td>
+  <td>~<span class="usd">$</span>0.001</td>
   <td>~<span class="usd">$</span>0.01 - <span class="usd">$</span>0.05</td>
 </tr>
 <tr>
@@ -253,9 +253,9 @@ $$M_{KV} = 2 \cdot n_l \cdot n_h \cdot d_h \cdot L \cdot p$$
 </ol>
 <p><strong>Regla de oro</strong>: si tu caso de uso es chat con dependencia de medio plazo (ultimos 20 turnos), sliding window con sinks te sobra. Si necesitas recuperar info del turno 50, no hay atajo — o aumentas ventana (y pagas) o metes retrieval externo (RAG sobre el historial).</p>
 <h2>5. Casos de uso reales</h2>
-<p><strong>Caso 1: vLLM en produccion (Kwon et al., 2023, SOSP'23)</strong> Sistema de serving para LLMs open-source. Contribucion clave: PagedAttention. Resultado publicado: 2-4x mejora en throughput vs HuggingFace Transformers naive, con mejor uso de memoria bajo carga multi-tenant. Caso de uso: cualquier API de LLM con concurrencia >10.</p>
+<p><strong>Caso 1: vLLM en produccion (Kwon et al., 2023, SOSP'23)</strong> Sistema de serving para LLMs open-source. Contribucion clave: PagedAttention. Resultado publicado: 2-4x mejora en throughput vs sistemas como FasterTransformer y Orca (y hasta 24x vs HuggingFace Transformers), con mejor uso de memoria bajo carga multi-tenant. Caso de uso: cualquier API de LLM con concurrencia >10.</p>
 <p><strong>Caso 2: StreamingLLM (Xiao et al., 2023, ICLR'24)</strong> Permite atender streams de 4M+ tokens con ventana de atencion efectiva de solo 2048. Truco: mantener 4 tokens iniciales como "attention sinks" para estabilizar el softmax. Metrica: perplexidad comparable a ventana completa en benchmarks de lenguaje. Aplicacion directa: chatbots de sesion muy larga, code review continuo, logs de operacion.</p>
-<p><strong>Caso 3: Mistral 7B con sliding window (Mistral AI, 2023)</strong> Arquitectura con sliding window attention de $W=4096$ por capa. Cada capa ve los ultimos 4096 tokens, pero como se apilan 32 capas, el receptive field efectivo crece. Logro: calidad comparable a Llama 2 13B con ~4x menos compute. Trade-off aceptado: dependencias mas alla de 4K entre tokens lejanos se diluyen entre capas profundas.</p>
+<p><strong>Caso 3: Mistral 7B con sliding window (Mistral AI, 2023)</strong> Arquitectura con sliding window attention de $W=4096$ por capa. Cada capa ve los ultimos 4096 tokens, pero como se apilan 32 capas, el receptive field efectivo crece. Logro: segun el paper, supera a Llama 2 13B en los benchmarks reportados siendo casi la mitad de grande. Trade-off aceptado: dependencias mas alla de 4K entre tokens lejanos se diluyen entre capas profundas.</p>
 <h2>6. Cuando NO usar memoria corto plazo pura</h2>
 <ul>
   <li><strong>RAG sobre documentos largos (>50 paginas):</strong> necesitas ver el documento completo o un retriever externo, sliding window rompe la coherencia narrativa.</li>

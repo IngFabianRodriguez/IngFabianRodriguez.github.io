@@ -209,8 +209,8 @@ $$
 <p>Por que "manual" en 2026 si existe <code>nn.Transformer</code>? Porque:</p>
 <ul>
   <li>Si necesitas entender como una capa de atencion funciona, primero tenes que entender Seq2Seq basico.</li>
-  <li>En edge devices con menos de 200MB de RAM, una LSTM Seq2Seq single-layer ocupa 5x menos que un Transformer decoder.</li>
-  <li>Con datasets pequenos (< 50k pares), Seq2Seq LSTM entrena mejor que Transformers con poca data.</li>
+  <li>En edge devices con menos de 200MB de RAM, una LSTM Seq2Seq single-layer ocupa bastante menos que un Transformer decoder (depende de tamanos y vocabulario).</li>
+  <li>Con datasets pequenos (&lt; 50k pares), un Seq2Seq LSTM puede entrenar mejor que un Transformer sin preentrenar (no siempre; mide ambos).</li>
   <li>Si necesitas control fino sobre el hidden state para analisis de activaciones, el codigo manual te da acceso directo sin pelearte con <code>register_hook</code>.</li>
 </ul>
 <p>Casos de uso directo: subtitulado automatico, normalizacion de texto (mapeo <code>"100k"</code> → <code>"100000"</code>), entity extraction estructurada (input libre → JSON), respuesta a preguntas cerradas, chatbots de intents fijos, compresion semantica de logs.</p>
@@ -309,6 +309,7 @@ class ManualDecoder(nn.Module):
                  num_layers: int = 1, dropout: float = 0.1) -&gt; None:
         super().__init__()
         self.hidden_dim = hidden_dim
+        self.num_layers = num_layers
         self.vocab_size = vocab_size
         self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=0)
         self.lstm = nn.LSTM(
@@ -343,14 +344,14 @@ class Seq2Seq(nn.Module):
 
     def forward(self, src: Tensor, tgt_in: Tensor,
                 src_lengths: Tensor | None = None) -&gt; Tensor:
-        _, (h_n, c_n) = self.encoder(src, src_lengths)
+        h_n, c_n = self.encoder(src, src_lengths)
         return self.decoder(tgt_in, (h_n, c_n))
 
     @torch.no_grad()
     def greedy_decode(self, src: Tensor, bos_id: int, eos_id: int,
                       max_len: int = 64) -&gt; Tensor:
         self.eval()
-        _, (h, c) = self.encoder(src)
+        h, c = self.encoder(src)
         B = src.size(0)
         ys = torch.full((B, 1), bos_id, dtype=torch.long, device=src.device)
         hidden = (h, c)
@@ -371,8 +372,8 @@ from torch import Tensor
 
 def make_target_input(target: Tensor, bos_id: int) -&gt; Tensor:
     """Desplaza la secuencia target un lugar a la derecha para teacher forcing.
-    Input:  [y1, y2, y3, ..., y_T, &lt;EOS&gt;]
-    Output: [&lt;BOS&gt;, y1, y2, ..., y_{T-1}]
+    Target:  [y1, y2, ..., y_T, &lt;EOS&gt;]
+    Entrada: [&lt;BOS&gt;, y1, y2, ..., y_T]  (el decoder predice el target un paso adelante)
     """
     bos_col = torch.full((target.size(0), 1), bos_id, dtype=target.dtype, device=target.device)
     return torch.cat([bos_col, target[:, :-1]], dim=1)
@@ -380,7 +381,7 @@ def make_target_input(target: Tensor, bos_id: int) -&gt; Tensor:
 
 def label_smoothed_loss(logits: Tensor, target: Tensor,
                         smoothing: float = 0.1, ignore_index: int = 0) -&gt; Tensor:
-    """Cross-entropy con label smoothing. Reduce el colapso a tokens frecuentes."""
+    """Cross-entropy con label smoothing. Penaliza la sobreconfianza en un token."""
     log_probs = torch.log_softmax(logits, dim=-1)
     nll = -log_probs.gather(dim=-1, index=target.unsqueeze(-1)).squeeze(-1)
     smooth = -log_probs.mean(dim=-1)
@@ -425,17 +426,18 @@ tgt_in = make_target_input(tgt, bos_id=1)  # [[1, 5, 6, 7]] -&gt; [&lt;BOS&gt;, 
 
 # Verificacion numerica manual:
 # Para uniform softmax sobre 10 tokens, log(10) ~ 2.3026.
-# Con label_smoothing=0.1 y promedio sobre el vocabulario,
-# la loss se reduce aprox 10%. Margen saludable: [2.0, 2.6].
+# Con logits casi uniformes, el NLL y el termino de suavizado valen ~log(10),
+# asi que la loss queda ~2.30 (el smoothing no la reduce). Medido: 2.27.
+# Margen saludable: [2.0, 2.6].
 numerical_check(model, src, tgt_in, tgt, expected_loss_range=(2.0, 2.6))</code></pre>
 <p><strong>Caso 2: Generacion autoregresiva (greedy decode)</strong></p>
 <pre><code class="language-python"># Misma instancia del caso 1.
 generated = model.greedy_decode(src, bos_id=1, eos_id=2, max_len=10)
 print("Generado:", generated)
-# Verificacion: el primer token debe ser &lt;BOS&gt; y la secuencia termina en &lt;EOS&gt; o max_len.
+# Verificacion: el primer token debe ser &lt;BOS&gt; y la secuencia corta en &lt;EOS&gt; o en max_len.
 assert generated.shape[1] &gt;= 2, "Debio generar al menos &lt;BOS&gt; + un token"
 assert generated[0, 0].item() == 1, "El primer token debe ser &lt;BOS&gt;"
-assert (generated == 2).any(dim=1).all(), "Toda secuencia debe terminar en &lt;EOS&gt; o cortar en max_len"
+assert generated.shape[1] &lt;= 1 + 10, "Debe cortar a lo mas en max_len"
 print("[OK] greedy_decode mantiene estructura autoregresiva")</code></pre>
 <p><strong>Caso 3: Verificacion de gradiente fluyendo por encoder y decoder</strong></p>
 <pre><code class="language-python"># Verificar que el gradiente llega al encoder y al decoder.
@@ -462,30 +464,32 @@ print(f"[OK] ratio encoder/decoder = {ratio:.3f} (esperado &gt; 0.01)")</code></
 <p><strong>Caso 4: Inspeccion del gradiente por posicion de la secuencia fuente</strong></p>
 <pre><code class="language-python">def grad_norm_per_src_position(model: "Seq2Seq", src: Tensor,
                                 tgt_in: Tensor, tgt_out: Tensor) -&gt; list[float]:
-    """Devuelve ||gradiente|| sobre el embedding de cada token en src.
+    """Devuelve ||gradiente|| sobre la salida del embedding de cada posicion de src.
     Util para detectar vanishing gradient en encoder con secuencias largas.
+    (Se mide sobre la salida del embedding, no sobre la matriz de pesos: si un
+    token se repite, su fila de la matriz acumula el gradiente de todas sus apariciones.)
     """
     model.train()
-    enc = model.encoder
-    for p in enc.parameters():
-        if p.grad is not None:
-            p.grad.zero_()
+    model.zero_grad()
+    holder = {}
+
+    def keep(_module, _inp, out):
+        out.retain_grad()
+        holder["emb"] = out
+
+    handle = model.encoder.embedding.register_forward_hook(keep)
     logits = model(src, tgt_in)
     label_smoothed_loss(logits, tgt_out).backward()
-    grad = enc.embedding.weight.grad
-    if grad is None:
-        return [0.0] * src.size(1)
-    norms = [grad[src[0, t]].norm().item() for t in range(src.size(1))]
-    for p in enc.parameters():
-        if p.grad is not None:
-            p.grad.zero_()
+    handle.remove()
+    norms = holder["emb"].grad[0].norm(dim=-1).tolist()
+    model.zero_grad()
     return norms
 
 
 norms = grad_norm_per_src_position(model, src, tgt_in, tgt)
 # Verificacion: en LSTM sana, el primer token deberia tener gradiente
 # al menos 1% del ultimo. Con 4 tokens el efecto es leve, pero el patron
-# aparece claramente con T_x &gt; 50.
+# aparece claramente con T_x &gt; 50. Medido aqui (sin entrenar): primero ~26% del ultimo.
 print(f"Normas por posicion: {[f'{n:.4f}' for n in norms]}")</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: El modelo colapsa a tokens frecuentes</h3>
@@ -503,20 +507,20 @@ def token_diversity(generated_sequences: list[list[int]]) -&gt; float:
 
 # Reproduccion: modelo no entrenado emite casi siempre el mismo token.
 seqs_ruidosas = [[3, 3, 3, 3, 3], [3, 3, 3], [3, 3, 3, 3, 3, 3]]
-assert token_diversity(seqs_ruidosas) &lt; 0.05, "Colapso detectado"</code></pre>
+assert token_diversity(seqs_ruidosas) &lt; 0.1, "Colapso detectado"  # 1 unico / 14 emitidos = 0.071</code></pre>
 <p><strong>Soluciones (en orden de impacto)</strong>:</p>
 <ol>
-  <li><strong>Label smoothing</strong>: usa <code>label_smoothing=0.1</code> en <code>label_smoothed_loss</code>. Penaliza la confianza excesiva en un solo token.</li>
-  <li><strong>Scheduled sampling</strong>: con probabilidad $p(t) = \max(0.5, 1.0 - t / T)$, alimentar al decoder su propia prediccion en vez del ground truth. Esto cierra la brecha train/inference.</li>
-  <li><strong>Beam search en inferencia</strong>: aunque greedy colapse, beam search de width 5 rescata secuencias validas.</li>
+  <li><strong>Label smoothing</strong>: usa <code>smoothing=0.1</code> en <code>label_smoothed_loss</code>. Penaliza la confianza excesiva en un solo token; ayuda, pero no reemplaza revisar datos y learning rate.</li>
+  <li><strong>Scheduled sampling</strong>: con probabilidad $\epsilon(t) = \max(0.5, 1.0 - t / T)$ alimentar al decoder el ground truth, y con probabilidad $1 - \epsilon(t)$ su propia prediccion (la fraccion de prediccion propia crece con el entrenamiento). Esto cierra la brecha train/inference.</li>
+  <li><strong>Beam search en inferencia</strong>: explora varias hipotesis a la vez y suele dar mejores secuencias que greedy, pero no arregla un modelo colapsado (si todas las hipotesis son malas, el beam tambien).</li>
 </ol>
 <pre><code class="language-python">@torch.no_grad()
 def beam_search(model: "Seq2Seq", src: Tensor, bos_id: int, eos_id: int,
                 beam_width: int = 5, max_len: int = 50) -&gt; list[list[int]]:
     model.eval()
-    _, (h, c) = model.encoder(src)
-    h = h.repeat(beam_width, 1, 1)
-    c = c.repeat(beam_width, 1, 1)
+    h, c = model.encoder(src)
+    h = h.repeat(1, beam_width, 1)   # repetir en la dimension de batch (L, B*beam, H)
+    c = c.repeat(1, beam_width, 1)
     hidden = (h, c)
     ys = torch.full((beam_width, 1), bos_id, dtype=torch.long, device=src.device)
     scores = torch.zeros(beam_width, device=src.device)
@@ -538,29 +542,30 @@ def beam_search(model: "Seq2Seq", src: Tensor, bos_id: int, eos_id: int,
                 if tok == eos_id:
                     finished.append(ys[i].tolist())
                     scores[i] = float("-inf")
+    # Solo devuelve hipotesis que emitieron &lt;EOS&gt;, sin normalizar por longitud.
     return finished</code></pre>
 <h3>Problema 2: Vanishing gradient en el encoder con secuencias largas</h3>
-<p><strong>Sintoma</strong>: con $T_x > 100$, el gradiente que llega al embedding del primer token del encoder es 1000 veces menor que el del ultimo token. El modelo "ignora" el inicio de la secuencia.</p>
+<p><strong>Sintoma</strong>: con $T_x$ grande, el gradiente que llega al embedding del primer token del encoder es ordenes de magnitud menor que el del ultimo token (medido mas abajo). El modelo "ignora" el inicio de la secuencia.</p>
 <p><strong>Deteccion numerica</strong>:</p>
-<pre><code class="language-python"># Con T_x=80, en una LSTM vanilla el primer token recibe ~exp(-80 * gamma)
-# veces menos gradiente, donde gamma depende de la forget gate promedio.
-# En la practica, ||grad[0]|| / ||grad[T-1]|| cae bajo 0.001 cuando T_x &gt; 100.
+<pre><code class="language-python"># Medido en una LSTM sin entrenar (init por defecto), ||grad[0]|| / ||grad[T-1]||
+# es ~1e-4 con T_x=20 y ~1e-15 con T_x=80. Entrenada y con forget bias en 1
+# mejora mucho; cualquier razon &lt; 0.001 es alarma.
 src_largo = torch.randint(4, 10, (1, 80))  # 80 tokens aleatorios
 tgt_in_largo = make_target_input(torch.randint(4, 10, (1, 20)), bos_id=1)
 tgt_out_largo = torch.randint(4, 10, (1, 20))
 
 norms = grad_norm_per_src_position(model, src_largo, tgt_in_largo, tgt_out_largo)
 ratio = norms[0] / max(norms[-1], 1e-12)
-print(f"ratio primer/ultimo gradiente: {ratio:.6f}")
+print(f"ratio primer/ultimo gradiente: {ratio:.2e}")
 # Esperado en LSTM sana: &gt; 0.01. Vanishing: &lt; 0.001.</code></pre>
 <p><strong>Soluciones</strong>:</p>
 <ol>
-  <li><strong>Invertir la secuencia de entrada</strong> (truco del paper original de Sutskever 2014): introducir el input al reves. Esto acorta la distancia entre el inicio del input y el contexto final, porque semanticamente el inicio del output suele depender del final del input.</li>
+  <li><strong>Invertir la secuencia de entrada</strong> (truco del paper original de Sutskever 2014): introducir el input al reves. Esto acorta la distancia entre las primeras palabras del input y las primeras del output (en el paper mejoro mucho el desempeno en traduccion), asi el gradiente tiene caminos mas cortos al comienzo del desenrollado.</li>
   <li><strong>Reemplazar LSTM por GRU</strong>: menos puertas, gradiente fluye mas libremente. Cambio de una linea: <code>nn.LSTM</code> → <code>nn.GRU</code>.</li>
-  <li><strong>Bidirectional encoder</strong>: concatena un forward y un backward LSTM, dobla la dimension del contexto y elimina el problema de "leer solo de izquierda a derecha".</li>
+  <li><strong>Bidirectional encoder</strong>: concatena un forward y un backward LSTM, dobla la dimension del contexto y elimina el problema de "leer solo de izquierda a derecha". Ojo: <code>h_n</code> sale con forma <code>(2 * num_layers, B, H)</code> y el decoder de arriba espera <code>(num_layers, B, H)</code>; hay que combinar las dos direcciones (sumar, o concatenar y proyectar) antes de pasarlo al decoder.</li>
 </ol>
 <pre><code class="language-python">class BidirectionalEncoder(ManualEncoder):
-    """Variante bidireccional. Mantiene la misma interfaz."""
+    """Variante bidireccional. Requiere combinar direcciones de h_n/c_n antes del decoder."""
 
     def __init__(self, *args, bidirectional: bool = True, **kwargs) -&gt; None:
         super().__init__(*args, **kwargs)
@@ -578,7 +583,7 @@ print(f"ratio primer/ultimo gradiente: {ratio:.6f}")
 <p><strong>Optimizacion 1: Embedding tied weights</strong></p>
 <p>Compartir la matriz de embedding del decoder con la matriz de output projection $W_o$. Esto reduce parametros y actua como regularizador.</p>
 <pre><code class="language-python">class TiedDecoder(ManualDecoder):
-    """Decoder con W_o = embedding^T. Trade-off: ~30% menos parametros."""
+    """Decoder con W_o = embedding^T (requiere embed_dim == hidden_dim)."""
 
     def __init__(self, *args, **kwargs) -&gt; None:
         super().__init__(*args, **kwargs)
@@ -590,8 +595,14 @@ print(f"ratio primer/ultimo gradiente: {ratio:.6f}")
         emb = self.embedding(tgt)
         outputs, hidden = self.lstm(emb, hidden)
         logits = outputs @ self.embedding.weight.T + self.out_bias
-        return logits</code></pre>
-<p><strong>Trade-off</strong>: reduce ~30% de parametros pero pierde la libertad de $W_o$ independiente. En vocabularios pequenos (<10k) puede ayudar, en vocabularios grandes (>50k) la regularizacion compensa la perdida de expresividad.</p>
+        return logits
+
+    def step(self, token: Tensor, hidden: tuple[Tensor, Tensor]) -&gt; tuple[Tensor, tuple[Tensor, Tensor]]:
+        # Sobrescribir tambien step(): la version base usa self.out, que ya no existe.
+        emb = self.embedding(token)
+        out, hidden = self.lstm(emb, hidden)
+        return out.squeeze(1) @ self.embedding.weight.T + self.out_bias, hidden</code></pre>
+<p><strong>Trade-off</strong>: con $|V|=10$k y <code>embed_dim = hidden_dim = 256</code> elimina ~29% de los parametros totales del Seq2Seq (el porcentaje depende de $|V|$) pero pierde la libertad de $W_o$ independiente. En vocabularios pequenos (<10k) puede ayudar, en vocabularios grandes (>50k) la regularizacion compensa la perdida de expresividad.</p>
 <p><strong>Optimizacion 2: Cache de hidden state en inferencia</strong></p>
 <p>En produccion con catalogo repetitivo (SKU mapping, intents fijos, FAQ), el encoder puede devolver siempre el mismo $c$ para inputs identicos. Cachealo.</p>
 <pre><code class="language-python">import hashlib
@@ -619,7 +630,7 @@ class CachedSeq2Seq:
             self._cache.move_to_end(k)
             return self._cache[k]
         self.model.eval()
-        _, (h, c) = self.model.encoder(src)
+        h, c = self.model.encoder(src)
         self._cache[k] = (h, c)
         if len(self._cache) &gt; self.max_cache:
             self._cache.popitem(last=False)
@@ -628,9 +639,9 @@ class CachedSeq2Seq:
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Seq2Seq LSTM no es la arquitectura mas nueva del 2026. Pero te salva cuando:</p>
 <ul>
-  <li><strong>Tu dataset tiene < 50k pares</strong>: Transformers sobreajustan rapido con poca data, Seq2Seq LSTM generaliza mejor.</li>
-  <li><strong>Tu latencia objetivo es < 20ms por inferencia en CPU</strong>: una LSTM single-layer es 3-5x mas rapida que un Transformer decoder.</li>
-  <li><strong>Necesitas introspeccionabilidad</strong>: el hidden state del encoder es un vector denso e interpretable que puedes proyectar con t-SNE, clusterizar, o usar como feature para downstream. Esto es un dolor real con attention.</li>
+  <li><strong>Tu dataset tiene < 50k pares</strong>: un Transformer sin preentrenar sobreajusta rapido con poca data; un Seq2Seq LSTM pequeno puede generalizar mejor (mide ambos).</li>
+  <li><strong>Tu latencia objetivo es < 20ms por inferencia en CPU</strong>: una LSTM single-layer suele ser mas rapida que un Transformer decoder del mismo tamano (mide en tu hardware).</li>
+  <li><strong>Necesitas introspeccionabilidad</strong>: el hidden state del encoder es un vector denso e inspeccionable que puedes proyectar con t-SNE, clusterizar, o usar como feature para downstream. Esto es un dolor real con attention.</li>
   <li><strong>Tu dominio es secuencias estructuradas (SKU, intents, normalizacion)</strong>: no necesitas la flexibilidad de attention cuando el patron es repetitivo.</li>
 </ul>
 <p><strong>Mini-checklist de implementacion production-ready</strong>:</p>
@@ -640,7 +651,7 @@ class CachedSeq2Seq:
   <li>[ ] Cache de encoder en inferencia si los inputs se repiten (LRU con cap).</li>
   <li>[ ] Beam search con <code>width >= 3</code>, no greedy puro, en cualquier sistema usuario-facing.</li>
   <li>[ ] Token diversity check por epoch: si <code>diversity < 0.05</code> en 100 muestras, cortar y revisar.</li>
-  <li>[ ] Reverse input + bidirectional encoder para $T_x > 50$.</li>
+  <li>[ ] Reverse input o bidirectional encoder (combinando direcciones) para $T_x > 50$.</li>
 </ul>
 <p>Eso es Seq2Seq sin transformers, sin magia, sin humo. La proxima vez que veas "seq2seq" en un paper, ya sabes que el truco esta en el vector de contexto $c$ — y que si ese vector es el cuello de botella, ninguna cantidad de capas lo va a arreglar: ahi es donde la atencion entra.</p>
 <p>Hagale pues, a empacar cajas.</p>

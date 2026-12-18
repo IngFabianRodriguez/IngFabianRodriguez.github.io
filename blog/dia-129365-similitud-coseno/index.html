@@ -125,8 +125,8 @@ nav {
 <h2>Introduccion: cuando tu sistema RAG recomienda documentos sin sentido</h2>
 <p>Hay un momento que todo ingeniero de ML reconoce: lanzas tu sistema de retrieval, lo pruebas con un query razonable, y los tres documentos que recupera no tienen nada que ver con la pregunta. Abres el log, miras los scores — todos arriba de 0.85, casi identicos. Piensas "algo esta mal" pero no sabes que.</p>
 <p>Eso me paso en produccion con un sistema RAG corporativo. Teniamos 200K chunks indexados, los queries llegaban limpios, el embedder era decente. Resultado: para "politica de devoluciones" el top-3 eran documentos sobre vacaciones, gastos de viaje y onboarding. Scores: 0.91, 0.89, 0.87. Para quien mira desde afuera parecia que el modelo estaba funcionando — los numeros eran altos. Pero <strong>alta similitud coseno no significa relevancia semantica si el espacio de embeddings esta mal calibrado</strong>.</p>
-<p>La distancia euclidiana es peor todavia: en vectores de 768 o 1536 dimensiones, la maldicion de la dimensionalidad hace que <strong>todas las distancias convergen al mismo valor</strong>. Aggarwal, Hinneburg y Keim demostraron en 2001 que para $d \to \infty$ la relacion entre la distancia del vecino mas cercano y la del mas lejano tiende a 1. Cualquier metrica basada en magnitud absoluta se vuelve inutil en alta dimension.</p>
-<p>La similitud coseno esquiva ese problema porque ignora la magnitud y mide <strong>solo la direccion</strong> del vector. En espacios de embeddings densos (sentence-transformers, OpenAI, Cohere) eso es exactamente lo que queres: la magnitud suele capturar frecuencia o "peso" del documento, no su significado.</p>
+<p>La distancia euclidiana sin normalizar es peor todavia: en vectores de 768 o 1536 dimensiones, la maldicion de la dimensionalidad hace que <strong>las distancias tiendan a concentrarse en el mismo valor</strong>. Beyer et al. demostraron en 1999 que, bajo ciertas condiciones, para $d \to \infty$ la relacion entre la distancia del vecino mas cercano y la del mas lejano tiende a 1, y Aggarwal, Hinneburg y Keim (2001) mostraron que el efecto depende de la norma usada. Cualquier metrica basada en magnitud absoluta se vuelve inutil en alta dimension.</p>
+<p>La similitud coseno ignora la magnitud y mide <strong>solo la direccion</strong> del vector. En espacios de embeddings densos (sentence-transformers, OpenAI, Cohere) eso es exactamente lo que queres: la magnitud suele capturar frecuencia o "peso" del documento, no su significado. (Ojo: con vectores ya normalizados, coseno y euclidiana ordenan igual; lo que te rompe el ranking es la magnitud sin normalizar.)</p>
 <p>Este articulo es para que dejes de medir similitud con la metrica equivocada y para que entiendas que hace <code>sklearn.metrics.pairwise.cosine_similarity</code> por debajo — porque cuando se rompe en produccion lo que necesitas es el modelo mental, no el tutorial.</p>
 <h2>1. Que es Similitud Coseno? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
@@ -172,7 +172,7 @@ Matriz X_normalized
 Matriz de similitud (n x n)</code></pre>
 <p>El truco matematico: si todos los vectores tienen norma 1, entonces $\|\mathbf{A}\| = \|\mathbf{B}\| = 1$, asi que la formula se reduce a:</p>
 $$\text{sim}_{\cos}(\mathbf{A}, \mathbf{B}) = \mathbf{A} \cdot \mathbf{B}$$
-<p>Una sola multiplicacion matricial con BLAS optimizado. Para una matriz de $10^4$ documentos con embeddings de 768 dimensiones eso son $\sim 2.4 \times 10^{10}$ FLOPs — milisegundos en CPU moderna, microsegundos en GPU.</p>
+<p>Una sola multiplicacion matricial con BLAS optimizado. Para una matriz de $10^4$ documentos con embeddings de 768 dimensiones eso son $\sim 1.5 \times 10^{11}$ FLOPs ($2 \cdot n^2 \cdot d$) — del orden de un segundo en una CPU moderna (medido: ~0.6 s en una maquina de escritorio) y decenas de milisegundos en GPU.</p>
 <p>Coste computacional:</p>
 <ul>
   <li><strong>Sin BLAS</strong> (naive Python): $O(n^2 \cdot d)$ para similitud pairwise.</li>
@@ -244,7 +244,8 @@ np.fill_diagonal(sim, -np.inf)
 
 # argpartition es O(n); argsort es O(n log n). Para top_k &lt;&lt; n, argpartition gana.
 top_k_indices = np.argpartition(-sim, kth=2, axis=1)[:, :3]
-# top_k_indices[i] = los 3 indices mas similares al doc i (excluyendo a i mismo).</code></pre>
+# top_k_indices[i] = los 3 indices mas similares al doc i (excluyendo a i mismo);
+# requiere n > 3 (con n=3 solo hay 2 vecinos y el tercero seria el propio doc).</code></pre>
 <h2>4. Implementacion Production-Ready: <code>SemanticMatcher</code></h2>
 <p>Un servicio que use esto en produccion necesita mas que la funcion suelta: precomputo, batching, manejo de vectores cero y observabilidad.</p>
 <h3>4.1 Tipos y protocolos</h3>
@@ -346,7 +347,7 @@ class ZeroVectorError(RuntimeError):
         ordered = candidate_idx[np.argsort(-scores[candidate_idx])]
 
         return [
-            Match(index=int(i), score=float(scores[i]))
+            Match(index=int(i), score=float(np.clip(scores[i], -1.0, 1.0)))
             for i in ordered
             if scores[i] &gt;= self._min_score
         ]
@@ -375,7 +376,7 @@ class ZeroVectorError(RuntimeError):
         for row, candidates in zip(all_scores, top_idx):
             ordered = candidates[np.argsort(-row[candidates])]
             results.append([
-                Match(index=int(i), score=float(row[i]))
+                Match(index=int(i), score=float(np.clip(row[i], -1.0, 1.0)))
                 for i in ordered
                 if row[i] &gt;= self._min_score
             ])
@@ -437,14 +438,17 @@ corpus = [
     "calendario de feriados 2025",
 ] * 10  # 50 docs para que el ejemplo tenga volumen
 
-matcher = SemanticMatcher(DummyEmbedder(), corpus, min_score=0.5)
+# min_score=0.0: con vectores aleatorios de 64 dims los cosenos rondan 0 +- 0.13,
+# asi que un umbral de 0.5 devolveria una lista vacia.
+matcher = SemanticMatcher(DummyEmbedder(), corpus, min_score=0.0)
 
 results = matcher.search("como pedir devolucion de dinero", top_k=3)
 for m in results:
     print(f"doc {m.index}: score={m.score:.4f}  texto={corpus[m.index]!r}")
 
 # Validacion:
-#   * Los resultados son deterministicos entre invocaciones (mismo seed -&gt; mismos scores).
+#   * Los resultados son deterministicos dentro del mismo proceso (hash() de un str cambia
+#     entre procesos: fija PYTHONHASHSEED si quieres reproducirlos entre ejecuciones).
 #   * Los scores estan en [-1, 1] por construccion del matmul.
 #   * Si el embedder real es semantico, el top-K deberia incluir corpus[0]
 #     ("politica de devoluciones y reembolsos"). Si no lo incluye,
@@ -501,9 +505,10 @@ mask = item_ratings &gt; 0                   # solo usuarios que vieron ese item
 # Prediccion = promedio ponderado por similitud coseno.
 pred = float(np.dot(weights[mask], item_ratings[mask]) / weights[mask].sum())
 print(f"prediccion user={target_user} item={target_item}: rating={pred:.3f}")
-# Numerico: ratings del item 2 son [0,0,5,4,0], pesos de user 0 hacia [1..4] son
-#   sim(0,1)=? sim(0,2)=? sim(0,3)=? sim(0,4)=?
-# Los valores exactos dependen del rating matrix; el metodo es el patron classico
+# Numerico: ratings del item 2 son [0,0,5,4,0]; pesos de user 0 hacia [1..4]:
+#   sim(0,1)=0.832 sim(0,2)=0.000 sim(0,3)=0.076 sim(0,4)=0.549
+# Solo cuentan los usuarios que vieron el item (2 y 3), y user 2 pesa 0, asi que
+# pred = (0.076*4)/0.076 = 4.000. El metodo es el patron classico
 # de user-user collaborative filtering con similitud coseno (referencia: Breese et al. 1998).</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1 — Todas las similitudes son ~1.0 (espacio colapsado)</h3>
@@ -518,16 +523,16 @@ print(f"prediccion user={target_user} item={target_item}: rating={pred:.3f}")
 <pre><code class="language-python">stats = diagnose_corpus(corpus_embeddings, sample=500)
 print(stats)
 # {"sim_off_diag_mean": 0.97, "sim_off_diag_std": 0.008, "is_collapsed": True, ...}</code></pre>
-<p>Un espacio sano tiene <code>sim_off_diag_mean</code> entre 0.3 y 0.7 con <code>std > 0.05</code>. Si <code>mean > 0.95</code> con <code>std < 0.02</code>, hay colapso.</p>
+<p>Un espacio sano tiene <code>sim_off_diag_mean</code> claramente por debajo de 0.95 (el valor tipico depende del modelo: algunos viven cerca de 0.1 y otros, como ada-002, cerca de 0.7) con <code>std > 0.05</code>. Si <code>mean > 0.95</code> con <code>std < 0.02</code>, hay colapso.</p>
 <p>Soluciones (en orden de probabilidad):</p>
 <ol>
   <li><strong>Recargar el modelo desde un checkpoint verificado</strong>. Si entrenaste tu propio modelo, el peso del epoch final probablemente esta corrupto — prueba con uno anterior.</li>
   <li><strong>Verificar que el tokenizer coincide con el del entrenamiento</strong>. <code>AutoTokenizer.from_pretrained</code> debe usar el mismo <code>vocab.txt</code> que vio el modelo durante el pre-train.</li>
-  <li><strong>Reducir el learning rate</strong> si estas haciendo fine-tuning. Si fue $> 5 \times 10^{-5}$, colapsar embeddings es casi garantizado en datasets pequenos.</li>
-  <li><strong>Aumentar la dimension efectiva con un projection head</strong>: mete una capa lineal intermedia antes de la loss y entrena el head solo, dejando los embeddings del backbone congelados.</li>
+  <li><strong>Reducir el learning rate</strong> si estas haciendo fine-tuning. Si es mucho mas alto que lo habitual en fine-tuning (del orden de $10^{-5}$ a $5 \times 10^{-5}$ para modelos tipo BERT), el riesgo de colapso sube, sobre todo en datasets pequenos.</li>
+  <li><strong>Probar un projection head</strong>: mete una capa lineal intermedia antes de la loss y entrena el head solo, dejando los embeddings del backbone congelados.</li>
 </ol>
 <h3>Problema 2 — Similitudes son NaN o < -1</h3>
-<p>Sintoma: <code>cosine_similarity</code> devuelve NaN o valores fuera del rango $[-1, 1]$. No deberia pasar si la implementacion es correcta, asi que es bug tuyo o de tus datos.</p>
+<p>Sintoma: tu pipeline propio (no <code>cosine_similarity</code> de sklearn, que trata norma cero devolviendo 0) produce NaN o valores fuera del rango $[-1, 1]$ (por ejemplo 1.0000005 por redondeo en float32). Es bug tuyo o de tus datos.</p>
 <p>Causa tipica: division por cero al normalizar (vector con norma 0), o tipos de dato mal mezclados (int16 con overflow).</p>
 <pre><code class="language-python"># Caso A: vectores cero — sklearn los trata devolviendo 0.0, NO rompe.
 zero_vec = np.zeros((1, 4))
@@ -535,17 +540,18 @@ non_zero = np.ones((1, 4))
 sim = cosine_similarity(zero_vec, non_zero)
 print(sim)  # [[0.]] — sklearn retorna 0 (norma cero del divisor), no NaN.
 
-# Caso B: magnitudes extremas — overflow en el producto punto, SI rompe.
+# Caso B: magnitudes extremas — overflow al elevar al cuadrado en la norma.
 huge_vec = np.array([[1e200, 1e200]], dtype=np.float64)
 small_vec = np.array([[1e-200, 1e-200]], dtype=np.float64)
 sim = cosine_similarity(huge_vec, small_vec)
-print(sim)  # nan — el producto punto intermedio se desbordo.
+print(sim)  # [[0.]] — al normalizar, el cuadrado (1e200**2) desborda a inf y el resultado
+            # sale 0.0 en silencio; el valor correcto es 1.0. Peor que un NaN: nadie avisa.
 
-# Caso C: dtype mixto — silenciosamente incorrecto.
+# Caso C: enteros int16 — el producto punto se desbordaria en int16; castear a float32 lo evita.
 q_int = np.array([[100, 200]], dtype=np.int16)
 c_int = np.array([[150, 50]], dtype=np.int16)
 sim = cosine_similarity(q_int.astype(np.float32), c_int.astype(np.float32))
-print(sim)  # OK si los datos caben en float32 sin overflow.</code></pre>
+print(sim)  # [[0.707]] — OK si los datos caben en float32 sin overflow.</code></pre>
 <p>Soluciones:</p>
 <ol>
   <li><strong>Validar embeddings en el ingest</strong>: rechaza vectores con norma $< 10^{-6}$. El <code>SemanticMatcher.__init__</code> arriba lo hace.</li>
@@ -555,8 +561,8 @@ print(sim)  # OK si los datos caben en float32 sin overflow.</code></pre>
 </ol>
 <h3>Problema 3 — Scores cambian entre invocaciones</h3>
 <p>Sintoma: ejecutas el mismo query dos veces seguidas y los scores difieren en $10^{-3}$ o mas.</p>
-<p>Causa: estas normalizando DESPUES del matmul, no antes. O el embedder es no-deterministico (modo eval mal seteado, dropout activo).</p>
-<pre><code class="language-python"># MAL — normalizacion post-hoc fragil y lenta
+<p>Causa: el embedder es no-deterministico (modo eval mal seteado, dropout activo) o mezclas precisiones (float16 / float32). Normalizar despues del matmul da el mismo resultado matematico, pero es lento porque recalcula las normas del corpus en cada query.</p>
+<pre><code class="language-python"># MAL — normalizacion post-hoc: recalcula las normas del corpus en cada query
 scores = query_vec @ corpus_vec.T
 scores /= np.linalg.norm(query_vec) * np.linalg.norm(corpus_vec, axis=1)
 
@@ -592,7 +598,7 @@ t0 = time.perf_counter()
 scores = queries_n @ corpus_n.T  # shape (128, 100_000)
 t1 = time.perf_counter()
 print(f"matmul BLAS: {t1 - t0:.3f}s para {n_query} queries contra {n_corpus} docs")
-# Tipico en CPU moderna con MKL: 1-3 segundos para esta escala.</code></pre>
+# Orden de magnitud en CPU moderna con BLAS multihilo: decimas de segundo (medido ~0.07 s en una maquina de escritorio).</code></pre>
 <p>Trade-off: gastas $O(n \cdot d)$ FLOPs UNA vez al construir el indice. Si reindexas cada 5 minutos, ese coste es despreciable. Si reindexas cada 6 horas, sigue siendo barato. Si reindexas cada 10 segundos con 10M docs, considera un ANN index (FAISS, ScaNN).</p>
 <h3>Optimizacion 2 — Cuando saltar a un ANN index</h3>
 <p>Hasta $n \sim 10^6$ vectores con $d \le 1024$, <code>cosine_similarity</code> con BLAS sigue siendo la opcion mas simple y suficientemente rapida. Mide en tu maquina antes de saltar a FAISS.</p>
@@ -642,10 +648,10 @@ print(f"matmul BLAS: {t1 - t0:.3f}s para {n_query} queries contra {n_corpus} doc
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Resumen ejecutivo para que tengas el mapa mental completo:</p>
 <ul>
-  <li><strong>Similitud coseno mide direccion, no magnitud</strong>. Por eso es robusta en espacios de embeddings de alta dimension donde la distancia euclidiana colapsa.</li>
+  <li><strong>Similitud coseno mide direccion, no magnitud</strong>. Por eso la magnitud no ensucia el ranking en espacios de embeddings (con vectores normalizados coseno y euclidiana ordenan igual).</li>
   <li><strong><code>sklearn</code> lo calcula normalizando y haciendo un solo matmul</strong> — $O(n^2 \cdot d)$ en CPU con BLAS, o un solo matmul si pre-normalizas.</li>
   <li><strong>Pre-normaliza el corpus al construir el indice</strong>. Cada query pasa de "norma + matmul + division" a solo matmul. Esto convierte <code>SemanticMatcher</code> de "usable" a production grade.</li>
-  <li><strong>La metrica que usas para medir similitud ES el sistema</strong>. Si eliges euclidiana en embedding spaces, todo lo que construyas encima va a fallar en silencio.</li>
+  <li><strong>La metrica que usas para medir similitud ES el sistema</strong>. Si eliges euclidiana sin normalizar en embedding spaces, todo lo que construyas encima va a fallar en silencio.</li>
 </ul>
 <p>Mini-checklist antes de poner un sistema de retrieval en produccion:</p>
 <ol>
@@ -655,7 +661,7 @@ print(f"matmul BLAS: {t1 - t0:.3f}s para {n_query} queries contra {n_corpus} doc
   <li>Define un <code>min_score</code> razonable. Para sentence-transformers en espanol, valores en $[0.4, 0.7]$ son tipicos. Cualquier score $> 0.9$ en un corpus diverso suele ser duplicado o casi-duplicado.</li>
   <li>Decide si necesitas recall exacto o aproximado. Hasta $10^6$ docs con $d \le 1024$, BLAS plano gana. Mas alla, evalua FAISS o ScaNN con su recall real medido en tu data, no en benchmarks teoricos.</li>
 </ol>
-<p>Al toque, si tu sistema de recomendacion o RAG te esta dando resultados raros, el primer lugar a mirar es <strong>la metrica que usas para medir similitud</strong>. La distancia euclidiana te miente en embedding spaces; el angulo entre vectores no. Esa es toda la vaina. 🎯</p>
+<p>Al toque, si tu sistema de recomendacion o RAG te esta dando resultados raros, el primer lugar a mirar es <strong>la metrica que usas para medir similitud</strong>. La distancia euclidiana sin normalizar te miente en embedding spaces; el angulo entre vectores no. Esa es toda la vaina. 🎯</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-128365-glove-fasttext/">Anterior</a>

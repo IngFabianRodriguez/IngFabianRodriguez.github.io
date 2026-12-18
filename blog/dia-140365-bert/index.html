@@ -125,12 +125,12 @@ nav {
 <h2>Introduccion: BERT no está muerto, solo lo enterró el hype</h2>
 <p>Mira, cada vez que alguien me dice "BERT ya pasó de moda, ahora todo es decoder-only", me dan ganas de mostrarle el dashboard de inferencia del último sistema que mantengo en producción. Ahí sigue un <code>bert-base-uncased</code> afinado en 2019 procesando 14 mil clasificaciones por minuto, con latencia p99 de 38 ms y un costo por inferencia que el CFO todavía no me ha reclamado. Eso no se descarta, eso se mantiene.</p>
 <p>El problema es que el <strong>Masked Language Modeling</strong> (MLM) — la tarea que entrenó a BERT originalmente — se ha vuelto invisible para la nueva generación de practitioners. Ven a GPT, ven a Claude, ven a Gemini, y asumen que el camino es solo autoregresivo. Y para generación, sí, lo es. Pero para <strong>comprensión</strong> — clasificación, NER, retrieval, reranking, entity linking, intent detection — la familia encoder-only sigue reventando benchmarks y, sobre todo, sigue siendo barata en inferencia.</p>
-<p>La otra cosa que la gente olvida: MLM es el único mecanismo barato que tenés para <strong>adaptar un modelo a tu dominio</strong> sin tener que etiquetar 50 mil ejemplos. Si tenés un corpus grande en jerga médica, legal, bancaria o de soporte técnico, podés hacer continued pre-training con <code>BertForMaskedLM</code> y ganar 3-7 puntos en tu tarea downstream con un costo razonable. Eso es lo que vamos a desmontar hoy, símbolo por símbolo, con código que corre tal cual lo pegás.</p>
+<p>La otra cosa que la gente olvida: MLM es el único mecanismo barato que tenés para <strong>adaptar un modelo a tu dominio</strong> sin tener que etiquetar 50 mil ejemplos. Si tenés un corpus grande en jerga médica, legal, bancaria o de soporte técnico, podés hacer continued pre-training con <code>BertForMaskedLM</code> y mejorar tu tarea downstream (cuánto depende de tu dominio y de tu corpus) con un costo razonable. Eso es lo que vamos a desmontar hoy, símbolo por símbolo, con código que corre tal cual lo pegás.</p>
 <h2>1. Qué es BERT (y por qué debería importarte)</h2>
 <h3>1.1 La analogía cotidiana: la radio vieja del abuelo</h3>
 <p>Imaginá al abuelo en su mecedora, escuchando la radionovela de las 2pm con una Spica de los años 70. La señal viene con estática, la antena está oxidada, y cada tres segundos la radio se traga una sílaba. Pero él entiende todo. ¿Por qué? Porque conoce el guión de memoria, conoce a los personajes, conoce el tono del locutor, y cuando falta una palabra, el cerebro le completa la frase desde el contexto bidireccional: lo que vino antes y lo que vino después.</p>
-<p>BERT es exactamente eso, pero al revés: en lugar de un viejito con 60 años de cultura radial, tenés un transformer encoder entrenado con 3.300 millones de palabras en inglés y 24 millones en español (en el caso del checkpoint multilingual), que aprendió <strong>distribuciones de probabilidad</strong> sobre qué palabra puede ir en cada posición dado todo el contexto circundante. La tarea concreta se llama <strong>Masked Language Modeling</strong>: le tapás el 15% de los tokens y le pedís que los prediga.</p>
-<p>Lo revolucionario no es la tarea en sí — eso lo hacía GPT-1 — sino la <strong>direccionalidad</strong>. BERT mira la frase completa en paralelo (left + right context), mientras que GPT mira solo hacia atrás. Esa diferencia arquitectónica es la que hace que BERT entienda mejor y que GPT genere mejor. Distintos optimizadores, distintas funciones de pérdida, distintos trade-offs.</p>
+<p>BERT es exactamente eso, pero al revés: en lugar de un viejito con 60 años de cultura radial, tenés un transformer encoder entrenado con 3.300 millones de palabras en inglés (BooksCorpus y Wikipedia; el checkpoint multilingual usa las Wikipedias de 104 idiomas), que aprendió <strong>distribuciones de probabilidad</strong> sobre qué palabra puede ir en cada posición dado todo el contexto circundante. La tarea concreta se llama <strong>Masked Language Modeling</strong>: le tapás el 15% de los tokens y le pedís que los prediga.</p>
+<p>Lo revolucionario no es pre-entrenar un transformer y luego afinarlo — eso ya lo hacía GPT-1 — sino la <strong>direccionalidad</strong>. BERT mira la frase completa en paralelo (left + right context), mientras que GPT mira solo hacia atrás. Esa diferencia arquitectónica es la que hace que BERT entienda mejor y que GPT genere mejor. Distintos optimizadores, distintas funciones de pérdida, distintos trade-offs.</p>
 <h3>1.2 La matemática formal, símbolo por símbolo</h3>
 <p>La tarea MLM se reduce a una <strong>cross-entropy loss</strong> calculada únicamente sobre las posiciones enmascaradas. La fórmula es esta:</p>
 $$L_{\text{MLM}}(\theta) = -\frac{1}{|\mathcal{M}|} \sum_{i \in \mathcal{M}} \log P_\theta(w_i \mid \mathbf{x}_{\setminus i})$$
@@ -147,7 +147,7 @@ $$L_{\text{MLM}}(\theta) = -\frac{1}{|\mathcal{M}|} \sum_{i \in \mathcal{M}} \lo
 $$P_\theta(w \mid \mathbf{x}) = \frac{\exp(\mathbf{e}_w^\top \mathbf{h}_i)}{\sum_{w' \in \mathcal{V}} \exp(\mathbf{e}_{w'}^\top \mathbf{h}_i)}$$
 <p>Donde:</p>
 <ul>
-  <li>$\mathbf{h}_i \in \mathbb{R}^{768}$ — el hidden state que el encoder produce para la posición $i$.</li>
+  <li>$\mathbf{h}_i \in \mathbb{R}^{768}$ — el hidden state que el encoder produce para la posición $i$ (después de la transformación Dense + GELU + LayerNorm de la cabeza MLM).</li>
   <li>$\mathbf{e}_w \in \mathbb{R}^{768}$ — el embedding del token $w$ (la matriz de embedding se comparte con la matriz de salida, lo que se llama <em>tied embeddings</em>).</li>
   <li>$\mathbf{e}_w^\top \mathbf{h}_i$ — el producto punto, mide compatibilidad entre el hidden state y el token candidato.</li>
   <li>$\mathcal{V}$ — el vocabulario completo (30,522 tokens en <code>bert-base-uncased</code>, 119,547 en <code>bert-base-multilingual-cased</code>).</li>
@@ -252,7 +252,7 @@ print(f"Predicted: {predicted_token}")  # → "paris"</code></pre>
             text_results.append(list(zip(tokens, scores)))
         results.append(text_results)
     return results</code></pre>
-<p>Lo crítico acá: el modelo espera <strong>exactamente</strong> la cadena <code>"[MASK]"</code> en el texto, no variantes como <code>"&lt;mask>"</code> (eso es RoBERTa) ni <code>"{mask}"</code> (DistilBERT). Cada tokenizer usa su propia sentinel string — leer la doc antes de pegar código.</p>
+<p>Lo crítico acá: el modelo espera <strong>exactamente</strong> la cadena <code>"[MASK]"</code> en el texto, no variantes como <code>"&lt;mask>"</code> (eso es RoBERTa). Cada tokenizer usa su propia sentinel string (DistilBERT sí comparte <code>[MASK]</code> con BERT) — leer la doc antes de pegar código.</p>
 <h2>4. Implementación Production-Ready: Continued MLM Trainer</h2>
 <p>Vamos a construir algo que podés correr hoy en tu pipeline de domain adaptation. Esto no es toy code — es el patrón que uso en producción para adaptar BERT a corpus de soporte técnico en español.</p>
 <h3>4.1 Tipos y protocolos</h3>
@@ -336,6 +336,7 @@ def make_collator(tokenizer, config: TrainConfig):
         enc = tokenizer(
             batch,
             truncation=True,
+            max_length=config.max_seq_length,
             padding=True,
             return_tensors="pt",
             return_special_tokens_mask=True,
@@ -502,9 +503,16 @@ def evaluate_mlm(model, tokenizer, eval_texts: list[str]) -&gt; dict:
             input_ids = tokenizer.encode(text, return_tensors="pt")
             labels = input_ids.clone()
 
+            # Enmascara ~15% de los tokens de contenido con semilla fija, para que
+            # la perplexity sea comparable entre modelo base y adaptado.
+            n_content = labels.size(1) - 2  # sin [CLS] ni [SEP]
+            if n_content &lt; 1:
+                continue
+            g = torch.Generator().manual_seed(0)
+            k = max(1, round(0.15 * n_content))
+            idx = torch.randperm(n_content, generator=g)[:k] + 1
             content_mask = torch.zeros_like(labels, dtype=torch.bool)
-            for i in range(1, labels.size(1) - 1):
-                content_mask[0, i] = True
+            content_mask[0, idx] = True
             labels[~content_mask] = -100
             input_ids[content_mask] = tokenizer.mask_token_id
 
@@ -552,7 +560,8 @@ score = score_token_replacement(
     "El paciente presenta fiebre alta y tos persistente.",
     "fiebre",
 )
-# score ~ 0.73 indica que el modelo reconoce "fiebre" como token probable</code></pre>
+# El valor depende del modelo. Usa un checkpoint en español o multilingual y un token de una
+# sola pieza: con bert-base-uncased, "fiebre" se parte en subwords y convert_tokens_to_ids da [UNK].</code></pre>
 <p><strong>Caso 2: Domain-adapted modelo para clasificación downstream</strong></p>
 <pre><code class="language-python"># Asumiendo que ya hiciste continued MLM training con tu corpus
 from transformers import BertForSequenceClassification, AutoTokenizer
@@ -563,7 +572,7 @@ classifier = BertForSequenceClassification.from_pretrained(
     num_labels=4,  # ej: 4 categorías de tickets de soporte
 )
 adapted_tokenizer = AutoTokenizer.from_pretrained(adapted_model_path)</code></pre>
-<p>La ganancia típica: +3 a +7 puntos de F1 vs. fine-tuning directo sobre <code>bert-base-uncased</code> cuando tu dominio tiene jerga especializada. En datasets jurídicos míos, llegué a +11 puntos en macro-F1 con 100k documentos de pre-training adicional sobre derecho civil colombiano.</p>
+<p>La ganancia depende del dominio y es mayor cuando hay jerga muy especializada: compárala siempre contra fine-tuning directo sobre el checkpoint base. En datasets jurídicos míos, llegué a +11 puntos en macro-F1 con 100k documentos de pre-training adicional sobre derecho civil colombiano.</p>
 <p><strong>Caso 3: Verificación numérica manual de la loss</strong></p>
 <p>Verifiquemos que la loss reportada es coherente con la fórmula. Si enmascarás un solo token en una secuencia corta y el modelo le asigna probabilidad $p$ al token correcto, entonces la loss esperada es $-\log(p)$.</p>
 <pre><code class="language-python">import math
@@ -602,11 +611,11 @@ print(f"computed_loss = {expected_loss:.6f}")
         "has_inf": torch.isinf(logits).any().item(),
         "median": logits.median().item(),
     }</code></pre>
-<p>Si <code>max_abs > 50</code>, estás a un paso del overflow. Si <code>has_nan=True</code>, ya estás perdido.</p>
+<p>Si <code>max_abs</code> crece de forma sostenida entre steps, estás a un paso del overflow. Si <code>has_nan=True</code>, ya estás perdido.</p>
 <p><strong>Soluciones (en orden de preferencia)</strong>:</p>
 <ol>
   <li><strong>Usar BF16 en vez de FP16</strong> — BF16 tiene el mismo rango exponencial que FP32 (8 bits de exponente vs. 5), así que no hay overflow, solo menos precisión en la mantisa. En GPUs Ampere o más nuevas (A100, RTX 3090+), es lo correcto.</li>
-  <li>Si tenés que usar FP16 (por hardware viejo), agregá <code>torch.autocast</code> con <code>init_scale=1024</code> para evitar gradientes explosivos.</li>
+  <li>Si tenés que usar FP16 (por hardware viejo), usá <code>torch.autocast</code> junto con <code>torch.amp.GradScaler("cuda", init_scale=1024)</code> (loss scaling dinámico) para evitar el underflow/overflow de gradientes.</li>
   <li>Bajar learning rate de <code>5e-5</code> a <code>2e-5</code> y usar warmup más largo (10% en vez de 6%) — más conservador.</li>
 </ol>
 <pre><code class="language-python"># BF16 path (preferred on Ampere+)
@@ -641,7 +650,7 @@ def prediction_diversity_check(model, tokenizer, sentences: list[str]) -&gt; dic
     probs = [c / total for c in counts.values()]
     entropy = -sum(p * math.log(p) for p in probs if p &gt; 0)
     return {"unique_predictions": len(counts), "entropy": entropy, "top_3": counts.most_common(3)}</code></pre>
-<p>Si <code>unique_predictions < 50</code> con un corpus de 10k oraciones, hay colapso. Pilas con esto porque no se recupera solo.</p>
+<p>Si <code>unique_predictions &lt; 50</code> con un corpus de 10k oraciones, hay colapso. Pilas con esto porque no se recupera solo.</p>
 <p><strong>Soluciones</strong>:</p>
 <ol>
   <li>Reducir LR a <code>1e-5</code> y reiniciar desde checkpoint pre-colapso.</li>
@@ -665,8 +674,8 @@ def score_one_mask(model, tokenizer, sentence_with_mask: str, candidate: str) -&
     return probs[cand_id].item()</code></pre>
 <h2>7. Optimizaciones de Producción</h2>
 <h3>Whole Word Masking (WWM)</h3>
-<p>Por defecto, BERT enmascara subwords. Si tu palabra se tokeniza como <code>pa##thology</code>, podés enmascarar solo <code>pa</code> y dejar <code>##thology</code> visible, lo cual es demasiado fácil. WWM enmascara la palabra completa. La mejora en tasks downstream es típicamente +1.5 F1 en NER biomédico.</p>
-<p><strong>Trade-off</strong>: tenés que implementar el masking manualmente leyendo <code>word_ids()</code> del tokenizer, lo cual agrega complejidad. En español con tokenizers BPE, el alineamiento subword-word no es trivial — verificá que devuelve los IDs correctos antes de usarlo.</p>
+<p>Por defecto, BERT enmascara subwords. Si tu palabra se tokeniza como <code>pa##thology</code>, podés enmascarar solo <code>pa</code> y dejar <code>##thology</code> visible, lo cual es demasiado fácil. WWM enmascara la palabra completa. La mejora en tasks downstream suele ser modesta y depende de la tarea: mídela.</p>
+<p><strong>Trade-off</strong>: tenés que implementar el masking manualmente leyendo <code>word_ids()</code> del tokenizer, lo cual agrega complejidad. En español con tokenizers de subwords (WordPiece o BPE), el alineamiento subword-word no es trivial — verificá que devuelve los IDs correctos antes de usarlo.</p>
 <pre><code class="language-python">def whole_word_mask_inputs(tokenizer, input_ids, word_ids, mlm_prob=0.15):
     """Mask entire words rather than individual subwords."""
     labels = input_ids.clone()
@@ -684,16 +693,16 @@ def score_one_mask(model, tokenizer, sentence_with_mask: str, candidate: str) -&
                 mask[p] = True
     return mask</code></pre>
 <h3>Gradient Checkpointing</h3>
-<p>Si querés entrenar con <code>max_seq_length=512</code> en GPUs de 16GB, activá gradient checkpointing — reduce uso de VRAM ~40% a cambio de ~20% más tiempo de entrenamiento. En producción con datasets grandes y GPUs chicas, el trade-off siempre vale la pena:</p>
+<p>Si querés entrenar con <code>max_seq_length=512</code> en GPUs de 16GB, activá gradient checkpointing — reduce bastante el uso de VRAM a cambio de más tiempo de entrenamiento (del orden de 20-30% extra; mídelo en tu hardware). Con GPUs chicas suele valer la pena:</p>
 <pre><code class="language-python">model.gradient_checkpointing_enable()</code></pre>
-<p>Y un detalle que muchos se saltan: cuando activás gradient checkpointing, asegurate de que <code>model.use_cache = False</code> o vas a pelearte con errores crípticos de <code>Variable._execution_engine.run_backward</code>.</p>
+<p>Y un detalle que muchos se saltan: gradient checkpointing solo actúa en modo <code>model.train()</code>, y si congelás capas (adapters, PEFT) necesitás <code>model.enable_input_require_grads()</code> o <code>use_reentrant=False</code>; si no, te vas a pelear con errores crípticos tipo <code>element 0 of tensors does not require grad</code>.</p>
 <h2>8. Conclusión: Por Qué Esto te Salva el Pellejo en Producción</h2>
 <p>Recapitulemos lo que tenés que llevarte:</p>
 <ul>
-  <li><strong>MLM es la única técnica barata de domain adaptation sin etiquetas</strong> que escala. Si tenés un corpus grande en tu dominio, continued pre-training con <code>BertForMaskedLM</code> te compra 3-7 puntos downstream casi gratis.</li>
+  <li><strong>MLM es una técnica barata de domain adaptation sin etiquetas</strong> que escala. Si tenés un corpus grande en tu dominio, continued pre-training con <code>BertForMaskedLM</code> suele mejorar el rendimiento downstream a bajo costo, sobre todo con jerga especializada.</li>
   <li><strong>El forward de <code>BertForMaskedLM</code> es la cross-entropy formal</strong>: $L = -\frac{1}{|\mathcal{M}|} \sum_{i \in \mathcal{M}} \log P_\theta(w_i \mid \mathbf{x}_{\setminus i})$, computada solo sobre posiciones enmascaradas vía <code>labels=-100</code>.</li>
   <li><strong>El enmascaramiento 80/10/10</strong> no es opcional ni decorativo: es lo que evita que el modelo colapse a la moda.</li>
-  <li><strong>BF16 > FP16</strong> en hardware moderno: ahorra headaches de overflow.</li>
+  <li><strong>BF16 &gt; FP16</strong> en hardware moderno: ahorra headaches de overflow.</li>
   <li><strong>Dynamic masking + corpus deduplicado</strong> es la combinación que separa un trainer de producción de un notebook de Kaggle.</li>
 </ul>
 <p><strong>Mini-checklist antes de ir a producción</strong>:</p>

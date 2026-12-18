@@ -143,7 +143,7 @@ $$\text{Attention}(Q, K, V) = \text{softmax}\!\left(\frac{Q K^{\top}}{\sqrt{d_k}
 <ul>
   <li>$Q K^{\top} \in \mathbb{R}^{n \times n}$ es la matriz de similitud: la entrada $(i, j)$ mide cuan compatibles son la consulta del token $i$ y la llave del token $j$.</li>
   <li>$\sqrt{d_k}$ es el factor de escala. Sin el, los productos internos crecen con $d_k$ y el softmax satura (gradientes casi cero, no aprende). Para $d_k = 64$, escala $= 8$.</li>
-  <li>$M \in \mathbb{R}^{n \times n}$ es la mascara de atencion. En BERT todos los tokens pueden atenderse entre si (no hay mascara causal como en GPT), asi que $M$ codifica unicamente padding: $M_{ij} = 0$ si el token $j$ es real, $M_{ij} = -\infty$ si es pad. Asi el softmax colapsa la fila a cero y el pad deja de contaminar.</li>
+  <li>$M \in \mathbb{R}^{n \times n}$ es la mascara de atencion. En BERT todos los tokens pueden atenderse entre si (no hay mascara causal como en GPT), asi que $M$ codifica unicamente padding: $M_{ij} = 0$ si el token $j$ es real, $M_{ij} = -\infty$ si es pad. Asi el softmax asigna peso cero a esa columna y el pad deja de contaminar.</li>
   <li>$\text{softmax}$ se aplica fila por fila y produce $A \in \mathbb{R}^{n \times n}$ donde $A_{ij}$ suma 1 sobre $j$.</li>
   <li>$A V \in \mathbb{R}^{n \times d_v}$ es la nueva representacion contextualizada: para cada posicion $i$, una mezcla ponderada de los values de todos los tokens.</li>
 </ul>
@@ -153,7 +153,7 @@ $$h_i = \text{Attention}(X W_i^{Q}, X W_i^{K}, X W_i^{V})$$
 <p>$W^{O} \in \mathbb{R}^{h \cdot d_v \times d_{\text{model}}}$ mezcla las cabezas. Despues vienen una conexion residual, LayerNorm, un feed-forward position-wise ($\text{FFN}(x) = W_2 \cdot \text{GELU}(W_1 x + b_1) + b_2$), otra residual y otra LayerNorm. Eso es un bloque encoder. BERT apila 12.</p>
 <p>El positional encoding en BERT no es el sinusoidal del paper original; es un embedding aprendido (<code>position_embeddings</code>, una matriz de $512 \times 768$). El input embedding final es:</p>
 $$\text{Emb}(x) = E_{\text{token}}(x) + E_{\text{segment}}(s) + E_{\text{position}}(p)$$
-<p>Sin $E_{\text{position}}$, el modelo seria invariante a permutaciones: "perro muerde hombre" y "hombre muerde perro" darian el mismo <code>last_hidden_state</code>. Con el, el orden importa.</p>
+<p>Sin $E_{\text{position}}$, el modelo seria invariante a permutaciones: "perro muerde hombre" y "hombre muerde perro" darian los mismos vectores por token (solo permutados). Con el, el orden importa.</p>
 <p>Listo. Esa es la matematica completa de un bloque encoder.</p>
 <h2>2. Como BertModel resuelve esto por vos</h2>
 <p><code>transformers.BertModel</code> es la implementacion PyTorch directa del encoder BERT. Su forward pass ejecuta:</p>
@@ -169,7 +169,7 @@ $$\text{Emb}(x) = E_{\text{token}}(x) + E_{\text{segment}}(s) + E_{\text{positio
 <tr>
   <td>Embeddings</td>
   <td><code>(batch, seq_len, 768)</code></td>
-  <td>Suma token + segment + position embeddings</td>
+  <td>Suma token + segment + position embeddings (luego LayerNorm y dropout)</td>
 </tr>
 <tr>
   <td>Encoder x 12</td>
@@ -177,14 +177,14 @@ $$\text{Emb}(x) = E_{\text{token}}(x) + E_{\text{segment}}(s) + E_{\text{positio
   <td>12 bloques encoder: multi-head self-attention, FFN</td>
 </tr>
 <tr>
-  <td>LayerNorm final</td>
+  <td>LayerNorm (dentro de cada bloque)</td>
   <td><code>(batch, seq_len, 768)</code></td>
-  <td>Normaliza la salida del ultimo bloque</td>
+  <td>Cada bloque post-LN ya termina con LayerNorm; BERT no agrega una LayerNorm final aparte</td>
 </tr>
 <tr>
   <td>Pooler (opcional)</td>
   <td><code>(batch, 768)</code></td>
-  <td><code>tanh(W \cdot [\text{CLS}] + b)</code>, entrenado con NSP</td>
+  <td><code>tanh(W · h_CLS + b)</code>, entrenado con NSP</td>
 </tr>
 </tbody>
 </table>
@@ -193,7 +193,7 @@ $$\text{Emb}(x) = E_{\text{token}}(x) + E_{\text{segment}}(s) + E_{\text{positio
   <li><code>last_hidden_state</code>: representacion contextualizada por token. Es lo que casi siempre queres.</li>
   <li><code>pooler_output</code>: proyeccion del <code>[CLS]</code> despues de <code>tanh</code>. Util cuando la cabeza se construye sobre NSP, pero rara vez optimo si tienes una capa densa propia.</li>
   <li><code>hidden_states</code> (opcional, con <code>output_hidden_states=True</code>): las 13 capas (12 bloques + embeddings). Coste de memoria significativo. Sirve para layer-wise probing.</li>
-  <li><code>attentions</code> (opcional, con <code>output_attentions=True</code>): pesos de atencion por capa, shape <code>(batch, num_heads, seq_len, seq_len)</code>. Un solo documento en <code>bert-base</code> con seq_len=512 pesa $\approx 50\,\text{MB}$. No lo guardes si no lo necesitas.</li>
+  <li><code>attentions</code> (opcional, con <code>output_attentions=True</code>): pesos de atencion por capa, shape <code>(batch, num_heads, seq_len, seq_len)</code>. Un solo documento en <code>bert-base</code> con seq_len=512 pesa $\approx 150\,\text{MB}$ en fp32 ($12 \times 12 \times 512^2 \times 4$ bytes; la mitad en fp16). No lo guardes si no lo necesitas.</li>
 </ul>
 <p>Lo que <code>BertModel</code> NO hace: no aplica softmax ni cabeza de clasificacion (eso es <code>BertForSequenceClassification</code>), no decodifica a texto (<code>BertLMHeadModel</code>), no calcula loss de MLM (<code>BertForMaskedLM</code>). Es el tronco; tu pipeline le agrega las cabezas externas que necesite.</p>
 <h2>3. BertModel: Uso Directo y Casos de Control Fino</h2>
@@ -203,7 +203,7 @@ $$\text{Emb}(x) = E_{\text{token}}(x) + E_{\text{segment}}(s) + E_{\text{positio
 <p><strong>C. Pipeline multimodal.</strong> Embeddings BERT se concatenan o proyectan con embeddings de imagen (CLIP), audio (Wav2Vec2), o features tabulares. Común en retrieval multimodal y rerankers.</p>
 <p>Parametros clave del forward:</p>
 <ul>
-  <li><code>attention_mask</code>: tensor de <code>0</code>/<code>1</code> de shape <code>(batch, seq_len)</code>. Los <code>0</code>s desactivan ese token en el softmax. Si pones todos <code>1</code>s cuando hay padding, el modelo atiende al pad como informacion real y tu embedding se corrompe. <strong>Es el parametro que mas se equivoca la gente y la fuente del 40% de los bugs de BERT-en-produccion.</strong></li>
+  <li><code>attention_mask</code>: tensor de <code>0</code>/<code>1</code> de shape <code>(batch, seq_len)</code>. Los <code>0</code>s desactivan ese token en el softmax. Si pones todos <code>1</code>s cuando hay padding, el modelo atiende al pad como informacion real y tu embedding se corrompe. <strong>Es de los parametros que mas se equivoca la gente y una fuente muy comun de bugs de BERT-en-produccion.</strong></li>
   <li><code>token_type_ids</code>: tensor de <code>0</code>/<code>1</code> que distingue segmento A de B (necesario en pares de oraciones).</li>
   <li><code>output_hidden_states=True</code> / <code>output_attentions=True</code>: retornan capas intermedias o pesos. Coste de memoria alto.</li>
 </ul>
@@ -310,7 +310,7 @@ class BertEmbeddingEngine:
 <ul>
   <li><code>torch.float16</code> solo en GPU. En CPU fp16 rompe o degrada fuerte; usa fp32.</li>
   <li><code>eval()</code> desactiva dropout. Combinado con <code>@torch.inference_mode()</code> y <code>requires_grad_(False)</code>, garantiza inferencia deterministica.</li>
-  <li>El mean-pool multiplica por <code>attention_mask</code> antes de promediar. Sin eso, los vectores PAD jalan la media hacia el origen y la similitud coseno se distorsiona.</li>
+  <li>El mean-pool multiplica por <code>attention_mask</code> antes de promediar. Sin eso, los vectores PAD entran al promedio y la similitud coseno se distorsiona.</li>
   <li>L2-normalize hace que coseno $=$ producto punto, lo que permite busqueda por matmul denso.</li>
 </ul>
 <h3>4.3 Indice y busqueda</h3>
@@ -355,7 +355,7 @@ class FlatIndex:
 
     def __len__(self) -&gt; int:
         return len(self._chunks)</code></pre>
-<p><code>argpartition</code> + sort parcial: para <code>top_k << n</code> cuesta $O(n)$ en vez de $O(n \log n)$ del sort completo. En 500K vectores con <code>top_k=10</code> corre en ~30ms en CPU.</p>
+<p><code>argpartition</code> + sort parcial: para <code>top_k &lt;&lt; n</code> cuesta $O(n)$ en vez de $O(n \log n)$ del sort completo. En 500K vectores el costo lo domina el matmul (lee ~1.5 GB de RAM por consulta): espera decenas de ms en CPU, no microsegundos; mide en tu maquina.</p>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <h3>5.1 Triaje de tickets de soporte</h3>
 <pre><code class="language-python">from semantic_engine.engine import BertEmbeddingEngine
@@ -387,7 +387,7 @@ for q, qv in zip(queries, q_vecs):
     print(f"\nQUERY: {q}")
     for h in hits:
         print(f"  -&gt; ({h.score:.3f}) [{h.doc_id}] {h.text}")</code></pre>
-<p>Verificacion esperada con <code>bert-base-uncased</code> mean-pooled: "mi internet no funciona, luces rojas en el modem" deberia hacer top-1 hacia <code>DOC-101</code> con score en $[0.70, 0.85]$, y el segundo hit con un gap de al menos $0.10$ por debajo. Si los dos primeros hits tienen score casi identico, hay duplicacion semantica en <code>docs</code> o el motor no esta normalizando bien.</p>
+<p>Ojo con lo que puedes esperar: <code>bert-base-uncased</code> es un modelo en ingles y BERT crudo (sin fine-tuning de similitud) da cosenos altos y comprimidos (tipicamente 0.6-0.9 para casi cualquier par), asi que el ranking en espanol sera poco confiable. Para este caso usa un modelo multilingue o uno entrenado para similitud (sentence-transformers). Si los dos primeros hits tienen score casi identico, no asumas un bug del motor: es la anisotropia de BERT crudo.</p>
 <h3>5.2 Reranker sobre candidatos de BM25</h3>
 <pre><code class="language-python">import numpy as np
 from semantic_engine.engine import BertEmbeddingEngine
@@ -406,10 +406,10 @@ print(rerank("como configurar vpn en mac",
              ["VPN setup on Mac", "Reset Windows password",
               "Configure VPN on macOS Sonoma", "Cancel subscription"],
              top_k=3))</code></pre>
-<p>Combinado con BM25 o Elasticsearch, este reranker sube $\text{NDCG@10}$ entre $10\%$ y $15\%$ sobre busqueda lexical pura. Costo: un forward pass sobre top-100 ($&lt;50\,\text{ms}$ en GPU). La mejora es brutal por la fraccion de latencia que agrega.</p>
+<p>Combinado con BM25 o Elasticsearch, un reranker de embeddings (idealmente de un modelo entrenado para similitud, no BERT crudo) suele subir $\text{NDCG@10}$ sobre busqueda lexical pura; la magnitud depende del dataset, asi que mide en el tuyo. Costo: un forward pass sobre top-100 (del orden de decenas de ms en GPU).</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: pooler_output da resultados peores que el CLS crudo</h3>
-<p>Sintoma: fine-tuneas una cabeza sobre <code>pooler_output</code> y el F1 se queda 4-6 puntos abajo del baseline reportado. Causa: <code>pooler_output = \tanh(W \cdot [\text{CLS}] + b)</code>, donde $W$ se entreno para NSP, no para tu tarea. La salida raw <code>last_hidden_state[:, 0, :]</code> no se proyecta, es la informacion pura del encoder.</p>
+<p>Sintoma: fine-tuneas una cabeza sobre <code>pooler_output</code> y el F1 puede quedarse varios puntos abajo del baseline reportado. Causa: <code>pooler_output = tanh(W · h_CLS + b)</code>, donde $W$ se entreno para NSP, no para tu tarea. La salida raw <code>last_hidden_state[:, 0, :]</code> no se proyecta, es la informacion pura del encoder.</p>
 <p>Reproduccion:</p>
 <pre><code class="language-python">import torch
 from transformers import BertModel, AutoTokenizer
@@ -421,7 +421,7 @@ with torch.inference_mode():
     out = m(**inputs)
 print(torch.allclose(out.pooler_output, out.last_hidden_state[:, 0, :]))
 # salida esperada: False</code></pre>
-<p>Solucion: usar <code>last_hidden_state[:, 0, :]</code> o mean-pool sobre tokens no-pad. Deteccion adicional: si tu loss baja rapido en train pero la metrica eval no sube, casi siempre es esto o learning rate mal calibrado.</p>
+<p>Solucion: usar <code>last_hidden_state[:, 0, :]</code> o mean-pool sobre tokens no-pad. Deteccion adicional: si tu loss baja rapido en train pero la metrica eval no sube, puede ser esto, overfitting o un learning rate mal calibrado.</p>
 <h3>Problema 2: los embeddings de padding contaminan la media</h3>
 <p>Sintoma: textos largos tienen score bajo contra textos cortos aunque semanticamente sean identicos.</p>
 <pre><code class="language-python">import numpy as np
@@ -433,10 +433,10 @@ v = engine.encode(texts)
 print(f"coseno = {float(np.dot(v[0], v[1])):.3f}")
 # Esperado sin bug: &gt; 0.30
 # Si da &lt; 0.10: padding esta contaminando</code></pre>
-<p>Causa: si promedias <code>last_hidden_state.sum(dim=1) / seq_len</code> ignorando el mask, los PAD jalan la media hacia el origen. Deteccion numerica: normas L2 menores a $0.9$ delatan contaminacion. Solucion: multiplicar <code>hidden</code> por <code>attention_mask.unsqueeze(-1)</code> antes del mean (lo hicimos en <code>engine.py</code>). Si ya lo tienes y el bug persiste, revisa el tokenizer — algunos devuelven <code>attention_mask</code> invertido en <code>padding="max_length"</code>.</p>
+<p>Causa: si promedias <code>last_hidden_state.sum(dim=1) / seq_len</code> ignorando el mask, los PAD entran al promedio y diluyen la senal real. Deteccion numerica: el embedding de un texto solo y el del mismo texto en un batch con padding extra deben tener coseno $\approx 1.0$; si baja, hay contaminacion. Solucion: multiplicar <code>hidden</code> por <code>attention_mask.unsqueeze(-1)</code> antes del mean (lo hicimos en <code>engine.py</code>). Si ya lo tienes y el bug persiste, revisa que el <code>attention_mask</code> del tokenizer llegue de verdad al modelo en cada llamada.</p>
 <h3>Problema 3: OOM en GPU con batch grande</h3>
-<p>Sintoma: <code>RuntimeError: CUDA out of memory</code> en inferencia. <code>bert-base</code> fp16 con <code>max_length=512</code> y <code>batch_size=32</code> consume $\approx 5\,\text{GB}$ solo en activations.</p>
-<p>Tabla empirica en A10G (24GB) con <code>bert-base-uncased</code> fp16:</p>
+<p>Sintoma: <code>RuntimeError: CUDA out of memory</code> en inferencia. <code>bert-base</code> fp16 con <code>max_length=512</code> y <code>batch_size=32</code> puede consumir varios GB: en inferencia las activaciones son transitorias, pero con <code>output_attentions=True</code> solo los pesos de atencion pesan $\approx 2.4\,\text{GB}$ ($12 \times 32 \times 12 \times 512^2 \times 2$ bytes).</p>
+<p>Tabla ilustrativa (orden de magnitud esperado, no medido aqui; mide en tu hardware) para <code>bert-base-uncased</code> fp16 en una GPU de clase A10G:</p>
 <table>
 <thead>
 <tr>
@@ -468,22 +468,22 @@ print(f"coseno = {float(np.dot(v[0], v[1])):.3f}")
 <tr>
   <td>512</td>
   <td>32</td>
-  <td>OOM tipico</td>
+  <td>depende de la GPU (riesgo de OOM en GPUs chicas)</td>
   <td>—</td>
 </tr>
 </tbody>
 </table>
 <p>Regla: para servicio online con SLO estricto, <code>batch_size=1, max_length=128</code>. Para throughput, <code>batch_size=32, max_length=256</code>.</p>
 <h2>7. Optimizaciones de Produccion</h2>
-<p><strong>A. ONNX Runtime + cuantizacion dinamica.</strong> Exportas con <code>torch.onnx.export(model, dummy, "bert.onnx", opset_version=14, input_names=..., output_names=...)</code> y cuantizas con <code>quantize_dynamic</code> de <code>onnxruntime.quantization</code>. Latencia cae 2-3x en CPU; drop de accuracy $&lt;0.5\%$ en NDCG. Trade-off: pierdes compatibilidad con <code>transformers</code> y tienes que mantener el grafo ONNX versionado aparte. Si tu equipo no tiene benchmark continuo, no lo hagas — sin benchmark, no sabes cuanto perdiste.</p>
-<p><strong>B. Mean-pool con <code>attention_mask</code> + L2 normalize.</strong> Ya lo hicimos. Mejora retrieval entre $3\%$ y $8\%$ sobre CLS-pool sin normalizar. Costo: una multiplicacion y un reshape por batch. Sin trade-off conocido — siempre hacerlo.</p>
+<p><strong>A. ONNX Runtime + cuantizacion dinamica.</strong> Exportas con <code>torch.onnx.export(model, dummy, "bert.onnx", opset_version=14, input_names=..., output_names=...)</code> y cuantizas con <code>quantize_dynamic</code> de <code>onnxruntime.quantization</code>. Suele bajar la latencia en CPU (cuanto, depende de tu hardware y modelo) a costa de un pequeno drop de accuracy que debes medir. Trade-off: pierdes compatibilidad con <code>transformers</code> y tienes que mantener el grafo ONNX versionado aparte. Si tu equipo no tiene benchmark continuo, no lo hagas — sin benchmark, no sabes cuanto perdiste.</p>
+<p><strong>B. Mean-pool con <code>attention_mask</code> + L2 normalize.</strong> Ya lo hicimos. Suele mejorar retrieval frente a CLS-pool sin normalizar (mide la diferencia en tu corpus). Costo: una multiplicacion y un reshape por batch. Sin trade-off conocido — siempre hacerlo.</p>
 <p><strong>C. Truncacion adaptativa por tipo de doc.</strong> Para tickets cortos, <code>max_length=64</code> basta y reduce 4x la memoria. Para documentos legales, <code>max_length=512</code>. Esto deberia venir de un <code>Config</code> (env var), no estar hardcoded.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Resumen ejecutivo:</p>
 <ul>
   <li><strong>Self-attention</strong> es $\text{softmax}\!\left(Q K^{\top} / \sqrt{d_k}\right) V$. Sin esa internalizacion, cada bug de "embedding raro" te cuesta horas.</li>
   <li><strong><code>BertModel</code></strong> devuelve <code>last_hidden_state</code> (lo que siempre queres) y <code>pooler_output</code> (casi nunca optimo).</li>
-  <li><strong>Mean-pool masked + L2-normalize</strong> es la combinacion correcta para retrieval semantico en el $90\%$ de los casos.</li>
+  <li><strong>Mean-pool masked + L2-normalize</strong> es la combinacion correcta para retrieval semantico en la mayoria de los casos.</li>
   <li><strong><code>attention_mask</code></strong> separa un pipeline que devuelve informacion de uno que devuelve ruido. Multiplica siempre por el mask antes de pooling.</li>
   <li><strong><code>eval()</code> + <code>inference_mode</code> + fp16 en GPU + max_length adaptativo</strong> es lo que te separa de un script de notebook.</li>
 </ul>
@@ -498,7 +498,7 @@ print(f"coseno = {float(np.dot(v[0], v[1])):.3f}")
   <li>$\square$ Benchmark offline por version de modelo (sin esto no podes rolling back).</li>
   <li>$\square$ Pooling, modelo y tokenizer versionados juntos.</li>
 </ol>
-<p>Hoy no hay fiesta, parce: te llevas el motor, la matematica y el mapa de fallas. El resto es disciplina operativa y un SLA de respuesta para cuando (no si) se rompa algo. Pila con el <code>attention_mask</code> y con el <code>eval()</code> — esos dos se cobran la mitad de los tickets de BERT-en-produccion. 🔧</p>
+<p>Hoy no hay fiesta, parce: te llevas el motor, la matematica y el mapa de fallas. El resto es disciplina operativa y un SLA de respuesta para cuando (no si) se rompa algo. Pila con el <code>attention_mask</code> y con el <code>eval()</code> — esos dos se cobran buena parte de los tickets de BERT-en-produccion. 🔧</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-136365-paper-attention-is-all/">Anterior</a>

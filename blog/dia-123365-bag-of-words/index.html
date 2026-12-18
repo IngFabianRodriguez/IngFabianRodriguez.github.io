@@ -123,7 +123,7 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: Cuando tu modelo "entiende" sin leer</h2>
-<p>Te voy a contar una verdad que nadie quiere admitir: en 2026, con transformers en cada esquina y modelos de embeddings haciendo magia semantica, <strong>el puto Bag of Words sigue siendo el caballito de batalla en produccion</strong>. No porque sea elegante, sino porque es predecible, debuggeable y barato. Mira, en mas de una decada rompiendome la cabeza con NLP en produccion, he visto equipos perder semanas peleando con BERT embeddings de 768 dimensiones para terminar regresando a una representacion densa de 5,000 features. ¿Por que? Porque cuando un stakeholder te pregunta "¿por que el clasificador rechazo esta solicitud?", con un embedding de BERT no tienes respuesta. Con un vector de conteos y un <code>coef_</code> de una regresion logistica, le dices "porque la palabra X aparecio Y veces y el modelo le dio peso Z". Punto. Auditor. Listo.</p>
+<p>Te voy a contar una verdad que nadie quiere admitir: en 2026, con transformers en cada esquina y modelos de embeddings haciendo magia semantica, <strong>el puto Bag of Words sigue siendo el caballito de batalla en produccion</strong>. No porque sea elegante, sino porque es predecible, debuggeable y barato. Mira, en mas de una decada rompiendome la cabeza con NLP en produccion, he visto equipos perder semanas peleando con BERT embeddings de 768 dimensiones para terminar regresando a una representacion dispersa de 5,000 features. ¿Por que? Porque cuando un stakeholder te pregunta "¿por que el clasificador rechazo esta solicitud?", con un embedding de BERT no tienes respuesta. Con un vector de conteos y un <code>coef_</code> de una regresion logistica, le dices "porque la palabra X aparecio Y veces y el modelo le dio peso Z". Punto. Auditor. Listo.</p>
 <p>El dolor real no es entender que es Bag of Words: eso lo explicas en 5 minutos. El dolor real es <strong>implementarlo mal</strong> y descubrirlo cuando el sistema se cae a las 3am porque tu vocabulario exploto de 50K a 5M de tokens y la sparse matrix se trago toda la RAM del cluster. O peor: implementar un BoW "rapido y ya" sin entender la diferencia entre <code>CountVectorizer</code>, <code>TfidfVectorizer</code> y <code>HashingVectorizer</code>, y terminar con un sistema que no escala, no se puede versionar y no se puede auditar.</p>
 <p>Este articulo es para que no te pase. Vamos a fondo en la matematica, en el motor de sklearn, y en las trampas de produccion que nadie documenta hasta que las sufres.</p>
 <hr>
@@ -176,7 +176,7 @@ $$\text{sim}(d_a, d_b) = \frac{\mathbf{v}_{d_a} \cdot \mathbf{v}_{d_b}}{\|\mathb
     v
 [5] Conteo y emision         -&gt; transform(): produce CSR matrix shape (n_docs, |V|)</code></pre>
 <p>En la etapa 4, <code>fit()</code> corre <strong>una sola pasada</strong> sobre el corpus para acumular <code>document frequency</code> (cuantos documentos contienen cada token), luego ordena los tokens lexicograficamente y construye el array <code>vocabulary_</code> que mapea token → columna en la matriz dispersa.</p>
-<p>En la etapa 5, <code>transform()</code> corre sobre cada documento, lo tokeniza, y para cada token que esta en el vocabulario emite un <code>+1</code> en la columna correspondiente usando la estructura COO (coordenadas + valores) que al final se convierte a CSR (Compressed Sparse Row) para acceso eficiente por fila. En CSR cada fila se representa con tres arrays paralelos: <code>indptr</code> (offsets), <code>indices</code> (columnas) y <code>data</code> (valores), y eso explica por que <code>X.nnz</code> (numero de valores no-cero) es la metrica de memoria real que tenes que mirar.</p>
+<p>En la etapa 5, <code>transform()</code> corre sobre cada documento, lo tokeniza, y para cada token que esta en el vocabulario emite un <code>+1</code> en la columna correspondiente, acumulando indices de columna, valores y offsets por fila que se ensamblan en una matriz CSR (Compressed Sparse Row) para acceso eficiente por fila. En CSR cada fila se representa con tres arrays paralelos: <code>indptr</code> (offsets), <code>indices</code> (columnas) y <code>data</code> (valores), y eso explica por que <code>X.nnz</code> (numero de valores no-cero) es la metrica de memoria real que tenes que mirar.</p>
 <p>Lo importante: <strong><code>fit()</code> y <code>transform()</code> son separados a proposito</strong>. Esto te permite entrenar el vocabulario en un dataset, guardarlo, y luego aplicarlo a datos nuevos sin reentrenar. Si haces <code>fit_transform()</code> en produccion cada vez que llega un documento nuevo, <strong>te explota la memoria y rompes el contrato de inferencia</strong>: el modelo downstream espera un numero fijo de columnas y vos le entregas uno distinto en cada llamada. No hay fiesta.</p>
 <hr>
 <h2>3. <code>CountVectorizer</code>: Uso Directo y Casos de Control Fino</h2>
@@ -193,8 +193,8 @@ corpus = [
 vectorizer = CountVectorizer()
 X = vectorizer.fit_transform(corpus)
 
-print(f"Vocab size: {len(vectorizer.vocabulary_)}")  # ~18 tokens
-print(f"Densidad: {X.nnz / (X.shape[0] * X.shape[1]):.2%}")  # ~28%
+print(f"Vocab size: {len(vectorizer.vocabulary_)}")  # 18 tokens
+print(f"Densidad: {X.nnz / (X.shape[0] * X.shape[1]):.2%}")  # ~37% (20 de 54 celdas)
 print(f"Shape: {X.shape}, dtype: {X.dtype}")  # (3, 18), int64</code></pre>
 <p>Para control fino en produccion, los parametros criticos son:</p>
 <pre><code class="language-python">import numpy as np
@@ -202,13 +202,13 @@ print(f"Shape: {X.shape}, dtype: {X.dtype}")  # (3, 18), int64</code></pre>
 vectorizer = CountVectorizer(
     lowercase=True,           # default, mantenelo siempre
     token_pattern=r"(?u)\b\w\w+\b",  # default, minimo 2 caracteres alfanumericos
-    stop_words=None,          # lista custom en sklearn &gt;=1.0 (builtin 'spanish' deprecado)
+    stop_words=None,          # sklearn solo trae la lista builtin 'english'; para espanol pasa tu propia lista
     ngram_range=(1, 1),       # (1,2) para unigrams + bigrams
     min_df=2,                 # ignora tokens en menos de 2 docs
     max_df=0.95,              # ignora tokens en mas del 95% de los docs
     max_features=50_000,      # tope duro de vocabulario, corta por frecuencia
     binary=False,             # True =&gt; presencia/ausencia en vez de conteo
-    dtype=np.int32,           # ahorra 50% RAM vs int64 en corpus grandes
+    dtype=np.int32,           # el array de valores ocupa la mitad que con int64 (default)
 )</code></pre>
 <p><strong>Detalle matematico que casi nadie sabe</strong>: <code>min_df</code> se puede pasar como float (<code>0.01</code> significa "tokens que aparecen en menos del 1% de los docs") y opera sobre <code>document frequency</code> (numero de documentos donde aparece el token), <strong>no</strong> sobre <code>term frequency</code> (numero total de ocurrencias). Esto es crucial porque un token que aparece 1000 veces en un solo documento es muy distinto a uno que aparece 1 vez en 1000 documentos: el primero es señal de un topico especifico, el segundo es ruido distribuido.</p>
 <hr>
@@ -372,7 +372,7 @@ def top_tokens(X: csr_matrix, feature_names: list[str], k: int = 20) -&gt; list[
 
 def document_length_stats(X: csr_matrix) -&gt; dict[str, float]:
     """Estadisticas de longitud de documentos en numero de tokens."""
-    lengths = np.diff(X.indptr)
+    lengths = np.asarray(X.sum(axis=1)).ravel()
     if lengths.size == 0:
         return {"min": 0, "max": 0, "mean": 0.0, "p95": 0, "p99": 0}
     return {
@@ -407,7 +407,7 @@ tickets = [
     "Actualizacion sprint planning viernes",
     "Promocion exclusiva solo hoy compre ya descuentos hasta 90%",
     "Por favor revisar el PR #2456 antes del code review",
-    "Credito preaprobado sin codeudor sollicite ya",
+    "Credito preaprobado sin codeudor solicite ya",
     "Resumen ejecutivo del trimestre adjunto en PDF",
 ]
 labels = [1, 0, 1, 0, 1, 0, 1, 0, 1, 0]  # 1=spam, 0=legitimo
@@ -427,7 +427,7 @@ y_pred = clf.predict(X_test_vec)
 print(classification_report(y_test, y_pred, target_names=["legitimo", "spam"]))
 
 joblib.dump({"vec": vec, "clf": clf}, "spam_baseline.joblib", compress=3)</code></pre>
-<p><strong>Verificacion numerica manual</strong>: con el vocabulario aprendido, los tokens <code>dinero</code>, <code>clic</code>, <code>reclamelo</code>, <code>promocion</code>, <code>credito</code> deberian tener los coeficientes positivos mas altos en <code>clf.coef_[0]</code>. Los tokens <code>reunion</code>, <code>pr</code>, <code>sprint</code> deberian tener coeficientes negativos. Esto lo podes auditar con <code>zip(vec.get_feature_names_out(), clf.coef_[0])</code> ordenado por valor absoluto.</p>
+<p><strong>Verificacion numerica manual</strong>: con el vocabulario aprendido, tokens como <code>dinero</code>, <code>clic</code>, <code>reclamelo</code>, <code>promocion</code> tienen coeficientes positivos en <code>clf.coef_[0]</code> (empujan a spam) y <code>sprint</code> tiene coeficiente negativo. Ojo: con 10 tickets el split deja fuera del vocabulario las palabras que cayeron en test (por ejemplo <code>credito</code>, <code>reunion</code> o <code>pr</code>), y el clasificador falla en el spam de test: es un ejemplo para auditar coeficientes, no para medir calidad. Esto lo podes auditar con <code>zip(vec.get_feature_names_out(), clf.coef_[0])</code> ordenado por valor absoluto.</p>
 <h3>Caso 2: Multi-label sobre descripciones de productos</h3>
 <pre><code class="language-python">import numpy as np
 from sklearn.feature_extraction.text import CountVectorizer
@@ -478,9 +478,9 @@ X = vec.fit_transform(docs)
 sim_matrix = cosine_similarity(X)
 print(np.round(sim_matrix, 3))
 # Verificacion esperada:
-# doc0 vs doc1: bajo (~0.0)        - "python/ml" vs "deep learning", sin overlap
-# doc0 vs doc2: ALTO (~0.408)      - comparten 'sklearn' y 'pipeline'
-# doc1 vs doc2: medio-bajo         - comparten 'learning' y 'best'
+# doc0 vs doc1: bajo (~0.183)     - comparten solo 'learning'
+# doc0 vs doc2: ALTO (~0.365)      - comparten 'sklearn' y 'pipeline'
+# doc1 vs doc2: cero               - sin tokens compartidos
 # doc0 vs doc3: cero               - sin tokens compartidos</code></pre>
 <hr>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
@@ -488,8 +488,10 @@ print(np.round(sim_matrix, 3))
 <p><strong>Causa</strong>: produccion llama <code>vec.transform(texto)</code> con un vectorizador recien instanciado, no con el cargado del artifact.</p>
 <pre><code class="language-python"># MAL: vectorizador vacio en produccion
 vec_prod = CountVectorizer()  # sin fit
-X_serving = vec_prod.transform(["nuevo ticket urgente"])  # shape (1, 1) o (1, 0)
-# clf.predict(X_serving) explota porque clf esperaba 5000 features
+# vec_prod.transform([...]) lanza NotFittedError: no hay vocabulario.
+# Peor aun si alguien "lo arregla" con fit_transform en serving:
+X_serving = vec_prod.fit_transform(["nuevo ticket urgente"])  # shape (1, 3)
+# clf.predict(X_serving) explota (dimension mismatch): clf esperaba 5000 features
 
 # BIEN: siempre cargar el artifact entrenado
 from pathlib import Path
@@ -507,7 +509,7 @@ corpus_malo = [
 vec = CountVectorizer()  # sin restricciones
 vec.fit(corpus_malo)
 print(len(vec.vocabulary_))
-# Verificacion: ~14 tokens unicos. Cada UUID se parte en 3-4 sub-tokens
+# Verificacion: 13 tokens unicos. Cada UUID se parte en 3 sub-tokens
 # (a1b2c3d4, e5f6, 7890, 12345678, 90ab, cdef) que ocupan columnas
 # del vocabulario sin aportar nada de signal.</code></pre>
 <p><strong>Soluciones</strong>:</p>
@@ -527,10 +529,10 @@ corpus = [
 ]
 vec = CountVectorizer(stop_words=None)  # no filtra stopwords
 X = vec.fit_transform(corpus)
-# 'de' aparece 3 veces, 'el' 3 veces -&gt; no discriminan nada
-# El clasificador downstream recibe features con varianza casi nula
-# y colapsa a predecir siempre la clase mayoritaria</code></pre>
-<p><strong>Solucion</strong>: filtra stopwords explicitamente pasando tu propia lista (<code>stop_words=SPANISH_STOPWORDS</code>) y considera migrar a <code>TfidfVectorizer</code> que pondera por rareza del termino, eliminando el efecto de palabras demasiado frecuentes.</p>
+# 'de' aparece 3 veces, 'el' 3 veces -&gt; estan en todos los docs, no discriminan nada
+# Ocupan columnas y diluyen la senal; con pocos datos el clasificador
+# puede terminar prediciendo casi siempre la clase mayoritaria</code></pre>
+<p><strong>Solucion</strong>: filtra stopwords explicitamente pasando tu propia lista (<code>stop_words=SPANISH_STOPWORDS</code>) y considera migrar a <code>TfidfVectorizer</code> que pondera por rareza del termino, reduciendo el efecto de palabras demasiado frecuentes.</p>
 <hr>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>Tecnica 1: Hashing trick con <code>HashingVectorizer</code> para vocabularios ilimitados</h3>
@@ -550,8 +552,8 @@ print(X_hash.shape)  # (n_docs, 262144) - constante, sin importar cuantos tokens
 <p><strong>Trade-off</strong>: no podes hacer <code>get_feature_names_out()</code> (las colisiones hash son irreversibles: dos tokens distintos pueden caer en la misma columna) y no podes inspeccionar tokens post-hoc. Lo que ganas es <strong>memoria constante</strong> y <strong>cero drift de vocabulario</strong>: dos llamadas con corpus distintos producen matrices de la misma shape, lo cual es ideal para serving online y para entrenar incrementalmente sin guardar estado.</p>
 <h3>Tecnica 2: TF-IDF como upgrade directo sobre el mismo motor</h3>
 <p><code>TfidfVectorizer</code> envuelve a <code>CountVectorizer</code> y le aplica una ponderacion estadistica:</p>
-$$\text{tfidf}(t, d) = \text{tf}(t, d) \cdot \text{idf}(t), \quad \text{idf}(t) = \log \frac{N}{1 + \text{df}(t)}$$
-<p>Donde $N$ es el numero de documentos y $\text{df}(t)$ es el document frequency del termino $t$. La intuicion: <strong>un termino que aparece en todos los documentos no discrimina nada</strong>, asi que se pondera a casi cero. Un termino raro en muchos documentos discrimina mucho.</p>
+$$\text{tfidf}(t, d) = \text{tf}(t, d) \cdot \text{idf}(t), \quad \text{idf}(t) = \ln \frac{1 + N}{1 + \text{df}(t)} + 1$$
+<p>Donde $N$ es el numero de documentos y $\text{df}(t)$ es el document frequency del termino $t$ (esta es la version con suavizado que usa sklearn por defecto, y despues normaliza cada fila con norma L2). La intuicion: <strong>un termino que aparece en todos los documentos no discrimina nada</strong>, asi que recibe el idf minimo (1). Un termino raro, presente en pocos documentos, discrimina mucho y recibe mas peso.</p>
 <pre><code class="language-python">from sklearn.feature_extraction.text import TfidfVectorizer
 
 tfidf_vec = TfidfVectorizer(
@@ -561,7 +563,7 @@ tfidf_vec = TfidfVectorizer(
     sublinear_tf=True,   # aplica 1 + log(tf), suaviza el efecto de docs muy largos
 )
 X_tfidf = tfidf_vec.fit_transform(corpus)</code></pre>
-<p>El parametro <code>sublinear_tf=True</code> reemplaza $\text{tf}(t, d)$ por $1 + \log(\text{tf}(t, d))$, mitigando el problema de que documentos 10 veces mas largos no dominen la similitud coseno solo por acumular mas tokens. Si tu corpus tiene documentos de longitud muy heterogenea (tweets vs. articulos), <code>sublinear_tf=True</code> es obligatorio.</p>
+<p>El parametro <code>sublinear_tf=True</code> reemplaza $\text{tf}(t, d)$ por $1 + \log(\text{tf}(t, d))$, mitigando el problema de que documentos 10 veces mas largos no dominen la similitud coseno solo por acumular mas tokens. Si tu corpus tiene documentos de longitud muy heterogenea (tweets vs. articulos), <code>sublinear_tf=True</code> es muy recomendable.</p>
 <hr>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Bag of Words no es sexy, pero es <strong>predecible, debuggeable y barato</strong>. Te dejo el mini-checklist que aplico en cualquier pipeline NLP de produccion:</p>

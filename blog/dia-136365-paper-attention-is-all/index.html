@@ -140,7 +140,7 @@ nav {
 <p>El paper dijo: con atención completa, path length es $O(1)$ (cada token mira a todos los demás directamente) y el costo es $O(n^2)$ en memoria, que para secuencias de cientos a pocos miles de tokens es manejable en GPUs modernas.</p>
 <h2>2. La idea central</h2>
 <p>Self-attention: cada token de la secuencia emite tres vectores — Query (¿qué estoy buscando?), Key (¿qué tengo para ofrecer?), Value (¿qué información entrego si me eligen?). La atención entre el token $i$ y el token $j$ se calcula como similitud entre $q_i$ y $k_j$, normalizada vía softmax sobre todas las keys.</p>
-<p>Tres componentes Q, K, V no son magie negra — son proyecciones lineales aprendidas. Lo interesante es que vienen del mismo input $x$: $q_i = W^Q x_i$, $k_j = W^K x_j$, $v_j = W^V x_j$. El modelo aprende a proyectar cada token a tres "espacios" distintos donde uno representa la pregunta, otro la oferta, otro el contenido.</p>
+<p>Tres componentes Q, K, V no son magia negra — son proyecciones lineales aprendidas. Lo interesante es que vienen del mismo input $x$: $q_i = W^Q x_i$, $k_j = W^K x_j$, $v_j = W^V x_j$. El modelo aprende a proyectar cada token a tres "espacios" distintos donde uno representa la pregunta, otro la oferta, otro el contenido.</p>
 <p>Multi-head attention corre varias atenciones en paralelo con proyecciones diferentes. Cada cabeza puede especializarse: una mira sintaxis, otra semántica, otra posición relativa. El paper original usa $h=8$ cabezas con $d_k = d_v = d_{\text{model}}/h = 64$.</p>
 <p>Para entender qué cambia con respecto a RNN: en una LSTM, la "memoria" de los tokens anteriores vive en el hidden state, comprimido y mezclado. En Transformer, la memoria es la secuencia completa de Values, accesible directamente desde cualquier posición. El costo es memoria cuadrática — guardas todos los V para todos los tokens — pero GPUs modernas lo bancan hasta secuencias de 8K-32K con FlashAttention.</p>
 <h2>3. La matemática del paper</h2>
@@ -151,7 +151,7 @@ $$\text{Attention}(Q, K, V) = \text{softmax}\!\left(\frac{Q K^{\top}}{\sqrt{d_k}
   <li>$Q \in \mathbb{R}^{n \times d_k}$: matriz de queries, una fila por token de la secuencia destino.</li>
   <li>$K \in \mathbb{R}^{m \times d_k}$: matriz de keys, una fila por token de la secuencia fuente (en self-attention $n = m$).</li>
   <li>$V \in \mathbb{R}^{m \times d_v}$: matriz de values, una fila por token fuente con la información a entregar.</li>
-  <li>$Q K^{\top} \in \mathbb{R}^{n \times m}$: producto punto entre cada query y cada key. Entrada $(i,j)$ es la similitud coseno-ponderada entre el token $i$ buscando y el token $j$ ofreciendo.</li>
+  <li>$Q K^{\top} \in \mathbb{R}^{n \times m}$: producto punto entre cada query y cada key. Entrada $(i,j)$ es la similitud (producto punto sin normalizar, no coseno) entre el token $i$ buscando y el token $j$ ofreciendo.</li>
   <li>$\sqrt{d_k}$: factor de escala crítico. Si $q_i$ y $k_j$ tienen varianza unitaria y son independientes, $q_i \cdot k_j$ tiene varianza $d_k$. Sin dividir, el softmax satura: casi toda la masa va al token con mayor producto punto, gradiente colapsa a cero en el resto.</li>
   <li>$\text{softmax}$: normaliza por fila para obtener distribución de probabilidad sobre keys para cada query.</li>
   <li>Multiplicación final por $V$: entrega cada value pesado por cuánto se atendió a su key.</li>
@@ -171,12 +171,12 @@ $$\text{LayerNorm}(x) = \gamma \odot \frac{x - \mu}{\sqrt{\sigma^2 + \epsilon}} 
 <p>Normaliza por features dentro de cada token, no por batch como BatchNorm. $\gamma, \beta \in \mathbb{R}^d$ son aprendidos. Crítico para Transformer: funciona con batch size 1, secuencias de longitud variable, sin dependencia estadística entre ejemplos del batch.</p>
 <h3>3.5 Position-wise Feed-Forward</h3>
 $$\text{FFN}(x) = \max(0, x W_1 + b_1) W_2 + b_2$$
-<p>Red de dos capas aplicada idénticamente a cada posición. $W_1 \in \mathbb{R}^{d_{\text{model}} \times d_{ff}}$ con $d_{ff} = 4 d_{\text{model}}$. La no-linealidad es ReLU en el paper original. Es donde vive la "mezcla" no-lineal entre tokens; atención es lineal en los values.</p>
+<p>Red de dos capas aplicada idénticamente a cada posición. $W_1 \in \mathbb{R}^{d_{\text{model}} \times d_{ff}}$ con $d_{ff} = 4 d_{\text{model}}$. La no-linealidad es ReLU en el paper original. Es donde vive la no-linealidad de cada token por separado (no mezcla información entre posiciones; eso lo hace la atención, que es lineal en los values).</p>
 <h3>3.6 Loss con label smoothing</h3>
 <p>Cross-entropy estándar con etiquetas suavizadas:</p>
 $$q'(k \mid x) = (1 - \epsilon_{ls})\, \mathbb{1}[k = y] + \frac{\epsilon_{ls}}{K}$$
 $$\mathcal{L} = -\sum_{k=1}^{K} q'(k \mid x)\, \log p(k \mid x)$$
-<p>Con $\epsilon_{ls} = 0.1$. El paper reporta que esto mejora perplexity Y BLEU simultáneamente — contraintuitivo porque la entropía objetivo es mayor, pero regulariza contra predicciones overconfident y mejora calibración.</p>
+<p>Con $\epsilon_{ls} = 0.1$. El paper reporta que esto empeora la perplexity (el modelo aprende a estar menos seguro) pero mejora accuracy y BLEU — regulariza contra predicciones overconfident.</p>
 <h2>4. Implementación production-ready del paper</h2>
 <h3>4.1 Tipos y protocolos</h3>
 <pre><code class="language-python">from __future__ import annotations
@@ -376,7 +376,7 @@ class TransformerEncoder(nn.Module):
         self._init_weights()
 
     def _init_weights(self) -&gt; None:
-        # Paper original: pesos con N(0, 0.02)
+        # Convención GPT/BERT: pesos con N(0, 0.02) (el paper no fija este valor)
         for p in self.parameters():
             if p.dim() &gt; 1:
                 nn.init.normal_(p, mean=0.0, std=0.02)
@@ -448,7 +448,7 @@ diag = verify_attention(weights[0])
 print(f"Max row sum deviation: {diag.max_row_sum_deviation:.2e}")
 print(f"Mean entropy: {diag.mean_entropy_nats:.4f} nats")
 # Salida esperada:
-# Max row sum deviation: 0.00e+00
+# Max row sum deviation: ~1e-7 (error de float32, no exactamente 0)
 # Mean entropy: ~2.30 nats (cercano a log(10), distribución casi uniforme al inicio)</code></pre>
 <h3>5.2 Self-attention sobre serie temporal (forecasting)</h3>
 <pre><code class="language-python">class ContinuousTransformer(TransformerEncoder):
@@ -484,7 +484,7 @@ with torch.no_grad():
 
 att_last_layer = weights_ts[-1][0].mean(dim=0)  # promedio sobre cabezas
 # att_last_layer[i, j] = atención promedio del timestep i al timestep j
-# Para senoidal, debería mostrar patrón条纹: cada query atiende a su pico más cercano</code></pre>
+# Para senoidal, podría mostrar un patrón de franjas tras entrenar: cada query atiende a su pico más cercano (con pesos aleatorios sin entrenar, la atención sale casi uniforme)</code></pre>
 <h3>5.3 Máscara causal para decoder autoregresivo</h3>
 <pre><code class="language-python">def causal_mask(n: int, device: torch.device) -&gt; Tensor:
     """Triangular inferior True donde se permite atención."""
@@ -506,10 +506,10 @@ def combined_mask(n: int, pad_positions: Tensor) -&gt; Tensor:
 <ul>
   <li><strong>Complejidad cuadrática $O(n^2)$</strong> en memoria y cómputo. Para secuencias de 100K tokens esto es prohibitivo sin FlashAttention o variantes sparse/linear (Linformer, Performer, Longformer).</li>
   <li><strong>Sin recursión inherente.</strong> La dependencia posicional se delega 100% al encoding sinusoidal + múltiples capas. En secuencias >2048 tokens la señal posicional se diluye.</li>
-  <li><strong>Entrenamiento costoso en 2017.</strong> El modelo base requirió 8 P100 GPUs durante 3.5 días para WMT 2014 En-De. Hoy es trivial, en su momento era prohibitivo para la mayoría.</li>
-  <li><strong>Sin pretraining大规模.</strong> El paper entrena desde cero en tarea supervisada. La revolución real vino después: BERT (pretraining + fine-tuning), GPT-2/3 (pretraining generativo a escala).</li>
+  <li><strong>Entrenamiento costoso en 2017.</strong> El modelo base requirió 8 P100 GPUs durante unas 12 horas (100K pasos) y el modelo big 3.5 días para WMT 2014 En-De. Hoy es trivial, en su momento era prohibitivo para la mayoría.</li>
+  <li><strong>Sin pretraining a gran escala.</strong> El paper entrena desde cero en tarea supervisada. La revolución real vino después: BERT (pretraining + fine-tuning), GPT-2/3 (pretraining generativo a escala).</li>
   <li><strong>Label smoothing como hiperparámetro único.</strong> $\epsilon_{ls}=0.1$ se reporta sin ablation profunda. Estudios posteriores muestran que depende del dominio.</li>
-  <li><strong>Sin modelado jerárquico.</strong> A diferencia de CNN (localidad) o RNN (orden secuencial), Transformer aprende TODA la estructura desde datos. Necesita más datos para converger en tareas donde la estructura es connue.</li>
+  <li><strong>Sin modelado jerárquico.</strong> A diferencia de CNN (localidad) o RNN (orden secuencial), Transformer aprende TODA la estructura desde datos. Necesita más datos para converger en tareas donde la estructura es conocida.</li>
   <li><strong>Atención completa no es sparse.</strong> Cada token atiende a todos, incluso cuando 95% no son relevantes. Mecanismos de atención con top-k o locality-sensitive hash son área activa post-2017.</li>
 </ul>
 <h2>7. Debugging: cuando la implementación no reproduce</h2>
@@ -531,12 +531,12 @@ mask = torch.triu(torch.ones(n, n, dtype=torch.bool), diagonal=1)
 mask = torch.tril(torch.ones(n, n, dtype=torch.bool))</code></pre>
 <p>Convención universal: <code>mask=True</code> donde se PERMITE atención, <code>masked_fill(~mask, -inf)</code> para bloquear.</p>
 <h3>Problema 3 — Positional encoding no sumada o sumada dos veces</h3>
-<p>Sin PE, el modelo es permutation-invariant: no distingue "perro muerde hombre" de "hombre muerde perro". Con PE sumada dos veces (antes del embedding Y después de la primera capa, por ejemplo), los gradientes sobre PE se duplican y el modelo diverge.</p>
-<p>Síntoma: loss plano en train y val, matrices de atención uniformes en todas las cabezas (entropía máxima).</p>
+<p>Sin PE, el modelo es permutation-invariant: no distingue "perro muerde hombre" de "hombre muerde perro". Con PE sumada dos veces (antes del embedding Y después de la primera capa, por ejemplo), la señal posicional queda con el doble de magnitud frente al embedding y distorsiona la escala que el modelo espera.</p>
+<p>Síntoma: sin PE, el modelo no distingue el orden (loss estancado en tareas que dependen del orden); con PE doble, entrena peor sin error visible.</p>
 <p>Fix: un solo punto de suma, inmediatamente después del embedding, ANTES de la primera capa de atención.</p>
 <h3>Problema 4 — BatchNorm en lugar de LayerNorm</h3>
 <p>El paper original usa LayerNorm exclusivamente. Si alguien "optimiza" el código cambiando a BatchNorm, normaliza por batch — lo que falla con batch=1 (inferencia) y con secuencias de longitud muy variable.</p>
-<p>Síntoma: NaN apenas pasás de training (con batch grande) a inference (con batch=1) o a secuencias cortas.</p>
+<p>Síntoma: métricas inestables o degradadas apenas pasás de training (con batch grande) a inference (con batch=1), a secuencias cortas o con mucho padding.</p>
 <p>Fix: <code>nn.LayerNorm(cfg.d_model, eps=cfg.eps)</code>. Nunca BatchNorm dentro de un bloque Transformer.</p>
 <h2>8. Conclusión: por qué te sirve en producción</h2>
 <p>Hoy no existe modelo de lenguaje en producción que no sea Transformer o descendiente directo. GPT-2/3/4, BERT, RoBERTa, T5, Llama, Mistral, Claude — todos beben de este paper. Si entendés este paper, entendés el 80% de lo que corre en producción. Si no, estás pegando cajas negras con cinta y rezando para que el fine-tuning no rompa el modelo base.</p>

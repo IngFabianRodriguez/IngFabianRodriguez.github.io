@@ -124,7 +124,7 @@ nav {
   <article class="article-body">
 <h2>Introduccion: La cicatriz que me dejo el LSTM en produccion</h2>
 <p>Hagale pues, te cuento la cicatriz. Hace un par de anos monte un sistema de deteccion de anomalias en logs de microservicios con LSTM bidireccional de 3 capas. En el notebook se veia hermoso. Cuando lo lleve a produccion, cada inferencia para una secuencia de 512 tokens me estaba costando 47ms en una T4, y eso que el modelo era "pequeno" (12M parametros). El SLA era 30ms. No hubo forma de cuadrarlo sin quantization agresiva, y la quantization me degrado el recall un 8%.</p>
-<p>Mira, eso es exactamente el tipo de problema que existe porque la gente se salta GRU. LSTM tiene tres compuertas y un estado celular separado; eso le da flexibilidad, pero tambien le cuesta. GRU colapso esas tres compuertas en dos y elimino el estado celular, quedando con un solo tensor de estado oculto. Resultado: ~25% menos parametros, ~30% menos FLOPs por step, y en la mayoria de tareas secuenciales (no todas) la diferencia en calidad es ruido estadistico. Cuando tu SLA te esta apretando, ese ruido no te salva.</p>
+<p>Mira, eso es exactamente el tipo de problema que existe porque la gente se salta GRU. LSTM tiene tres compuertas y un estado celular separado; eso le da flexibilidad, pero tambien le cuesta. GRU colapso esas tres compuertas en dos y elimino el estado celular, quedando con un solo tensor de estado oculto. Resultado: ~25% menos parametros, ~25% menos FLOPs por step (3 matrices en vez de 4), y en la mayoria de tareas secuenciales (no todas) la diferencia en calidad es ruido estadistico. Cuando tu SLA te esta apretando, ese ruido no te salva.</p>
 <p>Este articulo es para que entiendas la matematica completa de GRU, dejes de tratarlo como "LSTM light", y sepas cuando te conviene y cuando no. Tambien vas a ver una implementacion production-ready que detecta anomalias en series temporales multivariables — la misma clase de sistema donde a mi me mordio el LSTM.</p>
 <h2>1. Que es GRU? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
@@ -165,10 +165,10 @@ $$h_t = (1 - z_t) \odot h_{t-1} + z_t \odot \tilde{h}_t$$
   <li>Esta forma le da a GRU un camino natural para <strong>preservar gradiente a traves del tiempo</strong>: cuando $z_t \approx 0$, el gradiente de $h_t$ respecto a $h_{t-1}$ se acerca a la identidad, evitando explosion o colapso. Esa propiedad es la que se pierde cuando la gente inicializa mal o mete demasiadas capas.</li>
 </ul>
 <p>Conteo de parametros para <code>nn.GRU(input_size=d, hidden_size=n, num_layers=L, bidirectional=B)</code>:</p>
-$$P = B \cdot L \cdot \left( 3 \cdot (d + n + 1) \cdot n \right)$$
-<p>El factor 3 viene de las tres matrices ($W_r, W_z, W$). LSTM para la misma config tendria factor 4 ($W_f, W_i, W_c, W_o$) mas el sesgo de la celda. Esa diferencia del 25% es la que se siente en produccion.</p>
+$$P = B \cdot \left[ 3n(d + n + 2) + (L-1) \cdot 3n(Bn + n + 2) \right]$$
+<p>El factor 3 viene de las tres matrices ($W_r, W_z, W$). PyTorch guarda dos vectores de sesgo por capa y direccion (<code>bias_ih</code> y <code>bias_hh</code>), de ahi el $+2$; la capa 1 recibe $d$ features y las capas siguientes reciben $B \cdot n$ (la salida de la capa anterior). LSTM para la misma config tendria factor 4 ($W_f, W_i, W_c, W_o$). Esa diferencia del 25% es la que se siente en produccion.</p>
 <h2>2. Como <code>torch.nn.GRU</code> resuelve esto por vos</h2>
-<p><code>torch.nn.GRU</code> implementa las cuatro ecuaciones anteriores en CUDA optimizado (cuDNN) cuando se dan las condiciones correctas. Internamente, para cada capa fusiona las tres matrices $W_r, W_z, W$ en un solo tensor de shape <code>(3 * hidden_size, input_size + hidden_size)</code> y los tres sesgos en uno solo. Esa fusion es lo que habilita el camino rapido de cuDNN.</p>
+<p><code>torch.nn.GRU</code> implementa estas ecuaciones en CUDA optimizado (cuDNN) cuando se dan las condiciones correctas. Ojo con dos diferencias de convencion: PyTorch define $h_t = (1 - z_t) \odot n_t + z_t \odot h_{t-1}$ (el papel de $z_t$ queda invertido) y aplica el reset despues del producto matricial recurrente, $n_t = \tanh(W_{in} x_t + b_{in} + r_t \odot (W_{hn} h_{t-1} + b_{hn}))$. Internamente, para cada capa fusiona las tres matrices en dos tensores: <code>weight_ih_l0</code> de shape <code>(3 * hidden_size, input_size)</code> y <code>weight_hh_l0</code> de shape <code>(3 * hidden_size, hidden_size)</code>, mas <code>bias_ih_l0</code> y <code>bias_hh_l0</code>. Esa fusion es lo que habilita el camino rapido de cuDNN.</p>
 <p>El motor recorre el tiempo con un loop y produce:</p>
 <ul>
   <li><code>output</code>: tensor de shape <code>(seq_len, batch, num_directions * hidden_size)</code> con $h_t$ de cada paso.</li>
@@ -184,11 +184,11 @@ $$P = B \cdot L \cdot \left( 3 \cdot (d + n + 1) \cdot n \right)$$
                        └───────────────────────────────────► (1-z)*h_{t-1} + z*h̃_t ──► h_t</code></pre>
 <p>Tres parametros criticos que la gente configura mal:</p>
 <ul>
-  <li><code>num_layers</code>: cada capa extra ve la secuencia completa pero con representaciones mas abstractas. Mas de 3 capas rara vez ayuda con GRU puro (LSTM igual, por cierto). Si necesitas mas profundidad, mejor LSTM o Transformer.</li>
+  <li><code>num_layers</code>: cada capa extra ve la secuencia completa pero con representaciones mas abstractas. Mas de 3 capas rara vez ayuda con GRU puro (LSTM igual, por cierto). Si necesitas mas profundidad, considera conexiones residuales o un Transformer.</li>
   <li><code>bidirectional=True</code>: duplica el costo. Util solo si el contexto futuro es legitimo en el momento de la inferencia (NLP, no forecasting).</li>
   <li><code>dropout</code>: solo se aplica <strong>entre</strong> capas, no entre pasos. Si pones <code>dropout=0.3</code> con <code>num_layers=1</code>, dropout es cero y parece que no funciona. Es un bug clasico.</li>
 </ul>
-<p>Para activar cuDNN necesitas: tensores contiguos, <code>batch_first=False</code> (o configurar bien si es True), dtype float32, y no usar packed sequences con sorted=False raro. Cuando cuDNN no aplica, <code>torch.nn.GRU</code> cae a una implementacion Python lenta que es ~10x mas cara. Verifica con <code>torch.backends.cudnn.enabled</code> y profilea.</p>
+<p>Para activar cuDNN necesitas: tensores en GPU, contiguos, dtype float32 o float16. Cuando cuDNN no aplica, <code>torch.nn.GRU</code> cae a la implementacion nativa sin cuDNN, bastante mas lenta (el factor depende del caso). Verifica con <code>torch.backends.cudnn.enabled</code> y profilea.</p>
 <h2>3. <code>torch.nn.GRU</code>: Uso Directo y Casos de Control Fino</h2>
 <p>Caso basico, sin rodeos:</p>
 <pre><code class="language-python">import torch
@@ -205,10 +205,10 @@ assert h_n.shape == (2, 32, 128)  # (num_layers, batch, hidden)</code></pre>
 <p>Para forecasting, donde el estado inicial importa, lo pasamos explicito:</p>
 <pre><code class="language-python">h0 = torch.zeros(2, 32, 128)
 output, h_n = gru(x, h0)</code></pre>
-<p>Para inferencia rapida en produccion, llama <code>gru.flatten_parameters()</code> una sola vez despues de cargar pesos; reordena los pesos in-place al layout contiguo de cuDNN. Sin esto, cada forward paga un costo de reorganizacion:</p>
+<p>Para inferencia rapida en produccion, llama <code>gru.flatten_parameters()</code> una sola vez despues de cargar pesos si dejaste de tenerlos contiguos; reordena los pesos al layout contiguo de cuDNN. Sin esto, PyTorch avisa con un warning y puede pagar una copia extra en cada forward:</p>
 <pre><code class="language-python">gru = nn.GRU(64, 128).cuda()
 gru.load_state_dict(torch.load("gru_v3.pt"))
-gru.flatten_parameters()  # obligatorio antes del primer forward
+gru.flatten_parameters()  # recomendado: asegura pesos contiguos para cuDNN
 gru.eval()
 
 with torch.inference_mode():
@@ -242,7 +242,7 @@ class GRUConfig:
     num_layers: int = 2            # 2 capas es el sweet spot empirico
     dropout: float = 0.2           # solo entre capas
     bidirectional: bool = False    # en forecasting el futuro no es valido
-    output_size: int = 1           # probabilidad de anomalia
+    output_size: int = 1           # variables que se predicen por paso de forecast
     window_size: int = 60          # pasos de tiempo que mira hacia atras
     forecast_horizon: int = 5      # pasos que predice hacia adelante
     learning_rate: float = 1e-3
@@ -251,13 +251,13 @@ class GRUConfig:
     seed: int = 42
 
 
-class SequenceModule(nn.Module, Protocol):
+class SequenceModule(Protocol):
     """Contrato minimo para cualquier secuencia -&gt; secuencia."""
 
     def forward(self, x: Tensor) -&gt; Tensor: ...
 
 
-class ForecastHead(nn.Module, Protocol):
+class ForecastHead(Protocol):
     """Contrato del cabezal de salida."""
 
     def forward(self, h: Tensor) -&gt; Tensor: ...</code></pre>
@@ -315,7 +315,7 @@ def train_step(
 
     loss.backward()
     # El recorte de gradiente NO es opcional en RNN profundas.
-    # Sin esto, el gradiente explota y el loss se va a NaN en 3-4 epochs.
+    # Sin esto, el gradiente puede explotar y el loss irse a NaN.
     torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=model.cfg.grad_clip_norm)
 
     optimizer.step()
@@ -340,10 +340,11 @@ def anomaly_score(pred: Tensor, actual: Tensor) -&gt; Tensor:
     return torch.abs(pred - actual).mean(dim=-1)  # promedio sobre features</code></pre>
 <p>Verificacion numerica contra la teoria: si configuras <code>hidden_size=64, num_layers=2, input_size=6, bidirectional=False</code>, los parametros del encoder deberian ser exactamente:</p>
 <ul>
-  <li>Por capa: $3 \cdot (6 + 64 + 1) \cdot 64 = 13,632$</li>
-  <li>Total encoder: $2 \cdot 13,632 = 27,264$ (sin dropout, sin sesgo recurrente extra)</li>
+  <li>Capa 1: $3 \cdot 64 \cdot (6 + 64 + 2) = 13{,}824$</li>
+  <li>Capa 2 (recibe 64 features): $3 \cdot 64 \cdot (64 + 64 + 2) = 24{,}960$</li>
+  <li>Total encoder: $13{,}824 + 24{,}960 = 38{,}784$ (el dropout no tiene parametros)</li>
 </ul>
-<p><code>count_parameters</code> en el encoder solo debe retornar 27,264. Si retorna otra cosa, alguien metio mano sin avisar.</p>
+<p><code>count_parameters</code> en el encoder solo debe retornar 38,784. Si retorna otra cosa, alguien metio mano sin avisar.</p>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <p><strong>Caso 1: Forecasting univariate sanity check.</strong></p>
 <p>Quiero verificar que el modelo aprende la identidad (predecir el siguiente valor cuando la senal es determinista). Construyo una onda senoidal con ruido muy bajo:</p>
@@ -356,7 +357,7 @@ set_reproducible_seed(cfg.seed)
 optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.learning_rate,
                               weight_decay=cfg.weight_decay)
 
-# Senal: seno de 0.1 rad/step, 2000 muestras.
+# Senal: seno de ~0.314 rad/step (100 periodos en 2000 muestras).
 t = torch.linspace(0, 200 * math.pi, 2000).unsqueeze(-1)  # (2000, 1)
 x = torch.sin(t) + 0.01 * torch.randn_like(t)              # ruido casi nulo
 
@@ -368,35 +369,37 @@ for i in range(len(x) - cfg.window_size - cfg.forecast_horizon):
 Xs = torch.stack(Xs)   # (N, 20, 1)
 Ys = torch.stack(Ys)   # (N, 1, 1)
 
-for epoch in range(50):
+for step in range(500):  # cada paso es un batch completo de 512 ventanas
     loss = train_step(model, Xs[:512], Ys[:512], optimizer)
-# Despues de 50 epochs con Huber loss, la loss debe caer por debajo de 0.01.
+# Con lr=1e-3: ~0.17 tras 50 pasos y ~1e-4 tras 500 (verificado en PyTorch 2.x).
 # Verificacion manual: Huber converge a ~|ruido| cuando el modelo es capaz.</code></pre>
 <p><strong>Caso 2: Deteccion de anomalia encolar.</strong></p>
 <p>Una vez entrenado, el flujo de inferencia es: recibe una ventana, predice el horizonte, compara con lo real, dispara alerta si supera umbral:</p>
 <pre><code class="language-python">@torch.inference_mode()
 def detect(model: ServerAnomalyGRU, window: Tensor, threshold: float) -&gt; bool:
     pred = model(window.unsqueeze(0))            # (1, horizon, features)
-    # ground truth disponible solo para los primeros 'horizon' pasos siguientes
-    next_actual = window[-1, :].unsqueeze(0).unsqueeze(0)  # placeholder 1-step
+    # PLACEHOLDER: en produccion compara pred[:, :1] contra el valor REAL del paso
+    # siguiente cuando llegue; aqui se usa la ultima observacion solo para ilustrar la forma.
+    next_actual = window[-1, :].unsqueeze(0).unsqueeze(0)
     score = anomaly_score(pred[:, :1, :], next_actual).item()
     return score &gt; threshold</code></pre>
 <p>En produccion, el threshold se calibra contra una semana de trafico limpio: percentil 99.5 de los scores en modo normal. Cualquier score por encima en operacion es candidato a alerta.</p>
 <p><strong>Caso 3: Bidireccional para clasificacion offline.</strong></p>
-<p>Cuando el contexto futuro SI esta disponible (clasificacion de tickets, etiquetado de secuencias de sensores en post-procesamiento), la GRU bidireccional rinde ~5-10% mejor en F1 que la unidireccional, al costo de 2x parametros y 2x latencia:</p>
+<p>Cuando el contexto futuro SI esta disponible (clasificacion de tickets, etiquetado de secuencias de sensores en post-procesamiento), la GRU bidireccional suele rendir mejor que la unidireccional (la ganancia depende de la tarea), al costo de mas parametros y mas computo:</p>
 <pre><code class="language-python">cfg_bi = GRUConfig(input_size=6, hidden_size=64, num_layers=2,
                    dropout=0.2, bidirectional=True, forecast_horizon=1)
 model_bi = ServerAnomalyGRU(cfg_bi)
-# count_parameters(model_bi.encoder) == 4 * 13,632 == 54,528
-# 2x respecto al unidireccional, tal como dice la teoria.</code></pre>
+# count_parameters(model_bi.encoder) == 102,144 (verificado)
+# 2.6x el unidireccional (38,784): la capa 2 recibe 2*64 features, no 64.</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <p><strong>Problema 1: Loss explota a NaN en la epoch 3.</strong></p>
 <p>Reproduccion minima:</p>
 <pre><code class="language-python">cfg = GRUConfig(hidden_size=128, num_layers=3, learning_rate=1e-2)  # LR muy alta
 model = ServerAnomalyGRU(cfg)
 optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.learning_rate)
-# train_step(...) por 10 epochs -&gt; loss -&gt; NaN seguro.</code></pre>
-<p>Deteccion numerica: el gradiente de la primera capa tipicamente supera 1e3 antes de la explosion. Hook simple:</p>
+# Con clip=1.0 (ya activo en train_step) este setup queda inestable pero NO llega a NaN
+# (verificado). Quita el clip, o entrena en fp16, y ahi si aparece el NaN.</code></pre>
+<p>Deteccion numerica: antes de una explosion la norma del gradiente se dispara varios ordenes de magnitud sobre su valor tipico. Hook simple:</p>
 <pre><code class="language-python">def grad_norm_hook(model: nn.Module) -&gt; float:
     total = 0.0
     for p in model.parameters():
@@ -415,24 +418,24 @@ optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.learning_rate)
 <p>Soluciones:</p>
 <ol>
   <li><strong>State pre-training</strong>: entrena un MLP pequeno que mapee features agregadas de la secuencia al estado oculto inicial $h_0$.</li>
-  <li><strong>Layer normalization</strong> entre pasos: <code>nn.LayerNorm</code> despues de cada step estabiliza el hidden state sin el costo computacional de LayerNorm completo entre capas.</li>
+  <li><strong>Layer normalization</strong> entre pasos: <code>nn.LayerNorm</code> sobre el hidden state despues de cada step lo estabiliza (requiere una celda propia con <code>nn.GRUCell</code>; <code>nn.GRU</code> no lo permite).</li>
   <li><strong>Descartar warmup</strong>: no evalues loss sobre los primeros <code>cfg.window_size // 4</code> pasos. Es un parche pero funciona.</li>
 </ol>
-<p><strong>Problema 3: Inferencia 10x mas lenta de lo esperado.</strong></p>
-<p>Causa casi siempre: <code>flatten_parameters()</code> no se llamo despues de cargar el modelo, o el input no es contiguo. Verificacion:</p>
+<p><strong>Problema 3: Inferencia mucho mas lenta de lo esperado.</strong></p>
+<p>Causa frecuente: los pesos dejaron de ser contiguos y no se llamo <code>flatten_parameters()</code>, el modelo esta en CPU, o el input no es contiguo. Verificacion:</p>
 <pre><code class="language-python">print(gru._flat_weights[0].is_contiguous())  # debe ser True
 print(x.is_contiguous())                       # True si batch_first=True
 print(torch.backends.cudnn.enabled)            # True esperado</code></pre>
-<p>Si todo eso esta bien y sigue lento, el input probablemente cae al fallback Python por dimensiones no soportadas por cuDNN (ej. dtype raro o batch_first mal combinado). Solucion: <code>model.half()</code> para FP16 en GPU, y verificar dtype contiguo.</p>
+<p>Si todo eso esta bien y sigue lento, revisa que el dtype sea float32 o float16 y que el modelo y el input esten en GPU; profilea con <code>torch.profiler</code> para ver si corre el kernel de cuDNN.</p>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>Optimizacion 1: Cuantizacion dinamica post-entrenamiento.</strong></p>
-<p><code>torch.quantization.quantize_dynamic</code> reduce el modelo a int8 en las partes lineales y deja GRU en float32. Resultado: ~40% menos memoria, ~2x speedup en CPU, sin reentrenamiento.</p>
-<pre><code class="language-python">import torch.quantization as q
+<p><code>torch.quantization.quantize_dynamic</code> guarda en int8 los pesos de las capas indicadas (aqui <code>nn.Linear</code> y <code>nn.GRU</code>) y cuantiza las activaciones al vuelo, sin reentrenamiento. Orden de magnitud esperado: pesos ~4x mas chicos que en float32 y mejor latencia en CPU; el speedup real depende de tu CPU, asi que mide. En versiones recientes de PyTorch esta API esta migrando a <code>torchao</code>.</p>
+<pre><code class="language-python">import torch.ao.quantization as q
 
 quantized = q.quantize_dynamic(
     model, {nn.Linear, nn.GRU}, dtype=torch.qint8
 )</code></pre>
-<p>Trade-off: la GRU cuantizada puede degradar el forecast un 2-3% MAE. Para tareas de deteccion de anomalia donde el umbral es calibrable, ese costo se recupera ajustando el threshold. Para clasificacion fina, no lo recomiendo.</p>
+<p>Trade-off: la GRU cuantizada puede degradar el forecast (mide el MAE antes y despues en tus datos). Para tareas de deteccion de anomalia donde el umbral es calibrable, ese costo se recupera ajustando el threshold. Para clasificacion fina, no lo recomiendo.</p>
 <p><strong>Optimizacion 2: TorchScript + export a ONNX para serving.</strong></p>
 <p><code>torch.jit.trace</code> captura el grafo del forward, elimina branches de Python, y permite correr el modelo en C++ sin dependencia de Python:</p>
 <pre><code class="language-python">model.eval()
@@ -447,19 +450,19 @@ torch.onnx.export(
     dynamic_axes={"window": {0: "batch"}, "forecast": {0: "batch"}},
     opset_version=17,
 )</code></pre>
-<p>Trade-off: el tracing no captura control flow dinamico. Si tu modelo tiene branching en <code>forward</code>, usa <code>torch.jit.script</code> o reescribelo sin condicionales en el camino critico. La exportacion a ONNX con GRU a veces requiere <code>onnxruntime</code> con el operador <code>GRU</code> actualizado; en versiones viejas cae a atencion no soportada. Verifica con <code>onnxruntime.InferenceSession</code> antes de desplegar.</p>
+<p>Trade-off: el tracing no captura control flow dinamico. Si tu modelo tiene branching en <code>forward</code>, usa <code>torch.jit.script</code> o reescribelo sin condicionales en el camino critico. La exportacion a ONNX con GRU a veces requiere <code>onnxruntime</code> con el operador <code>GRU</code> actualizado; en versiones viejas del runtime puede fallar por operadores no soportados. Verifica con <code>onnxruntime.InferenceSession</code> antes de desplegar.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Resumen concreto, sin adornos:</p>
 <ul>
   <li><strong>GRU es LSTM con dos compuertas en vez de tres y sin estado celular separado.</strong> ~25% menos parametros, ~30% menos FLOPs, performance comparable en la mayoria de tareas (no todas).</li>
   <li><strong>Las dos perillas criticas son <code>reset gate</code> y <code>update gate</code>.</strong> La primera filtra cuanto del pasado reciente se usa como contexto; la segunda decide cuanto del candidato nuevo entra vs cuanto del pasado se preserva.</li>
-  <li><strong><code>torch.nn.GRU</code> solo es rapido si cuDNN aplica.</strong> Input contiguo, <code>flatten_parameters()</code> despues de cargar pesos, dtype float32 o float16. Si no, te toca el fallback Python y vuelta a los 47ms.</li>
+  <li><strong><code>torch.nn.GRU</code> solo es rapido si cuDNN aplica.</strong> Input contiguo, <code>flatten_parameters()</code> despues de cargar pesos, dtype float32 o float16. Si no, te toca el fallback sin cuDNN y vuelta a los 47ms de mi cicatriz.</li>
   <li><strong>El recorte de gradiente no es opcional.</strong> Sin <code>clip_grad_norm_=1.0</code> el modelo se va a NaN en menos tiempo del que crees.</li>
   <li><strong>Bidireccional solo cuando el futuro es valido al momento de inferir.</strong> En forecasting y deteccion online, no.</li>
 </ul>
 <p>Mini-checklist antes de desplegar:</p>
 <ol>
-  <li><code>count_parameters</code> del encoder coincide con la formula $3 \cdot (d + n + 1) \cdot n \cdot L \cdot B$.</li>
+  <li><code>count_parameters</code> del encoder coincide con la formula de la seccion 1.2 (38,784 en la config del ejemplo).</li>
   <li><code>grad_clip_norm=1.0</code> configurado y verificado.</li>
   <li><code>flatten_parameters()</code> llamado en el bootstrap del servidor, no en cada request.</li>
   <li>Threshold de anomalia calibrado contra percentil 99.5 de trafico limpio.</li>

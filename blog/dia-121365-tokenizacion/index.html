@@ -123,7 +123,7 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: el catalogador del Dewey y el dia que un caracter cambio la metrica</h2>
-<p>Tres semanas en produccion, todo verde en el dashboard, hasta que el equipo comercial reporto que el clasificador de intents en espanol estaba etiquetando preguntas sobre "tarjeta de credito" como "consulta de saldo". Debugueamos dos dias buscando en el modelo, en el fine-tuning, en el dataset de evaluacion. Nada. El culpable era el tokenizer. NLTK estaba partiendo <code>tarjeta_de_credito</code> en tres tokens porque la frase venia de un log de chat con underscores por error, y eso movio la representacion al lado equivocado del espacio latente.</p>
+<p>Tres semanas en produccion, todo verde en el dashboard, hasta que el equipo comercial reporto que el clasificador de intents en espanol estaba etiquetando preguntas sobre "tarjeta de credito" como "consulta de saldo". Debugueamos dos dias buscando en el modelo, en el fine-tuning, en el dataset de evaluacion. Nada. El culpable era el tokenizer. NLTK dejaba <code>tarjeta_de_credito</code> como un solo token raro (la frase venia de un log de chat con underscores por error) en lugar de las tres palabras <code>tarjeta</code>, <code>de</code>, <code>credito</code>, y eso movio la representacion al lado equivocado del espacio latente.</p>
 <p>Tokenizacion no es "separar palabras por espacios". Es el contrato entre tu texto crudo y el modelo. Si ese contrato esta mal escrito, todo lo que viene despues opera sobre datos corruptos sin que una sola excepcion en Python te avise. Eso es lo peligroso: los errores de tokenizacion son <strong>silenciosos</strong>. Tu script corre, tus numeros salen, y tu accuracy baja 4 puntos sin error message.</p>
 <p>Mira, en este articulo voy a mostrarte que es matematicamente una tokenizacion, como spaCy y NLTK resuelven el problema por debajo, y como armar una capa de produccion que te permita cambiar de backend sin reescribir tu pipeline, detectar cuando una pieza del texto se rompe, y medir la riqueza lexica de tu corpus antes de entrenar.</p>
 <h2>1. Que es Tokenizacion? (Y por que deberia importarte)</h2>
@@ -141,37 +141,37 @@ $$T : \Sigma^{*} \to V^{*}$$
   <li>$\Sigma^{*}$: cerradura de Kleene — todos los strings de longitud $0, 1, 2, \dots, n$ que se pueden formar concatenando $\Sigma$.</li>
   <li>$V$: vocabulario, un <strong>conjunto finito</strong> de unidades. Puede ser palabras completas, sub-palabras o caracteres.</li>
   <li>$V^{*}$: todas las secuencias finitas formadas por tokens de $V$.</li>
-  <li>$T$: la funcion tokenizadora. Debe ser <strong>idempotente</strong> ($T(T(x)) = T(x)$) y preservar offsets si los necesitas.</li>
+  <li>$T$: la funcion tokenizadora. Debe ser <strong>determinista</strong> (el mismo texto siempre produce los mismos tokens) y preservar offsets si los necesitas.</li>
 </ul>
 <p>Una metrica clave que te va a pedir cualquier auditoria de calidad lexica es el <strong>Type-Token Ratio (TTR)</strong>:</p>
 $$\text{TTR} = \frac{|V|}{N}$$
 <p>Donde $|V|$ es el numero de <strong>tipos</strong> unicos (vocabulario) y $N$ es el numero total de <strong>tokens</strong>. Un TTR cercano a 1 indica vocabulario riquisimo con poca repeticion; un TTR cercano a 0 indica texto muy repetitivo o tematicamente cerrado (comandos de voz, por ejemplo). Atencion: el TTR es <strong>sensible al tamano del documento</strong> — un texto corto con muchas palabras unicas tendra TTR artificialmente alto. En produccion se suele trabajar con <strong>Moving Average TTR (MATTR)</strong> sobre ventanas de mil tokens.</p>
-<p>Para tokenizadores de sub-palabras como BPE (que es lo que usan BERT, GPT y casi todos los transformers modernos), el vocabulario se construye iterativamente:</p>
+<p>Para tokenizadores de sub-palabras como BPE (usado por GPT y muchos transformers modernos; BERT usa WordPiece, una variante parecida), el vocabulario se construye iterativamente:</p>
 $$|V|_{\text{BPE}} = |C| + M$$
-<p>Donde $|C|$ es el conjunto de caracteres iniciales y $M$ es el numero de operaciones de <strong>merge</strong> ejecutadas. Cada merge toma el par de tokens adyacentes mas frecuente en el corpus y lo fusiona en un nuevo simbolo. La complejidad algoritmica es $O(N \cdot M \cdot \log N)$ con una cola de prioridad, donde $N$ es el tamano del corpus.</p>
-<p>Por eso BPE con 50 mil merges es manejable pero 500 mil merges explota: el costo computacional es lineal en el numero de merges y logaritmico en el corpus. spaCy <strong>no usa BPE</strong> por defecto — usa un tokenizer <strong>basado en reglas + excepciones</strong>. NLTK usa <strong>Punkt + TreebankWordTokenizer</strong>, tambien basado en regex. Eso importa: ni spaCy ni NLTK son "BERT-style tokenizers"; para eso necesitas <code>transformers</code> o <code>tokenizers</code> (HuggingFace).</p>
+<p>Donde $|C|$ es el conjunto de caracteres iniciales y $M$ es el numero de operaciones de <strong>merge</strong> ejecutadas. Cada merge toma el par de tokens adyacentes mas frecuente en el corpus y lo fusiona en un nuevo simbolo. La implementacion ingenua cuesta del orden de $O(N \cdot M)$ (recuenta los pares en cada merge), donde $N$ es el tamano del corpus; con conteos incrementales y una cola de prioridad baja bastante.</p>
+<p>Por eso el costo de entrenar BPE crece con el numero de merges, y los vocabularios tipicos se quedan en decenas de miles de entradas. spaCy <strong>no usa BPE</strong> por defecto — usa un tokenizer <strong>basado en reglas + excepciones</strong>. NLTK usa <strong>Punkt + TreebankWordTokenizer</strong>, tambien basado en regex. Eso importa: ni spaCy ni NLTK son "BERT-style tokenizers"; para eso necesitas <code>transformers</code> o <code>tokenizers</code> (HuggingFace).</p>
 <h2>2. Como spaCy y NLTK resuelven esto por vos</h2>
 <p>El pipeline interno de spaCy tiene un primer componente llamado justamente el <strong>tokenizer</strong>. Es una clase <code>Tokenizer</code> con cuatro etapas en cascada:</p>
 <ol>
   <li><strong>Whitespace pre-split</strong>: separa por espacios y newlines. Da tokens "crudos".</li>
-  <li><strong>Prefix/suffix/infix rules</strong>: aplica regex para decidir que puntuacion se pega a que palabra. Por ejemplo, <code>(</code> se queda al inicio del token siguiente, <code>,</code> se pega a la palabra anterior.</li>
-  <li><strong>Special-case exceptions</strong>: si el token matchea <code>https://...</code>, <code>usuario@dominio.com</code>, <code>01/01/2024</code> o una lista configurable, se trata como <strong>un solo token</strong> sin aplicar las reglas anteriores.</li>
-  <li><strong>Final cleanup</strong>: remueve espacios sobrantes, normaliza unicode, valida offsets.</li>
+  <li><strong>Prefix/suffix/infix rules</strong>: aplica regex para separar la puntuacion de la palabra. Por ejemplo, <code>(</code> se separa como prefijo y <code>,</code> como sufijo, cada uno en su propio token.</li>
+  <li><strong>Special-case exceptions</strong>: antes de partir, si el fragmento matchea una excepcion (lista configurable) o un patron de URL como <code>https://...</code>, se trata como <strong>un solo token</strong> sin aplicar las reglas de prefijo/sufijo/infijo.</li>
+  <li><strong>Offsets</strong>: cada token conserva su posicion (<code>idx</code>) y su espacio posterior (<code>whitespace_</code>), de modo que el texto original siempre se puede reconstruir.</li>
 </ol>
 <p>Importante: ese tokenizer corre <strong>antes</strong> del POS tagger, NER, lemmatizer. Por eso spaCy puede decirte que tu tokenizer no depende del modelo. Si desactivas todo con <code>disable=["tagger", "parser", "ner", "lemmatizer"]</code>, el tokenizer igual corre. Esa es exactamente la propiedad que vamos a explotar en produccion para minimizar latencia.</p>
 <p>NLTK, en cambio, separa la tokenizacion de la segmentacion. Su <code>word_tokenize(text, language="spanish")</code> ejecuta dos pasos:</p>
 <ol>
   <li><strong>Sentence segmentation</strong> con <code>PunktSentenceTokenizer</code> (modelo no supervisado entrenado sobre el idioma que le pidas).</li>
-  <li><strong>Word tokenization</strong> dentro de cada oracion con <code>TreebankWordTokenizer</code> (set de regex que separa puntuacion pero mantiene contracciones tipo <code>don't</code> como un solo token).</li>
+  <li><strong>Word tokenization</strong> dentro de cada oracion con un tokenizer tipo Treebank (set de regex que separa puntuacion y parte contracciones tipo <code>don't</code> en <code>do</code> + <code>n't</code>).</li>
 </ol>
-<p>En espanol, el TreebankWordTokenizer separa <code>¿</code> y <code>¡</code> como tokens independientes, lo que a veces es deseable (preservar apertura) y a veces rompe tu vectorizacion. Vos elegis.</p>
-<p>El detalle mas importante para hispanohablantes: NLTK <strong>no tiene un tokenizer especifico para espanol de calidad produccion</strong>. spaCy si, con <code>es_core_news_sm/md/lg</code>. Si vas con NLTK en espanol, tienes que aceptar ~85% de precision en casos ambiguos (emails, hashtags, abreviaturas regionales como "Dr.", "Sra.").</p>
+<p>En espanol, <code>¿</code> y <code>¡</code> no son puntuacion que ese tokenizer separe: se quedan pegados a la palabra siguiente (<code>'¿Como'</code>), lo que rompe tu vectorizacion si no los limpias antes. Vos elegis.</p>
+<p>El detalle mas importante para hispanohablantes: NLTK <strong>no tiene un tokenizer especifico para espanol de calidad produccion</strong>. spaCy si, con <code>es_core_news_sm/md/lg</code>. Si vas con NLTK en espanol, tienes que aceptar errores en casos ambiguos (emails, hashtags, abreviaturas regionales como "Dr.", "Sra.").</p>
 <h2>3. spaCy / NLTK: Uso Directo y Casos de Control Fino</h2>
 <p>Lo minimo viable con cada uno:</p>
 <pre><code class="language-python">import spacy
 from nltk.tokenize import word_tokenize
 
-# spaCy: cargamos el modelo pequeno (40 MB, alcanza para tokenizar)
+# spaCy: cargamos el modelo pequeno (~12 MB, alcanza para tokenizar)
 nlp = spacy.load(
     "es_core_news_sm",
     disable=["tagger", "parser", "ner", "lemmatizer"],
@@ -179,30 +179,31 @@ nlp = spacy.load(
 doc = nlp.make_doc("Cuando llega el pedido #12345 a Bogota?")
 tokens = [(t.text, t.idx, t.is_alpha) for t in doc]
 # [('Cuando', 0, True), ('llega', 7, True), ('el', 13, True),
-#  ('pedido', 16, True), ('#12345', 23, False),
+#  ('pedido', 16, True), ('#', 23, False), ('12345', 24, False),
 #  ('a', 30, True), ('Bogota', 32, True), ('?', 38, False)]
 
 # NLTK: tokenizacion rapida con Punkt
 import nltk
-nltk.download("punkt", quiet=True)  # one-time setup
+nltk.download("punkt_tab", quiet=True)  # one-time setup (NLTK < 3.9: "punkt")
 tokens = word_tokenize("Cuando llega el pedido?", language="spanish")
 # ['Cuando', 'llega', 'el', 'pedido', '?']</code></pre>
 <p>Caso de control fino en spaCy: anade una regla custom para que un producto interno sea siempre un solo token.</p>
 <pre><code class="language-python">from spacy.symbols import ORTH
 
-nlp.get_pipe("tokenizer").add_special_case(
-    "ProductoXYZ",
-    [{ORTH: "ProductoXYZ"}],
+nlp.tokenizer.add_special_case(
+    "ProductoXYZ-Plus",
+    [{ORTH: "ProductoXYZ-Plus"}],
 )
-doc = nlp.make_doc("Ayer llego ProductoXYZ-300 a la oficina")
-# ['Ayer', 'llego', 'ProductoXYZ', '-', '300', 'a', 'la', 'oficina']</code></pre>
-<p>Nota como sin la regla, <code>ProductoXYZ-300</code> se partiria en tres tokens. Esa diferencia puede cambiar el resultado de tu modelo en inferencia sin que el modelo cambie.</p>
+doc = nlp.make_doc("Ayer llego ProductoXYZ-Plus a la oficina")
+# ['Ayer', 'llego', 'ProductoXYZ-Plus', 'a', 'la', 'oficina']</code></pre>
+<p>Nota como sin la regla, <code>ProductoXYZ-Plus</code> se partiria en tres tokens (<code>ProductoXYZ</code>, <code>-</code>, <code>Plus</code>), porque el guion entre letras es un infijo. Esa diferencia puede cambiar el resultado de tu modelo en inferencia sin que el modelo cambie.</p>
 <h2>4. Implementacion Production-Ready: pipeline de tokenizacion con backend intercambiable</h2>
 <h3>4.1 Tipos y protocolos</h3>
 <p>Primero los tipos. Son dataclasses inmutables (<code>frozen=True</code>) para evitar mutacion accidental en pipelines paralelos. Requiere Python 3.10+ por <code>slots=True</code>.</p>
 <pre><code class="language-python">from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Protocol
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,7 +289,8 @@ class SpacyBackend:
 
     def __init__(self, model: str = "es_core_news_sm") -&gt; None:
         # disable quita componentes del pipeline. Tokenizer corre SIEMPRE.
-        # Si no necesitas tagger/parser/ner/lemmatizer, esto te da ~10x speedup.
+        # Si no necesitas tagger/parser/ner/lemmatizer, nlp(text) corre mucho mas rapido
+        # (varias veces; depende del modelo y la maquina).
         self._nlp = spacy.load(
             model,
             disable=["tagger", "parser", "ner", "lemmatizer", "attribute_ruler"],
@@ -298,7 +300,7 @@ class SpacyBackend:
         if not text or not text.strip():
             return []
         # make_doc corre SOLO el tokenizer, no el pipeline completo.
-        # 5-10x mas rapido que nlp(text) si no necesitas el resto.
+        # Bastante mas rapido que nlp(text) si no necesitas el resto.
         doc = self._nlp.make_doc(text)
         return [
             Token(
@@ -413,7 +415,7 @@ def top_oov_tokens(
     return counter.most_common(k)</code></pre>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <h3>Caso 1: Pre-procesamiento para embeddings en espanol</h3>
-<p>Metricas verificadas manualmente: con un corpus de 10 mil tweets, <code>ttr_mean</code> deberia estar entre 0.10 y 0.25; <code>oov_mean</code> debajo de 0.30.</p>
+<p>Ojo: el TTR de un documento corto es siempre alto. Con tweets de ~15 tokens, <code>ttr_mean</code> sale cerca de 0.9 a 1.0 porque casi ninguna palabra se repite dentro de un tweet; para comparar fuentes usa MATTR o el TTR del corpus completo, no el promedio por documento.</p>
 <pre><code class="language-python">backend = TokenizerFactory.make("spacy")
 docs: list[TokenizedDoc] = []
 
@@ -429,7 +431,8 @@ for src in batch:
 
 stats = corpus_vocab_stats(docs)
 # Verificacion manual del TTR con un batch corto:
-# tokens totales ~ 27, unicos ~ 22 -&gt; TTR ~ 0.81 (alto, esperado en batch pequeno)</code></pre>
+# tokens totales ~ 29, unicos ~ 28 (solo 'el' se repite) -&gt; TTR global ~ 0.97;
+# por documento el TTR es ~1.0 (alto, esperado en batch pequeno)</code></pre>
 <h3>Caso 2: Deteccion de canal mal extraido</h3>
 <pre><code class="language-python"># Texto sospechoso de venir de un canal mal extraido (HTML crudo, JSON, etc.)
 html_str = "&lt;div class='msg'&gt;Hola, como vamos?&lt;/div&gt;  &lt;br/&gt;"
@@ -440,8 +443,8 @@ assert doc.oov_ratio &gt; 0.4, (
     f"Limpia antes de tokenizar: {doc.n_tokens} tokens, "
     f"{len(doc.vocab)} unicos."
 )
-# Salida tipica: n_tokens=14, vocab=11, oov_ratio ~ 0.50
-# 7 de 14 tokens son &lt;, &gt;, ', /, etc.</code></pre>
+# Salida ilustrativa (cambia con la version de spaCy): oov_ratio cercano a 0.5
+# buena parte de los tokens son &lt;, &gt;, ', /, etc.</code></pre>
 <h3>Caso 3: Code-switching espanol/ingles</h3>
 <p>Metrica verificable: con un corpus 70% espanol / 30% ingles, vas a ver TTR inflado por las palabras en ingles no normalizadas al espanol. Esperable, pero hay que saber que existe.</p>
 <pre><code class="language-python">mixed = "We need to ship el feature before el release, please ASAP"
@@ -465,12 +468,12 @@ for t in tokens:
 <p>Salida esperada de spaCy:</p>
 <pre><code class="language-text">  9  '#'
  10  'NiUnaMenos'
- 24  'y'
- 26  '#'
- 27  'MeTooEnLatAm'
- 41  'desde'
- 47  '2020'</code></pre>
-<p>NLTK devuelve lo mismo con <code>language="spanish"</code>.</p>
+ 21  'y'
+ 23  '#'
+ 24  'MeTooEnLatAm'
+ 37  'desde'
+ 43  '2020'</code></pre>
+<p>NLTK tambien separa el <code>#</code> como token aparte con <code>language="spanish"</code>.</p>
 <p><strong>Deteccion numerica</strong>: si tu modelo recibe <code>#</code> y <code>NiUnaMenos</code> como tokens separados, dos cosas pasan: (a) <code>#</code> nunca aparecio en el vocabulario porque todas las apariciones previas fueron filtradas, y (b) el modelo trata <code>NiUnaMenos</code> como una palabra normal en espanol cuando es un hashtag semanticamente distinto.</p>
 <p><strong>Tres soluciones</strong>:</p>
 <pre><code class="language-python"># (A) Pre-procesamiento: reemplazar hashtags por placeholder antes de tokenizar.
@@ -481,7 +484,7 @@ clean = HASHTAG.sub(
     text,
 )
 # "Apoyamos ht_niunamenos y ht_metooenlatam desde 2020"
-# Verificacion: 7 tokens alfabeticos limpios, 0 simbolos sueltos.
+# Verificacion: 6 tokens limpios, 0 simbolos sueltos.
 
 # (B) Custom token en spaCy via special case (conserva el '#' exacto).
 from spacy.symbols import ORTH
@@ -489,7 +492,7 @@ nlp_full = spacy.load(
     "es_core_news_sm",
     disable=["tagger", "parser", "ner", "lemmatizer", "attribute_ruler"],
 )
-nlp_full.get_pipe("tokenizer").add_special_case(
+nlp_full.tokenizer.add_special_case(
     "#NiUnaMenos", [{ORTH: "#NiUnaMenos"}],
 )
 
@@ -506,14 +509,16 @@ tokens = backend.tokenize(text)
 EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b")
 
 def anonymize_urls(text: str) -&gt; str:
-    text = URL_RE.sub("__URL__", text)
-    text = EMAIL_RE.sub("__EMAIL__", text)
+    text = URL_RE.sub("URLTOKEN", text)
+    text = EMAIL_RE.sub("EMAILTOKEN", text)
     return text
 
 # Verificacion manual:
 # Input: "Escribime a fabian@example.com o visita https://ejemplo.com/q?=cafe"
-# Output: "Escribime a __EMAIL__ o visita __URL__"
-# Tokens despues: 7 limpios (incluyendo los placeholders).</code></pre>
+# Output: "Escribime a EMAILTOKEN o visita URLTOKEN"
+# Tokens despues: 6 limpios (incluyendo los placeholders).
+# Ojo: evita placeholders con guiones bajos (__URL__): spaCy trata '_' como
+# puntuacion en los bordes de un token y los partiria en tokens sueltos.</code></pre>
 <h3>Problema 3: code-switching rompe tu vocabulario</h3>
 <p><strong>Deteccion numerica</strong>: si exportas tu vocabulario construido sobre un corpus 100% espanol y de repente lo aplicas a un texto mixto, la tasa de OOV va a explotar (de 5% a 30%+).</p>
 <pre><code class="language-python">spanish_vocab: set[str] = {
@@ -527,11 +532,11 @@ mixed_doc = TokenizedDoc(
 oov_rate = 1 - sum(
     1 for t in mixed_doc.tokens if t.text.lower() in spanish_vocab
 ) / max(mixed_doc.n_tokens, 1)
-print(f"OOV rate: {oov_rate:.2f}")  # 0.85 esperable con corpus espanol puro</code></pre>
-<p><strong>Solucion</strong>: detecta code-switching antes y manda el texto a un backend distinto (o entrena un modelo multilingue con <code>xx_core_news_sm</code> o <code>es_core_news_md</code> + corpus mixto).</p>
+print(f"OOV rate: {oov_rate:.2f}")  # 1.00 con este vocab de juguete; alto tambien con uno real de 30k</code></pre>
+<p><strong>Solucion</strong>: detecta code-switching antes y manda el texto a un backend distinto (o entrena un modelo multilingue, por ejemplo partiendo de <code>xx_ent_wiki_sm</code>, con un corpus mixto).</p>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>7.1 Streaming con nlp.pipe</h3>
-<p>spaCy expone <code>nlp.pipe(texts, batch_size=64, n_process=-1)</code> que paraleliza el tokenizer sobre multiples textos. En benchmark interno sobre 1 millon de frases cortas en espanol: pasar de <code>make_doc</code> por documento individual a <code>nlp.pipe(batch)</code> va de ~280 docs/s a ~1900 docs/s en una maquina de 8 cores. <code>n_process=-1</code> usa todos los cores disponibles; bajalo a 1 en deployments sin overhead de IPC.</p>
+<p>spaCy expone <code>nlp.pipe(texts, batch_size=64, n_process=-1)</code> que paraleliza el tokenizer sobre multiples textos. Orden de magnitud esperado (ilustrativo, mide en tu maquina): procesar en lotes con <code>nlp.pipe(batch)</code> rinde varias veces mas documentos por segundo que llamar al modelo documento por documento. <code>n_process=-1</code> usa todos los cores disponibles, pero cada proceso paga el costo de IPC; con textos muy cortos o poca carga dejalo en 1.</p>
 <pre><code class="language-python">from collections.abc import Iterable, Iterator
 
 
@@ -551,8 +556,9 @@ def tokenize_stream(
 
     backend = TokenizerFactory.make("spacy")
     nlp = backend._nlp  # type: ignore[attr-defined]
-    # nlp.pipe retorna Doc, convertimos a TokenizedDoc preservando src.
-    for src, doc in zip(texts, nlp.pipe(texts, batch_size=batch_size)):
+    # nlp.pipe retorna Doc (y consume texts una sola vez); doc.text es el src.
+    for doc in nlp.pipe(texts, batch_size=batch_size):
+        src = doc.text
         tokens = [
             Token(
                 text=t.text,
@@ -599,15 +605,15 @@ def tokenize_stream(
     def hit_rate(self) -&gt; float:
         total = self.hits + self.misses
         return self.hits / total if total &gt; 0 else 0.0</code></pre>
-<p>El trade-off real: el cache te da 3-5x speedup cuando el hit rate supera 60%; por debajo de 30% es RAM desperdiciada. Monitorea <code>hit_rate</code> y desactiva si cae.</p>
+<p>El trade-off real: el cache paga cuando el hit rate es alto (digamos por encima de 60%); por debajo de 30% es RAM desperdiciada. Monitorea <code>hit_rate</code> y desactiva si cae.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Tokenizacion es la unica capa de tu pipeline de NLP donde un caracter cambia silenciosamente el comportamiento del modelo. spaCy te da precision nativa en espanol; NLTK te da portabilidad sin descarga de modelos grandes. Ninguno de los dos es objetivamente mejor — son herramientas para contextos distintos.</p>
 <p><strong>Checklist de audit antes de entrenar</strong>:</p>
 <ul>
   <li>Tu tokenizador maneja los caracteres con tilde (<code>a</code>, <code>e</code>, <code>n</code>) como letras, no como pre/postfijo? Si no, tienes un bug latente.</li>
-  <li>El TTR medio de tu corpus esta en un rango esperado para tu dominio? 0.05-0.15 en chat, 0.15-0.25 en news, 0.25-0.40 en literatura.</li>
+  <li>El TTR (o mejor, el MATTR con ventana fija) de tu corpus esta en un rango esperado para tu dominio? Compara siempre con el mismo tamano de ventana: el TTR crudo baja cuanto mas texto tienes.</li>
   <li>La tasa de OOV en evaluacion es menor al 15%? Si no, estas entrenando sobre una distribucion que no es la de inferencia.</li>
-  <li>Tienes un placeholder <code>__URL__</code> y <code>__EMAIL__</code> en el pipeline? Si no, cada email en tu corpus es un mini-vocabulario a memorizar inutilmente.</li>
+  <li>Tienes un placeholder para URLs y para emails (<code>URLTOKEN</code>, <code>EMAILTOKEN</code>) en el pipeline? Si no, cada email en tu corpus es un mini-vocabulario a memorizar inutilmente.</li>
   <li>Tu tokenizer corre en menos de 5 ms por documento? Si no, vas a tener cuello de botella en inferencia bajo carga.</li>
 </ul>
 <p>Hagale pues al factory pattern de la seccion 4 y dejate de escribir tokenizacion inline en cada script. Tu yo del futuro te lo va a agradecer cuando cambies de backend un domingo a las 11pm y no tengas que reescribir medio pipeline.</p>

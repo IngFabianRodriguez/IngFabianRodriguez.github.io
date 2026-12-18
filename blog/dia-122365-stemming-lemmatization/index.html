@@ -124,17 +124,17 @@ nav {
   <article class="article-body">
 <h2>Introduccion: Cuando "corrio", "corre", "corriendo" y "correra" te revientan la busqueda</h2>
 <p>Te lo voy a decir directo: si tu pipeline de busqueda, clasificacion o RAG trata cada forma verbal como una palabra distinta, te va a ir como a mi en 2019 cuando meti un indice de Elasticsearch sin normalizar y el recall cayo al 40%. No hay fiesta.</p>
-<p>Mira el problema real: en un corpus de soporte tecnico en espanol de 50,000 tickets, la palabra "factura" aparece en mas de 1,800 formas distintas: "facturacion", "facturar", "facture", "facturas", "facturaria", "facturo", "facturamos", "facturaramos"... Una busqueda por "como facturar" no encontraba tickets donde el cliente escribio "mi facturacion" porque el sistema trataba las dos como lexemas distintos. La solucion no fue un modelo mas grande: fue reducir todas esas variantes a una raiz comun antes de indexar.</p>
+<p>Mira el problema real: en un corpus de soporte tecnico en espanol de 50,000 tickets, la palabra "factura" aparece en decenas de formas distintas (y mas con typos): "facturacion", "facturar", "facture", "facturas", "facturaria", "facturo", "facturamos", "facturaramos"... Una busqueda por "como facturar" no encontraba tickets donde el cliente escribio "mi facturacion" porque el sistema trataba las dos como lexemas distintos. La solucion no fue un modelo mas grande: fue reducir todas esas variantes a una raiz comun antes de indexar.</p>
 <p>Ahi entra stemming y lemmatization. Suenan parecidos, no son lo mismo, y usarlos mal es peor que no usarlos. En este articulo te voy a mostrar la matematica detras, como spaCy los implementa internamente y un sistema production-ready que arme para normalizar queries en un pipeline RAG que procesa ~10K documentos al dia.</p>
 <h2>1. Que es Stemming/Lemmatization?</h2>
 <h3>1.1 La analogia cotidiana: el mostrador de la drogueria</h3>
 <p>Imaginate el mostrador de una drogueria colombiana de barrio. El senor que atiende tiene en la cabeza un mapeo brutal: cuando vos le pedis "acetaminofen", "paracetamol", "APAP", "Tylenol" o "4-acetamidofenol", el siempre sabe que estan hablando de la misma pastilla y va al mismo estante. Cuando le decis "Dolorsito", sabe que eso es ibuprofeno infantil y va a otro cajon. Cuando le decis "aspirinita", sabe que es acido acetilsalicilico de baja dosis.</p>
 <p>Eso es lemmatizacion: una operacion que mapea multiples formas superficiales (los nombres comerciales, los nombres quimicos, las abreviaturas) a una forma canonica o lemma (el principio activo, la palabra del diccionario). El droguero no recorta mecanicamente las palabras: usa conocimiento morfologico y, a veces, contexto ("para ninos" vs "para adultos").</p>
-<p>Un stemmer, en cambio, seria como un robot tonto al lado del droguero que unicamente conoce reglas de sufijo: "todo lo que termine en -ina quitalo y queda la raiz". Eso funciona a veces y produce desastres otras: "aspirina" se queda en "aspir" (raiz que no existe en espanol), "cafeina" se queda en "caf" (que ademas es otra palabra completamente diferente).</p>
+<p>Un stemmer, en cambio, seria como un robot tonto al lado del droguero que unicamente conoce reglas de sufijo: "todo lo que termine en -ina quitalo y queda la raiz". Eso funciona a veces y produce desastres otras: "aspirina" se queda en "aspir" (raiz que no existe en espanol), "cafeina" se queda en "cafe" (que ademas es otra palabra completamente diferente).</p>
 <p>La diferencia clave:</p>
 <ul>
   <li><strong>Stemming</strong>: $S: V \to V'$ por reglas de sufijo. Rapido, sin contexto, produce tallos que a veces no son palabras reales.</li>
-  <li><strong>Lemmatization</strong>: $L: V \times C \to \Sigma^*$ donde $C$ es el contexto morfologico (POS tag). Mas lento, usa lookup + reglas, siempre produce palabras del diccionario.</li>
+  <li><strong>Lemmatization</strong>: $L: V \times C \to \Sigma^*$ donde $C$ es el contexto morfologico (POS tag). Mas lento, usa lookup + reglas, casi siempre produce palabras del diccionario.</li>
 </ul>
 <h3>1.2 La matematica formal</h3>
 <p>Definamos formalmente. Sea $V$ el vocabulario de surface forms (palabras tal como aparecen en el texto) y $V'$ el vocabulario reducido (tallos o lemas). Para un corpus de tamano $N$ tokens:</p>
@@ -143,33 +143,33 @@ nav {
 $$m(w) = |\{(V_i, C_i) : w \in [C](VC)^m[V]\}|$$
 <p>donde $[C]$ es una secuencia opcional de consonantes, $V$ una secuencia de vocales. Ejemplos:</p>
 <ul>
-  <li>$m(\text{trouble}) = 2$ porque $\text{tr(ou)(bl)e}$ tiene dos pares VC</li>
+  <li>$m(\text{troubles}) = 2$ porque $\text{tr(oubl)(es)}$ tiene dos pares VC</li>
   <li>$m(\text{trees}) = 1$ porque $\text{tr(ee)s}$ tiene un solo par VC</li>
 </ul>
-<p>Las reglas de Porter son pares $(\text{suffix} \to \text{replacement}, \text{condition})$ donde la condicion es una cota sobre $m(w)$ y/o presencia de subsecuencias. Ejemplos del Snowball Spanish stemmer:</p>
-$$\text{uciones} \to \text{ucion} \quad \text{si } m(w) > 0$$
-$$\text{aciones} \to \text{acion} \quad \text{si } m(w) > 0$$
+<p>Las reglas de Porter son pares $(\text{suffix} \to \text{replacement}, \text{condition})$ donde la condicion es una cota sobre $m(w)$ y/o presencia de subsecuencias. Ejemplos de reglas del Snowball Spanish stemmer (que en realidad usa las regiones R1/R2/RV en vez de $m(w)$ para decidir si un sufijo se puede cortar):</p>
+$$\text{uciones} \to \text{u} \quad \text{si el sufijo esta en R2}$$
+$$\text{aciones} \to \varepsilon \quad \text{(se elimina) si el sufijo esta en R2}$$
 <p>El algoritmo Porter aplica 5 etapas secuenciales, cada una con un conjunto de reglas cuya condicion incluye una cota inferior sobre $m(w)$. Esto garantiza que solo se recortan sufijos en palabras "suficientemente complejas", evitando recortes agresivos en palabras cortas.</p>
 <p><strong>Lemmatization como lookup indexado:</strong></p>
 $$L(w, p) = \begin{cases} \text{lookup}(w, p) & \text{si } (w, p) \in D \\ \text{morph}(w, p) & \text{si no} \end{cases}$$
 <p>donde $w \in V$ es la forma superficial, $p \in P = \{\text{NOUN}, \text{VERB}, \text{ADJ}, \text{ADV}, \ldots\}$ es la POS tag, $D \subseteq V \times P \to \Sigma^*$ es el diccionario morfologico y $\text{morph}$ es el analizador morfologico de respaldo (reglas de sufijo + desinencias del espanol: $-ar, -er, -ir, -ando, -iendo, -ado, -ido, -mente, \ldots$).</p>
 <p><strong>Metrica de compresion de vocabulario:</strong></p>
 $$\rho = 1 - \frac{|V'|}{|V|}$$
-<p>Para un corpus en espanol tipico:</p>
+<p>Para un corpus en espanol tipico (ordenes de magnitud ilustrativos, medilos en tu corpus):</p>
 <ul>
-  <li>Stemming (Porter/Snowball): $\rho \approx 0.30$ a $0.40$</li>
-  <li>Lemmatization: $\rho \approx 0.45$ a $0.55$</li>
+  <li>Stemming (Porter/Snowball): $\rho$ del mismo orden o algo mayor que lemmatization, porque es mas agresivo (a costa de mas errores)</li>
+  <li>Lemmatization: $\rho \approx 0.30$ a $0.55$</li>
 </ul>
-<p>Esto se traduce directamente en tamano de indice y recall. Una reduccion del 50% en vocabulario suele acompanarse de un 15-25% de mejora en recall@k en busqueda lexical.</p>
+<p>Esto se traduce directamente en tamano de indice y en recall: menos formas distintas por concepto significa que una query encuentra mas documentos relevantes en busqueda lexical.</p>
 <h2>2. Como spaCy resuelve esto por vos</h2>
 <p>spaCy integra el lemmatizer como un componente del pipeline que viene DESPUES del tagger, porque necesita POS tags para desambiguar:</p>
 <pre><code class="language-text">Texto crudo
    |
    v
-[tokenizer]      divide en tokens (no incluye el punto final como token)
+[tokenizer]      divide en tokens (el punto final tambien es un token)
    |
    v
-[tagger]         asigna POS tag (VERB, NOUN, ADJ, ...)
+[tagger]         asigna POS tag (VERB, NOUN, ADJ, ...); en es_core_news es el morphologizer
    |
    v
 [lemmatizer]     consulta lookup(w, pos) o aplica reglas morfologicas
@@ -181,18 +181,18 @@ $$\rho = 1 - \frac{|V'|}{|V|}$$
 Doc object</code></pre>
 <p>El lemmatizer de spaCy (<code>spacy.pipeline.Lemmatizer</code>) usa dos fuentes:</p>
 <ol>
-  <li><strong>Lookup tables</strong> cargadas desde el directorio <code>lemmatizer/</code> del modelo entrenado. Para <code>es_core_news_sm</code> contiene ~30,000 entradas (forma, POS) $\to$ lemma. Es una tabla hash en memoria: $O(1)$ por lookup.</li>
+  <li><strong>Lookup tables</strong> cargadas desde el directorio <code>lemmatizer/</code> del modelo entrenado. Para espanol son entradas (forma, POS) $\to$ lemma. Es una tabla hash en memoria: $O(1)$ por lookup.</li>
 </ol>
 <ol>
   <li><strong>Reglas morfologicas</strong> definidas en <code>lemmatizer/rules.py</code>. Para espanol, las reglas principales son:</li>
 </ol>
 <ul>
-  <li>Verbos en $-ar$: suprime $-ar, -aba, -aban, -ando, -ado$</li>
-  <li>Verbos en $-er$: suprime $-er, -ia, -ian, -iendo, -ido$</li>
-  <li>Verbos en $-ir$: suprime $-ir, -ia, -ian, -iendo, -ido$</li>
-  <li>Sustantivos/adjetivos: $-mente \to$ base, plurales $-s$</li>
+  <li>Verbos en $-ar$: reemplaza $-aba, -aban, -ando, -ado$ por $-ar$</li>
+  <li>Verbos en $-er$: reemplaza $-ia, -ian, -iendo, -ido$ por $-er$</li>
+  <li>Verbos en $-ir$: reemplaza $-iendo, -ido$ por $-ir$ ($-ia$ es ambiguo con $-er$, por eso hace falta el diccionario)</li>
+  <li>Sustantivos/adjetivos: plural $-s$ a singular (los adverbios en $-mente$ quedan igual, como en la salida de abajo)</li>
 </ul>
-<p>Si el lookup falla, se aplican las reglas en orden de especificidad (las mas largas primero). La consulta es por token: <code>token.lemma_</code> ejecuta internamente <code>lemmatizer.lemmatize(token)</code> que resuelve a <code>lookup[token.norm_, token.pos_]</code> con fallback a las reglas morfologicas.</p>
+<p>Si el lookup falla, se aplican las reglas en orden de especificidad (las mas largas primero). El lemma lo calcula el componente lemmatizer cuando el <code>Doc</code> pasa por el pipeline y queda guardado en <code>token.lemma_</code>; despues leerlo es solo acceder a un atributo.</p>
 <h2>3. spaCy: Uso Directo y Casos de Control Fino</h2>
 <p>Lo basico:</p>
 <pre><code class="language-python">import spacy
@@ -316,18 +316,17 @@ class MorphologyService:
         self.batch_size = batch_size
         self.n_process = n_process
 
-    @classmethod
-    def get_nlp(cls) -&gt; Language:
-        if cls._nlp is None:
-            cls._nlp = spacy.load("es_core_news_sm")
-        return cls._nlp
+    def get_nlp(self) -&gt; Language:
+        if self._nlp is None:
+            self._nlp = spacy.load(self.model_name)
+        return self._nlp
 
     def lemmatize_batch(self, req: LemmaBatchRequest) -&gt; LemmaBatchResponse:
         nlp = self.get_nlp()
         t0 = time.perf_counter()
 
         # Si solo necesitamos lemas, deshabilitamos parser y NER.
-        # Reduce ~3x el tiempo por doc en `es_core_news_sm`.
+        # Reduce bastante el tiempo por doc (varias veces, segun el modelo).
         disable = ["parser", "ner"]
         docs = list(
             nlp.pipe(
@@ -456,10 +455,10 @@ for q, toks in zip(queries, resp.documents):
     print(f"Q: {q!r:42}  Lemas: {lemmas}")</code></pre>
 <p>Salida esperada (verificacion numerica):</p>
 <pre><code class="language-text">Q: 'como facturar un servicio'              Lemas: ['facturar', 'servicio']
-Q: 'quiero ver mi facturacion'             Lemas: ['querer', 'ver', 'facturar']
-Q: 'facturas pendientes'                    Lemas: ['facturar', 'pendiente']
+Q: 'quiero ver mi facturacion'             Lemas: ['querer', 'ver', 'facturacion']
+Q: 'facturas pendientes'                    Lemas: ['factura', 'pendiente']
 Q: 'como puedo facturar hoy'                Lemas: ['poder', 'facturar']</code></pre>
-<p>Las 4 queries colapsan a <code>facturar</code> como token compartido. Sin lemmatization tendriamos 4 terminos distintos en el indice BM25 y perderiamos recall entre queries equivalentes.</p>
+<p>Ojo con esto: la lemmatization une <code>facturar</code> de las queries 1 y 4, pero <code>facturacion</code> (sustantivo) y <code>factura</code> (sustantivo) siguen siendo lemas distintos de <code>facturar</code> (verbo): el lemma conserva la categoria gramatical. Unir las tres en una sola raiz es trabajo de un stemmer (Snowball las lleva a <code>factur</code>). Por eso en busqueda a veces se combinan: lemmatization para precision, stemming para recall.</p>
 <h3>Caso 2: Feature engineering para clasificacion</h3>
 <pre><code class="language-python">docs = [
     "el producto llego danado",
@@ -472,12 +471,13 @@ resp = service.lemmatize_batch(req)
 
 vocab = sorted({t.lemma for toks in resp.documents for t in toks})
 print("Vocabulario lemmatizado:", vocab)
-# Esperado: ['danado', 'envio', 'llegar', 'pedido', 'retrasar', 'roto']
-# vs vocabulario original:  ['llego', 'danado', 'mi', 'pedido', 'nunca',
-#                            'llegaron', 'el', 'envio', 'se', 'retraso',
-#                            'cosas', 'rotas']
-# Reduccion: 12 -&gt; 6 tokens (50% compresion, rho = 0.50)</code></pre>
-<p>Esa compresion se traduce directamente en tamano del vocabulario de features del clasificador. Con 100K tickets pasamos de 80K a 35K features utiles.</p>
+# Esperado (aprox., depende del modelo y de la lista de stopwords):
+#   ['cosa', 'danado', 'envio', 'llegar', 'pedido', 'producto', 'retrasar', 'roto']
+# vs vocabulario original sin stopwords:
+#   ['producto', 'llego', 'danado', 'pedido', 'envio', 'retraso',
+#    'llegaron', 'cosas', 'rotas']
+# Reduccion: 9 -&gt; 8 tipos (rho ~ 0.11): en un corpus de juguete casi no se nota</code></pre>
+<p>En un corpus de juguete la compresion es minima, pero con miles de tickets se traduce directamente en menos features para el clasificador, porque cada verbo aparece conjugado de muchas formas.</p>
 <h3>Caso 3: Deteccion de drift morfologico en corpus vivo</h3>
 <pre><code class="language-python"># Comparar compresion entre dos snapshots temporales
 def compression_over_snapshots(service, snapshot_a: list[str], snapshot_b: list[str]) -&gt; tuple[float, float]:
@@ -497,7 +497,7 @@ doc1 = nlp("el pescado estaba fresco")
 assert doc1[1].lemma_ == "pescado"   # NOUN -&gt; 'pescado'
 
 doc2 = nlp("el nino ha pescado en el rio")
-assert doc2[2].lemma_ == "pescar"    # VERB -&gt; 'pescar'
+assert doc2[3].lemma_ == "pescar"    # VERB -&gt; 'pescar'
 
 # Caso problematico: oracion ambigua con OCR ruidoso
 doc3 = nlp("compramos p3scado en la plaza")
@@ -522,7 +522,7 @@ DOMAIN = {"pescado": "pescado", "facture": "facturar", "soporte": "soporte"}
 print([(t.text, t.pos_, t.lemma_) for t in doc])
 # [('vivo', 'VERB', 'vivir'), ('en', 'ADP', 'en'),
 #  ('Nueva', 'PROPN', 'Nuevo'), ('York', 'PROPN', 'York'), ...]
-# 'Nueva' se lematiza a 'Nuevo' porque PROPN cae al fallback de reglas.</code></pre>
+# Segun el modelo, 'Nueva' puede salir lematizada como 'Nuevo': el lemma de un PROPN no siempre se respeta.</code></pre>
 <p><strong>Deteccion</strong>: contar tokens consecutivos con <code>pos_ == "PROPN"</code>. Si $> 1$ en promedio y tu caso de uso es geo o entidades, hay problema.</p>
 <p><strong>Soluciones</strong>:</p>
 <ol>
@@ -559,10 +559,14 @@ print([(t.text, t.pos_, t.lemma_) for t in doc])
     "deploy": "despliegue",
 }
 
+import re
+
+
 def normalize_synonyms(text: str) -&gt; str:
     out = text
     for surface, canonical in SYNONYMS.items():
-        out = out.replace(surface, canonical)
+        # \b evita reemplazar dentro de otras palabras ("ia" en "facturaria").
+        out = re.sub(rf"\b{re.escape(surface)}\b", canonical, out)
     return out</code></pre>
 <ol>
   <li>Post-procesamiento: si <code>token.lemma_ == token.text.lower()</code> y esta en tu lista de siglas conocidas, reemplazalo manualmente despues del pipeline.</li>
@@ -585,16 +589,16 @@ t0 = time.perf_counter()
 with nlp.select_pipes(disable=["parser", "ner"]):
     docs_minimo = list(nlp.pipe(textos, batch_size=128))
 print(f"Minimo:   {(time.perf_counter() - t0) * 1000:.0f} ms")</code></pre>
-<p>Medicion en maquina i7-10700 single thread: ~580 docs/s con pipeline completo, ~1640 docs/s con solo-lemma. Casi 3x de speedup por un cambio de 2 lineas.</p>
+<p>Orden de magnitud esperado (ilustrativo, mide en tu maquina): apagar parser y NER hace el pipeline varias veces mas rapido, porque son los componentes mas caros. Mucho speedup por un cambio de 2 lineas.</p>
 <h3>Optimizacion 2: paralelizar con <code>nlp.pipe(n_process=N)</code></h3>
 <pre><code class="language-python"># Single process (baseline)
 docs = list(nlp.pipe(textos, batch_size=128, n_process=1))
 
-# Multi process: escala casi lineal hasta n_process = cores - 1
+# Multi process: puede escalar casi lineal hasta n_process = cores - 1
 docs = list(nlp.pipe(textos, batch_size=128, n_process=4))</code></pre>
 <p><strong>Trade-off importante</strong>: con <code>n_process > 1</code> spaCy serializa los Docs con pickle entre workers. Custom components que escriban a estado compartido (como un cache) rompen en paralelo. Si necesitas cache en paralelo, usa <code>multiprocessing.Manager().dict()</code> o precomputa el cache antes de paralelizar.</p>
 <h3>Optimizacion 3: cache de lemas frecuentes por (text, pos)</h3>
-<p>El lookup interno de spaCy ya es $O(1)$, pero en corpus con repeticion alta (tickets, FAQs, templates) podes evitar re-procesar chunks identicos:</p>
+<p>El lookup interno de spaCy ya es $O(1)$, pero en corpus con repeticion alta (tickets, FAQs, templates) podes evitar trabajo repetido. Este cache por token es solo la idea base:</p>
 <pre><code class="language-python">class MorphologyServiceWithCache(MorphologyService):
     def __init__(self, *args, cache_size: int = 50_000, **kwargs):
         super().__init__(*args, **kwargs)
@@ -626,22 +630,22 @@ docs = list(nlp.pipe(textos, batch_size=128, n_process=4))</code></pre>
                 )
             )
         return result</code></pre>
-<p>Para 50K tickets de soporte con ~30% de repeticion de queries frecuentes, este cache ahorra cerca del 40% del tiempo total de procesamiento.</p>
+<p>Ojo: este cache por token no ahorra el costo de <code>nlp(text)</code>, porque el lemma ya se calculo cuando lo consultas. El ahorro real de tiempo viene de cachear a nivel de texto completo (por hash) <strong>antes</strong> de llamar a <code>nlp</code>, en corpus con mucha repeticion (tickets, FAQs, templates). Mide el ahorro con tu hit rate real.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Resumen tecnico de lo que cubrimos:</p>
 <ul>
   <li><strong>Stemming</strong> es recorte mecanico de sufijos; rapido pero produce formas no-diccionario. Util cuando no tienes POS tagger y necesitas velocidad bruta sobre corpus muy grandes.</li>
   <li><strong>Lemmatization</strong> es lookup morfologico condicionado por POS tag; mas lento pero semantico. Util cuando recall y precision importan mas que latencia cruda.</li>
   <li><strong>spaCy</strong> expone <code>token.lemma_</code> con $O(1)$ amortizado gracias al lookup table interno + fallback a reglas morfologicas del espanol.</li>
-  <li>La <strong>compression ratio</strong> $\rho$ entre 0.30 y 0.55 es tipica en espanol. Si obtienes $\rho < 0.20$ casi seguro estas lematizando mal (muchos nombres propios inflando $V'$ o modelo demasiado pequeno).</li>
-  <li>En pipelines RAG, normalizar queries antes de embedear mejora recall en busqueda hybrid (BM25 + dense). El BM25 se beneficia directo; el dense embedding mejora porque menos formas superficiales significa menos ruido en la representacion.</li>
+  <li>La <strong>compression ratio</strong> $\rho$ entre 0.30 y 0.55 es tipica en espanol. Si obtienes $\rho < 0.20$ en un corpus grande, revisa que no estes lematizando mal (muchos nombres propios inflando $V'$ o modelo demasiado pequeno).</li>
+  <li>En pipelines RAG, normalizar queries antes de embedear mejora recall en busqueda hybrid (BM25 + dense). El BM25 se beneficia directo; para el dense embedding normalmente <strong>no</strong> lematizas, porque esos modelos se entrenaron con texto natural y lemas sueltos pueden degradar la representacion (pruebalo con tu set de evaluacion).</li>
 </ul>
 <p><strong>Mini-checklist antes de meter lemmatization a produccion</strong>:</p>
 <ol>
   <li>Verificar que el modelo (<code>es_core_news_sm/md/lg</code>) tiene el tagger activo y resuelve correctamente la polisemia basica de tu dominio.</li>
   <li>Medir $\rho$ sobre un corpus representativo de minimo 5K documentos. Si $\rho < 0.20$, hay problema.</li>
   <li>Detectar y manejar entidades multi-palabra (<code>PROPN</code> consecutivos) antes de lematizar.</li>
-  <li>Deshabilitar parser y NER cuando no se necesitan: 3x speedup gratis.</li>
+  <li>Deshabilitar parser y NER cuando no se necesitan: varias veces mas rapido gratis.</li>
   <li>Benchmar con <code>nlp.pipe(..., n_process=cores-1)</code> y medir docs/segundo reales.</li>
 </ol>
 <p>Codigo de cierre que resume todo lo que vimos:</p>
@@ -660,12 +664,12 @@ with nlp.select_pipes(disable=["parser", "ner"]):
 for original, doc in zip(textos, docs):
     lemas = [t.lemma_ for t in doc if t.is_alpha and not t.is_stop]
     print(f"{original!r:25} -&gt; {lemas}")</code></pre>
-<p>Salida:</p>
+<p>Salida esperada (aprox.; depende de la version del modelo y de la lista de stopwords):</p>
 <pre><code class="language-text">'facturamos ayer'          -&gt; ['facturar', 'ayer']
 'facturare manana'         -&gt; ['facturar', 'manana']
 'facturando siempre'       -&gt; ['facturar', 'siempre']</code></pre>
 <p>Tres formas verbales distintas, un solo lemma. Tu indice BM25 trata las tres como el mismo termino y el recall sube sin haber tocado el modelo de embeddings.</p>
-<p>Pilas con esto la proxima vez que estes a punto de meter un RAG sobre texto en espanol sin normalizar: lemmatizar bien es la diferencia entre un recall del 60% y uno del 85%, y la inversion en codigo es de un dia. Si tu corpus es de soporte al cliente en espanol, esto es literalmente lo primero que deberias tener resuelto antes de pelearte con el chunking strategy o el retriever.</p>
+<p>Pilas con esto la proxima vez que estes a punto de meter un RAG sobre texto en espanol sin normalizar: lemmatizar bien puede mover el recall de forma notable, y la inversion en codigo es de un dia. Si tu corpus es de soporte al cliente en espanol, esto es literalmente lo primero que deberias tener resuelto antes de pelearte con el chunking strategy o el retriever.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-121365-tokenizacion/">Anterior</a>

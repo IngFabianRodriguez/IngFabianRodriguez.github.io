@@ -164,12 +164,12 @@ $$C_t = f_t \odot C_{t-1} + i_t \odot g_t$$
 <p>Finalmente, el hidden state que se entrega al mundo exterior:</p>
 $$h_t = o_t \odot \tanh(C_t)$$
 <p>La $\tanh$ sobre $C_t$ comprime el cell state al rango $(-1, 1)$ antes de que el output gate lo filtre. Esto es lo que el gerente ve en la reunion de manana: $h_t$.</p>
-<p>Las cuatro matrices recurrentes $W_f, W_i, W_g, W_o$ tienen cada una tamano $H \times (H + D)$. PyTorch las concatena para hacer una sola multiplicacion: <code>weight_hh_l0</code> de tamano $4H \times (H+D)$ y <code>weight_ih_l0</code> de tamano $4H \times D$. Para $H=256$ y $D=128$ eso son aproximadamente $4 \cdot 256 \cdot (256 + 128) + 4 \cdot 256 \cdot 128 \approx 525\text{k}$ parametros solo en la primera capa (mas los biases).</p>
+<p>Las cuatro matrices recurrentes $W_f, W_i, W_g, W_o$ tienen cada una tamano $H \times (H + D)$. PyTorch las concatena para hacer una sola multiplicacion: <code>weight_hh_l0</code> de tamano $4H \times H$ y <code>weight_ih_l0</code> de tamano $4H \times D$. Para $H=256$ y $D=128$ eso son $4 \cdot 256 \cdot 256 + 4 \cdot 256 \cdot 128 = 393{,}216$ parametros en la primera capa (mas 2,048 de biases: 395,264 en total).</p>
 <h2>2. Como torch.nn.LSTM resuelve esto por vos</h2>
 <p><code>torch.nn.LSTM</code> no implementa las ecuaciones a mano en Python. Cuando le pasas un tensor que cabe en GPU, PyTorch dispara <code>torch.backends.cudnn.rnn</code> que internamente llama a <code>cudnnRNNForward</code> con un grafo precompilado para LSTM. Eso significa tres cosas que deberias saber:</p>
-<p><strong>1. El flatten de parametros.</strong> Desde PyTorch 2.0 existe <code>flatten_parameters()</code>. Cuando llamas a esto (o cuando LSTM lo hace internamente al primer forward en GPU), los cuatro pares $(W_f, b_f), (W_i, b_i), (W_g, b_g), (W_o, b_o)$ se copian a un unico buffer contiguo en memoria en orden <code>weight_ih_l0</code>, <code>weight_hh_l0</code>, <code>bias_ih_l0</code>, <code>bias_hh_l0</code>. Esto es requisito para que cuDNN los consuma: si tu modelo vive en CPU o no se aplana, PyTorch cae a un kernel propio mas lento.</p>
+<p><strong>1. El flatten de parametros.</strong> Existe <code>flatten_parameters()</code>. Cuando llamas a esto (o cuando LSTM lo hace internamente al primer forward en GPU), los cuatro pares $(W_f, b_f), (W_i, b_i), (W_g, b_g), (W_o, b_o)$ se copian a un unico buffer contiguo en memoria en orden <code>weight_ih_l0</code>, <code>weight_hh_l0</code>, <code>bias_ih_l0</code>, <code>bias_hh_l0</code>. Esto es requisito para que cuDNN los consuma: si tu modelo vive en CPU o no se aplana, PyTorch cae a un kernel propio mas lento.</p>
 <pre><code class="language-python">lstm = nn.LSTM(input_size=128, hidden_size=256).cuda()
-lstm.flatten_parameters()  # obligatorio si cargas state_dict sin forward previo
+lstm.flatten_parameters()  # recomendado si reasignas parametros a mano
 print(lstm._flat_weights[0].data_ptr() == lstm.weight_ih_l0.data_ptr())  # True</code></pre>
 <p><strong>2. Diagrama del flujo interno.</strong> Internamente, cuDNN reconoce el patron LSTM y compila un kernel especifico:</p>
 <pre><code class="language-text">x_t (D)  ─┐
@@ -180,7 +180,7 @@ C_{t-1} ─► [×] ◄── f_t      ─────────────�
                               i_t ─► g_t ─► [×]──┘             ▲
                                                                   │
                                             o_t ─────────────────┘</code></pre>
-<p><strong>3. Variantes que cuDNN entiende.</strong> <code>bidirectional=True</code>, <code>num_layers > 1</code>, <code>dropout > 0</code> entre capas, y <code>proj_size > 0</code> (LSTMP, la variante con proyeccion de Sak et al. 2014). Cualquier combinacion de esas corre en cuDNN siempre que el input este en GPU, los pesos sean contiguos y <code>flatten_parameters()</code> se haya llamado. Si te sales de eso, PyTorch cae al backend "aten" y pierdes entre 3x y 8x de velocidad.</p>
+<p><strong>3. Variantes que cuDNN entiende.</strong> <code>bidirectional=True</code>, <code>num_layers > 1</code>, <code>dropout > 0</code> entre capas, y <code>proj_size > 0</code> (LSTMP, la variante con proyeccion de Sak et al. 2014). Cualquier combinacion de esas corre en cuDNN siempre que el input este en GPU, los pesos sean contiguos y <code>flatten_parameters()</code> se haya llamado. Si te sales de eso, PyTorch cae al backend "aten" y pierdes velocidad (el factor depende del hardware y del tamano del modelo).</p>
 <h2>3. torch.nn.LSTM: Uso Directo y Casos de Control Fino</h2>
 <p>El API minima es directa pero tiene un monton de gotchas que me han mordido en produccion.</p>
 <pre><code class="language-python">import torch
@@ -205,7 +205,7 @@ output, (hn, cn) = lstm(x, (h0, c0))
 # output: (B, T, num_directions * H) si batch_first=True
 # hn, cn: (num_layers * num_directions, B, H)</code></pre>
 <p>Tres cosas que nadie te dice en el README:</p>
-<p><strong>(a)</strong> El hidden state que inicializas (<code>h0</code>) no es opcional si quieres reproducibilidad. Si lo omites, PyTorch lo inicializa en ceros y eso es valido, pero cualquier seed que uses con <code>h0</code> aleatorio da resultados distintos entre corridas. En testing esto te revienta.</p>
+<p><strong>(a)</strong> El hidden state inicial (<code>h0</code>) es opcional: si lo omites, PyTorch lo inicializa en ceros, que es lo mas reproducible. Un <code>h0</code> aleatorio (como en el ejemplo) da resultados distintos entre corridas si no fijas la seed. En testing esto te revienta.</p>
 <p><strong>(b)</strong> <code>dropout</code> solo se aplica entre capas, no dentro del paso recurrente. Si pones <code>dropout=0.5</code> esperando regularizar la recurrencia, no lo hace. Para dropout recurrente real necesitas <code>LockedDropout</code> de AWD-LSTM o <code>nn.Dropout</code> aplicado por separado en cada timestep.</p>
 <p><strong>(c)</strong> El truco de inicializacion del forget gate bias a 1 (Jozefowicz et al. 2015) es production-critical. Por defecto <code>nn.LSTM</code> inicializa todos los biases a $\mathcal{U}(-\sqrt{k}, \sqrt{k})$ con $k = 1/H$. Eso hace que el forget gate arranque cerca de 0.5, lo cual le mete un factor multiplicativo de 0.5 al cell state en cada paso. En 50 timesteps eso es $0.5^{50} \approx 8.9 \times 10^{-16}$. Forget gate muerto = memoria muerta.</p>
 <pre><code class="language-python">def init_forget_bias_to_one(lstm: nn.LSTM) -&gt; None:
@@ -272,8 +272,8 @@ from .types import TaggerConfig, TokenEmbed, TaggedSpan, Tag
 
 class LSTMCRFHead(nn.Module):
     """
-    LSTM bidireccional + clasificador lineal sobre h_t.
-    Init forget-bias=1 (Jozefowicz).
+    LSTM bidireccional + clasificador lineal sobre h_t (sin capa CRF:
+    el nombre es historico). Init forget-bias=1 (Jozefowicz).
     """
 
     def __init__(self, cfg: TaggerConfig) -&gt; None:
@@ -376,7 +376,7 @@ def gradient_norm_report(model: torch.nn.Module) -&gt; dict[str, float]:
 
 
 def spectral_norm_recurrent(lstm: nn.LSTM) -&gt; float:
-    """||W_hh||_2 estimado por power iteration (10 iteraciones)."""
+    """||W_hh||_2 del bloque del forget gate, por power iteration (10 iteraciones)."""
     norm = 0.0
     for name, p in lstm.named_parameters():
         if "weight_hh_l0" in name:
@@ -421,17 +421,18 @@ model = LSTMForecaster()
 opt = torch.optim.Adam(model.parameters(), lr=1e-2)
 loss_fn = nn.MSELoss()
 
-# Verificacion numerica: con ventana 24 y H=32 deberia converger a MSE ~ 0.05-0.08
+# Verificacion numerica: con ventana 24 y H=32 el MSE de entrenamiento baja a ~0.10-0.12
+# (el ruido tiene varianza 0.3^2 = 0.09, ese es el piso irreducible)
 for epoch in range(50):
     pred = model(X)
     loss = loss_fn(pred, y)
     opt.zero_grad()
     loss.backward()
-    nn.utils.clip_grad_norm_(model.parameters(), 1.0)  # sin esto diverge
+    nn.utils.clip_grad_norm_(model.parameters(), 1.0)  # seguro contra picos de gradiente
     opt.step()
     if epoch % 10 == 0:
         print(f"epoch {epoch:2d} | mse {loss.item():.4f}")
-# Salida esperada en epoch 40-50: mse entre 0.04 y 0.08</code></pre>
+# Salida esperada en epoch 40-50: mse entre 0.10 y 0.12</code></pre>
 <p><strong>Caso 2: Inferencia del servicio de tagging.</strong></p>
 <pre><code class="language-python"># Configuracion realista: sentence-transformers (all-MiniLM-L6-v2) -&gt; LSTM -&gt; tagger
 emb_dim = 384
@@ -445,7 +446,7 @@ cfg = TaggerConfig(
 )
 model = LSTMCRFHead(cfg)
 total_params = sum(p.numel() for p in model.parameters())
-# Conteo: LSTM bidir ~ 524k + clasificador 514 = ~524,826 parametros
+# Conteo: LSTM bidir 526,336 (con biases) + clasificador 514 = 526,850 parametros
 
 service = SequenceTaggerService(
     model=model,
@@ -470,12 +471,12 @@ opt = torch.optim.Adam(model.parameters(), lr=1e-2)
 x = torch.randn(32, 100, 10)
 for step in range(500):
     out, _ = model(x)
-    loss = out.norm()  # cualquier loss que retropropgue hara explotar
+    loss = out.norm()  # loss artificial: en este setup NO da NaN (probado en PyTorch 2.x); plantilla para vigilar
     opt.zero_grad(); loss.backward(); opt.step()
     if torch.isnan(loss):
         print(f"NaN en step {step}")
         break</code></pre>
-<p>Lo que pasa: el gradiente retropropaga por 100 timesteps multiplicando $\|W_{hh}\|_2$ en cada paso. Cuando $\|W_{hh}\|_2 > 1$ (lo cual pasa rapido sin init cuidadosa), en 50 pasos el gradiente crece como $1.4^{50} \approx 7.1 \times 10^{7}$. Cualquier desalineacion numerica en fp16 lo convierte en NaN.</p>
+<p>Lo que pasa: el gradiente retropropaga por 100 timesteps multiplicando $\|W_{hh}\|_2$ en cada paso. Cuando $\|W_{hh}\|_2 > 1$ (lo cual pasa rapido sin init cuidadosa), en 50 pasos el gradiente crece como $1.4^{50} \approx 2.0 \times 10^{7}$, mas que el maximo de fp16 (65,504), asi que en fp16 termina en inf/NaN. En un LSTM la rama aditiva del cell state atenua esto, por eso es mas tipico de una RNN plain.</p>
 <p>Deteccion:</p>
 <pre><code class="language-python">grads = [p.grad.norm().item() for p in model.parameters() if p.grad is not None]
 print(f"max grad norm: {max(grads):.2f}, min: {min(grads):.2f}")
@@ -509,22 +510,22 @@ def probe_forget_activation(model: nn.LSTM, x: torch.Tensor) -&gt; float:
   <li>Verificar que <code>batch_first=True</code> y las dimensiones de <code>h0</code> coincidan con <code>num_layers * num_directions</code>.</li>
   <li>Reducir <code>num_layers</code>: a veces 1 capa LSTM con $H=256$ le gana a 4 capas con $H=64$ porque esta ultima subentrena por capacidad insuficiente.</li>
 </ol>
-<p><strong>Bug 3: Inferencia es 10x mas lenta de lo esperado.</strong></p>
+<p><strong>Bug 3: Inferencia es mucho mas lenta de lo esperado.</strong></p>
 <p>Causa: no estas en cuDNN. PyTorch cae al backend lento cuando:</p>
 <ul>
   <li>El modelo esta en CPU (cuDNN solo aplica a GPU).</li>
-  <li><code>flatten_parameters()</code> nunca se llamo (modelo cargado en modo <code>eval()</code> desde checkpoint sin pasar por forward).</li>
+  <li>Los pesos dejaron de ser un bloque contiguo (por ejemplo, reasignaste parametros a mano o replicaste el modelo) y no llamaste <code>flatten_parameters()</code>.</li>
   <li>Los tensores de peso no son contiguos.</li>
 </ul>
 <pre><code class="language-python">lstm = nn.LSTM(64, 128).cuda()
 # ... cargar pesos ...
-lstm.flatten_parameters()  # obligatorio despues de cargar state_dict
+lstm.flatten_parameters()  # recomendado si los pesos dejaron de ser contiguos
 lstm.eval()
 # Verificacion rapida:
 assert lstm.weight_hh_l0.is_contiguous(), "Params no contiguos, no ira por cuDNN"</code></pre>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>Opt 1: Packed sequences cuando hay padding variable.</strong></p>
-<p>Si tu batch tiene secuencias de longitud muy distinta (e.g. 20 y 800 tokens), <code>nn.LSTM</code> con padding a 800 desperdicia el 97% de los FLOPs en tokens <code>&lt;pad></code>. Empaqueta:</p>
+<p>Si tu batch tiene secuencias de longitud muy distinta (e.g. 20 y 800 tokens), <code>nn.LSTM</code> con padding a 800 desperdicia el 97.5% del computo de la secuencia corta en tokens <code>&lt;pad></code>. Empaqueta:</p>
 <pre><code class="language-python"># En el forward del modelo:
 lengths = mask.sum(dim=1).cpu()
 packed = nn.utils.rnn.pack_padded_sequence(
@@ -534,7 +535,7 @@ packed_out, _ = self.encoder(packed)
 out, _ = nn.utils.rnn.pad_packed_sequence(
     packed_out, batch_first=True,
 )</code></pre>
-<p>Trade-off: el codigo se complica (necesitas tracking de lengths) y el autograd a veces es menos estable. Pero en benchmarks reales sobre texto, packed sequences son <strong>2x a 4x mas rapidas</strong> que con padding ingenuo, y la memoria GPU cae casi linealmente con la longitud promedio real.</p>
+<p>Trade-off: el codigo se complica (necesitas tracking de lengths). Pero cuando las longitudes varian mucho, packed sequences pueden ser <strong>varias veces mas rapidas</strong> que con padding ingenuo (el factor depende de tu distribucion de longitudes y del hardware), porque no calculas sobre el padding.</p>
 <p><strong>Opt 2: LSTMP (proyeccion) cuando H recurrente es grande.</strong></p>
 <p>Si necesitas un cell state rico de $H=1024$ pero un hidden recurrente mas pequeno, los pesos recurrentes bajan drasticamente:</p>
 <pre><code class="language-python">lstm = nn.LSTM(
@@ -544,15 +545,16 @@ out, _ = nn.utils.rnn.pad_packed_sequence(
     num_layers=1,
 )
 # Sin proj_size: 4 * 1024^2 = 4,194,304 params recurrentes
-# Con proj_size=256: 4 * 1024 * 256 = 1,048,576 params recurrentes (4x menos)</code></pre>
-<p>Trade-off: <code>proj_size > 0</code> solo funciona en GPU con cuDNN y solo con <code>num_layers=1</code> o sin dropout entre capas en algunas versiones de PyTorch. Verifica tu version antes de deployar. Ademas, la capacidad de memoria larga sigue siendo $H=1024$, solo cambias el ancho del hidden state que circula.</p>
+# Con proj_size=256: 4 * 1024 * 256 = 1,048,576 en weight_hh (4x menos),
+# mas la matriz de proyeccion weight_hr_l0 de 256 x 1024 = 262,144</code></pre>
+<p>Trade-off: <code>proj_size > 0</code> agrega la matriz de proyeccion <code>weight_hr_l0</code> y cambia las formas: <code>hn</code> y <code>output</code> usan <code>proj_size</code> pero <code>cn</code> conserva <code>hidden_size</code>, asi que ajusta <code>h0</code>/<code>c0</code> y las capas siguientes. Ademas, la capacidad de memoria larga sigue siendo $H=1024$, solo cambias el ancho del hidden state que circula.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Resumen rapido de lo que tenes que internalizar:</p>
 <ul>
   <li><strong>LSTM no es magia</strong>: es una celda con cuatro matrices que aprende forget, input y output gating. El cell state $C_t$ es aditivo, no multiplicativo, y eso rompe el vanishing gradient.</li>
   <li><strong>El init del forget gate bias a 1.0 es production-critical</strong>. Sin eso, tu LSTM arranca como una RNN plain que olvida todo en 30 pasos.</li>
   <li><strong><code>clip_grad_norm_(1.0)</code> es obligatorio</strong>. Sin esto, cualquier LSTM con mas de 50 timesteps puede explotar numericamente.</li>
-  <li><strong><code>flatten_parameters()</code> despues de cargar checkpoint</strong> si quieres cuDNN. Si no, pagas 5x de latencia en inference.</li>
+  <li><strong><code>flatten_parameters()</code></strong> si los pesos dejaron de ser contiguos y quieres cuDNN a toda velocidad. Si no, pagas latencia extra en inference.</li>
 </ul>
 <p>Mini-checklist antes de mandar LSTM a produccion:</p>
 <table>
@@ -565,7 +567,7 @@ out, _ = nn.utils.rnn.pad_packed_sequence(
 <tbody>
 <tr>
   <td>Forget bias inicializado a 1</td>
-  <td><code>assert (model.weight_ih_l0[H:2H] == 1.0).all()</code></td>
+  <td><code>assert (model.bias_ih_l0[H:2*H] == 1.0).all()</code></td>
 </tr>
 <tr>
   <td>Gradiente recortado</td>
@@ -585,7 +587,7 @@ out, _ = nn.utils.rnn.pad_packed_sequence(
 </tr>
 </tbody>
 </table>
-<p>LSTM en 2026 no es la herramienta de moda, pero sigue siendo la unica opcion robusta para secuencias muy largas en CPU/edge, para series temporales multivariadas pequenas, y para cualquier caso donde transformers sean overkill en memoria. Si sabes lo que estas haciendo, te salva el pellejo donde un transformer de 7B te lo revienta.</p>
+<p>LSTM en 2026 no es la herramienta de moda, pero sigue siendo una opcion robusta para secuencias muy largas en CPU/edge, para series temporales multivariadas pequenas, y para cualquier caso donde transformers sean overkill en memoria. Si sabes lo que estas haciendo, te salva el pellejo donde un transformer de 7B te lo revienta.</p>
 <p>Parcero, si llegaste hasta aca y te explota un LSTM en prod, ya sabes donde mirar primero. Esa vaina del forget bias me costo 11 horas en un deploy un sabado a las 2am, no quiero que te pase a vos. 🔥</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
