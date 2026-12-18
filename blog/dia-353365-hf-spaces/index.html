@@ -124,23 +124,29 @@ nav {
 <h2>📐 Scaling Laws: La Teoría</h2>
 <p>El paper "Training Compute-Optimal Large Language Models" (Hoffmann et al., 2022) estableció que para un presupuesto de compute fijo, existe un tamaño óptimo de modelo y cantidad de datos. La relación fundamental es:</p>
 
-<pre><code class="language-python"># Loss como función de compute, parámetros y tokens
-# L(compute) ∝ compute^(-0.05)  # Power law
-# L(parameters) ∝ parameters^(-0.07)
-# L(tokens) ∝ tokens^(-0.07)
+<pre><code class="language-python">import math
 
-# La ley de Chinchilla: para minimizar loss con compute C
-# N_opt ∝ C^0.48  (parámetros óptimos)
-# D_opt ∝ C^0.52  (tokens óptimos)
+# Loss como función de compute, parámetros y tokens
+# Leyes de potencia de Kaplan et al. (2020), cuando los otros factores no limitan:
+# L(compute) ∝ compute^(-0.05)
+# L(parameters) ∝ parameters^(-0.076)
+# L(tokens) ∝ tokens^(-0.095)
+
+# La ley de Chinchilla: para minimizar loss con compute C, parámetros y tokens
+# crecen casi por igual (el paper reporta exponentes entre 0.46 y 0.54 según el método)
+# N_opt ∝ C^0.5  (parámetros óptimos)
+# D_opt ∝ C^0.5  (tokens óptimos)
+# Con C = 6·N·D y D ≈ 20·N  ->  N_opt = sqrt(C / 120)
 
 def chinchilla_optimal(compute_budget_flops):
     """
     Dado un budget de compute en FLOPs, calcula los parámetros
     y tokens óptimos según Hoffmann et al. 2022.
     """
-    # Constantes del paper de Chinchilla
-    N_opt = 1.07 * (compute_budget_flops / 6) ** 0.48
-    D_opt = 1.97 * (compute_budget_flops / 6) ** 0.52
+    # Regla de Chinchilla: C = 6*N*D con D ≈ 20*N  ->  N = sqrt(C / 120)
+    tokens_per_param = 20
+    N_opt = math.sqrt(compute_budget_flops / (6 * tokens_per_param))
+    D_opt = tokens_per_param * N_opt
     
     return {
         "optimal_parameters": int(N_opt),
@@ -148,12 +154,13 @@ def chinchilla_optimal(compute_budget_flops):
         "ratio_D_to_N": D_opt / N_opt  # ~20 tokens por parámetro
     }
 
-# Ejemplo: GPT-3 con ~3.14e23 FLOPs
+# Ejemplo: el compute de entrenamiento de GPT-3 (~3.14e23 FLOPs) repartido según Chinchilla
 result = chinchilla_optimal(3.14e23)
 print(f"Parámetros óptimos: {result['optimal_parameters']:,.0f}")
 print(f"Tokens óptimos: {result['optimal_tokens']:,.0f}")
 print(f"Ratio D/N: {result['ratio_D_to_N']:.1f}")
-# Output: ~67B parámetros, ~1.4T tokens, ratio ~20</code></pre>
+# Output: ~51B parámetros, ~1.0T tokens, ratio 20
+# (con el compute de Chinchilla, 5.76e23 FLOPs, sale ~69B parámetros y ~1.4T tokens)</code></pre>
 
 <h2>🔬 La Fórmula del Compute</h2>
 <p>El compute total para entrenar un modelo sigue esta aproximación:</p>
@@ -182,7 +189,7 @@ def tokens_from_compute(compute_budget, parameters):
     """Dado compute y parámetros, cuántos tokens caben?"""
     return compute_budget / (6 * parameters)
 
-# Ejemplo: Si tienes 1B USD para entrenar (asumiendo ~1e23 FLOPs por dólar)
+# Ejemplo: un presupuesto de 1e23 FLOPs (unas 3 veces menos que GPT-3)
 compute_budget = 1e23  # FLOPs
 model_params = 70e9  # 70B parámetros
 
@@ -198,7 +205,7 @@ print(f"  Tokens posibles: {tokens_possible:,.0f}")</code></pre>
 SCALING_STRATEGIES = {
     "Kaplan (antes)": {
         "description": "Más parámetros, menos datos",
-        "ratio_D_per_N": 0.1,  # 10 tokens por parámetro
+        "ratio_D_per_N": 1.7,  # ~1.7 tokens por parámetro (300B / 175B)
         "example": "GPT-3: 175B params, 300B tokens"
     },
     "Chinchilla (óptimo)": {
@@ -208,7 +215,7 @@ SCALING_STRATEGIES = {
     },
     "Massive scaling": {
         "description": "Más datos que Chinchilla sugiere",
-        "ratio_D_per_N": 50,  # Overtraining deliberado
+        "ratio_D_per_N": 1875,  # Overtraining deliberado (15T / 8B): se paga más entrenamiento para abaratar la inferencia
         "example": "Llama 3: 8B params, 15T tokens"
     }
 }
@@ -219,7 +226,6 @@ def compute_waste(strategy_params, strategy_tokens, actual_compute):
     El óptimo de Chinchilla minimiza loss para un compute dado.
     """
     optimal_tokens = strategy_params * 20  # Ratio Chinchilla
-    optimal_params = strategy_tokens / 20
     
     # Si tenemos más tokens de los óptimos, estamos overtraining
     # Si tenemos menos, estamos undertraining
@@ -236,20 +242,21 @@ def compute_waste(strategy_params, strategy_tokens, actual_compute):
 <p><strong>El problema</strong>: Muchas empresas entrenan modelos sin conocer las leyes de scaling. Terminan con modelos que están mal balanceados — o muy sobreentrenados o muy subentrenados.</p>
 <p><strong>La solución</strong>: Antes de entrenar, usa las fórmulas de Chinchilla para planear. Si tienes budget C, distribuye entre N y D correctamente.</p>
 
-<pre><code class="language-python">def plan_training(compute_budget_usd, gpu_flops=312e12):
+<pre><code class="language-python">def plan_training(compute_budget_usd, gpu_flops=989e12, mfu=0.4):
     """
     Planifica un entrenamiento usando scaling laws.
     
     Args:
         compute_budget_usd: Budget en USD
-        gpu_flops: FLOPs por segundo de un H100 (312 TFLOPs/s)
+        gpu_flops: FLOPs por segundo de una H100 (~989 TFLOP/s en BF16 denso)
+        mfu: fraccion del pico que realmente aprovechas (tipico 30-50%)
     
     Returns:
-        Diccionario con parámetros óptimos y costo estimado
+        Diccionario con parametros optimos y costo estimado
     """
-    # H100 aproximadamente $25,000 USD, 312 TFLOPs/s
-    # Entrenamiento típico dura semanas
-    cost_per_flops = 25000 / (gpu_flops * 3600 * 24 * 30)  # USD por FLOP
+    # Modelo de juguete: H100 aprox. 25,000 USD amortizados en 30 dias.
+    # En la practica se alquila por hora; usa tu precio real por GPU-hora.
+    cost_per_flops = 25000 / (gpu_flops * mfu * 3600 * 24 * 30)  # USD por FLOP
     
     total_flops = compute_budget_usd / cost_per_flops
     optimal = chinchilla_optimal(total_flops)
@@ -269,7 +276,7 @@ def compute_waste(strategy_params, strategy_tokens, actual_compute):
 <p><strong>El problema</strong>: Creer que más grande siempre es mejor. Un modelo 1B con datos insuficientes puede ser peor que uno 500M bien entrenado.</p>
 <p><strong>La solución</strong>: El retorno marginal de más parámetros decrece rápido si no tienes suficientes datos. Sigue el ratio de Chinchilla (~20 tokens por parámetro).</p>
 
-<pre><code class="language-python"># Ejemplo real de overscaling
+<pre><code class="language-python"># Ejemplo ilustrativo de overscaling (los valores de loss son inventados para el ejemplo)
 def compare_models():
     models = {
         "Modelo A (overscaled)": {"params": 13e9, "tokens": 100e9, "loss": 2.1},
@@ -297,7 +304,7 @@ def compare_models():
 
 <p>El que sabe de scaling laws tiene la mitad del trabajo hecho. Chingón, ¿no?</p>
 
-<p><em>Nos vemos en el Día 354 donde hablaremos de las implicaciones prácticas: cómo usar estas leyes para decisiones reales de allocate compute y batch sizing.</em></p>
+<p><em>Nos vemos en el Día 354, donde hablamos de SWE-Agent y de los agentes que resuelven issues de GitHub.</em></p>
   </article>
 
   <script>

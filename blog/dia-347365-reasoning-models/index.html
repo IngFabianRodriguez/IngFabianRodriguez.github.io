@@ -128,7 +128,7 @@ nav {
 
 <p>$$P(R | C, T) = \frac{P(C, T | R) \cdot P(R)}{P(C, T)}$$</p>
 
-<p>En la practica, usamos el teorema de Bayes para combinar evidencia de multiples tecnicas. Si tenemos tecnica A (CoT) y tecnica B (ToT), la probabilidad combinada es:</p>
+<p>Bayes nos da el marco condicional, pero para combinar tecnicas lo mas simple es una mezcla lineal de distribuciones (linear opinion pool). Si tenemos tecnica A (CoT) y tecnica B (ToT), la probabilidad combinada es:</p>
 
 <p>$$P(R | C) = \alpha \cdot P(R | C, T_{CoT}) + (1-\alpha) \cdot P(R | C, T_{ToT})$$</p>
 
@@ -381,6 +381,7 @@ from abc import ABC, abstractmethod
 from typing import List, Optional, Dict, Any
 from enum import Enum
 import time
+from dataclasses import dataclass, replace
 
 
 class CacheStrategy(Enum):
@@ -454,8 +455,8 @@ class IntelligentRouter(AdvancedLLMArchitect):
     """
     Router inteligente: selecciona el modelo optimo basado en la complejidad de la tarea.
     
-    Complejidad baja (preguntas simples) -> Modelo pequeno y rapido (GPT-3.5, Llama-7B)
-    Complejidad media -> Modelo mediano (GPT-4, Claude-3-Haiku)
+    Complejidad baja (preguntas simples) -> Modelo pequeno y rapido (GPT-3.5, Claude-3-Haiku, Llama-7B)
+    Complejidad media -> Modelo mediano (GPT-4, Claude-3-Sonnet)
     Complejidad alta (razonamiento complejo) -> Modelo grande (GPT-4-Turbo, Claude-3-Opus)
     
     Matematica del routing:
@@ -464,7 +465,7 @@ class IntelligentRouter(AdvancedLLMArchitect):
     Donde:
         - task_complexity: 0-1 estimado por analisis del prompt
         - latency_requirement: 0-1 (0 = sin prisa, 1 = urgente)
-        - cost_sensitivity: 0-1 (0 =不在乎 costo, 1 = muy在乎)
+        - cost_sensitivity: 0-1 (0 = no importa el costo, 1 = muy sensible al costo)
     """
     
     COMPLEXITY_KEYWORDS = {
@@ -530,7 +531,8 @@ class IntelligentRouter(AdvancedLLMArchitect):
                 normalized_latency = self._estimate_latency(config) / 10.0  # Normalizar a 0-1
                 
                 # Normalizar costo (estimado)
-                normalized_cost = self._estimate_cost(config) / 10.0
+                # Normalizar por el costo maximo del catalogo (0.03 USD por 1K tokens)
+                normalized_cost = min(1.0, self._estimate_cost(config) / 0.03)
                 
                 # Pesos ajustables
                 α, β, γ = 0.4, 0.3, 0.3
@@ -563,9 +565,9 @@ class IntelligentRouter(AdvancedLLMArchitect):
         # clasificacion simplificada
         if any(x in model_name.lower() for x in ["gpt-4-turbo", "claude-3-opus", "claude-3-5-sonnet"]):
             return 0.9
-        elif any(x in model_name.lower() for x in ["gpt-4", "claude-3-sonnet", "claude-3-haiku"]):
+        elif any(x in model_name.lower() for x in ["gpt-4", "claude-3-sonnet"]):
             return 0.7
-        elif any(x in model_name.lower() for x in ["gpt-3.5", "llama-13b", "mistral"]):
+        elif any(x in model_name.lower() for x in ["gpt-3.5", "claude-3-haiku", "llama-13b", "mistral"]):
             return 0.5
         else:
             return 0.3  # Modelos pequenos
@@ -600,8 +602,10 @@ class IntelligentRouter(AdvancedLLMArchitect):
             config = self._select_optimal_model(prompt)
         
         # Intentar con fallback si falla
+        # Los fallback son nombres (str): se convierten en configs del mismo proveedor
         models_to_try = [config] + [
-            m for m in config.fallback_models 
+            replace(config, model=m, fallback_models=[])
+            for m in config.fallback_models
             if m != config.model
         ]
         
@@ -613,7 +617,7 @@ class IntelligentRouter(AdvancedLLMArchitect):
                 latency = (time.time() - start_time) * 1000
                 
                 # Registrar para observabilidad
-                self.usage_stats[model_config.model].append(latency)
+                self.usage_stats.setdefault(model_config.model, []).append(latency)
                 
                 return response
             except Exception as e:
@@ -629,7 +633,7 @@ class IntelligentRouter(AdvancedLLMArchitect):
             content=f"Response from {config.model}",
             model=config.model,
             latency_ms=1500,
-            tokens_used=len(prompt.split()) * 1.3,
+            tokens_used=int(len(prompt.split()) * 1.3),
             cached=False
         )
     
@@ -647,8 +651,7 @@ class IntelligentRouter(AdvancedLLMArchitect):
         return {
             model: {
                 "avg_latency_ms": sum(latencies) / len(latencies) if latencies else 0,
-                "call_count": len(latencies),
-                "total_tokens": sum(latencies) * 1.3  # Estimado
+                "call_count": len(latencies)
             }
             for model, latencies in self.usage_stats.items()
         }
@@ -660,12 +663,12 @@ class CircuitBreaker:
     
     Estados:
     - CLOSED: Operacion normal, todas las llamadas pasan
-    - OPEN: Demasiadas fallas,拒绝了 todas las llamadas inmediatamente
+    - OPEN: Demasiadas fallas, rechaza todas las llamadas inmediatamente
     - HALF_OPEN: Prueba periodica para ver si el servicio se recupero
     
     La matematica del circuit breaker:
         failure_rate = failures / (failures + successes)
-        Si failure_rate > threshold -> abrir circuit
+        Si failure_rate >= threshold (con al menos min_calls llamadas) -> abrir circuit
         Si successes en HALF_OPEN > success_threshold -> cerrar circuit
     """
     
@@ -673,11 +676,13 @@ class CircuitBreaker:
         self,
         failure_threshold: float = 0.5,
         success_threshold: int = 3,
-        timeout_seconds: float = 60.0
+        timeout_seconds: float = 60.0,
+        min_calls: int = 5  # evita abrir el circuit con una sola falla
     ):
         self.failure_threshold = failure_threshold
         self.success_threshold = success_threshold
         self.timeout_seconds = timeout_seconds
+        self.min_calls = min_calls
         
         self.failures = 0
         self.successes = 0
@@ -699,8 +704,13 @@ class CircuitBreaker:
         self.failures += 1
         self.last_failure_time = time.time()
         
+        if self.state == "HALF_OPEN":
+            # Una falla durante la prueba reabre el circuit de inmediato
+            self._open_circuit()
+            return
+        
         total = self.failures + self.successes
-        if total > 0:
+        if total >= self.min_calls:
             failure_rate = self.failures / total
             
             if failure_rate >= self.failure_threshold:
@@ -708,10 +718,11 @@ class CircuitBreaker:
     
     def _open_circuit(self) -> None:
         """Abre el circuit (rejecting all calls)"""
+        failure_rate = self.failures / max(1, self.failures + self.successes)
         self.state = "OPEN"
         self.opening_time = time.time()
         self.successes = 0
-        print(f"Circuit OPENED (failure_rate={self.failures/(self.failures+self.successes):.2%})")
+        print(f"Circuit OPENED (failure_rate={failure_rate:.2%})")
     
     def _close_circuit(self) -> None:
         """Cierra el circuit (allowing calls)"""
@@ -740,10 +751,6 @@ class CircuitBreaker:
         self.state = "HALF_OPEN"
         self.successes = 0
         print("Circuit HALF_OPEN (testing recovery)")
-
-
-from dataclasses import dataclass
-from typing import Optional
 
 
 # Demo del router inteligente
@@ -795,14 +802,14 @@ if __name__ == "__main__":
 <h3>Prompt Caching</h3>
 <p>Si tienes contexto que no cambia entre llamadas (instrucciones del sistema, documentacion), cacheselo:</p>
 
-<p>$$T_{total} = n \cdot T_{inference} + T_{cache\_lookup} \cdot (n-1)$$</p>
+<p>$$T_{total} = T_{inference} + T_{cache\_lookup} \cdot (n-1)$$</p>
 
-<p>Donde <code>n</code> es el numero de requests y <code>T_{cache_lookup}</code> es mucho menor que <code>T_{inference}</code>.</p>
+<p>Donde <code>n</code> es el numero de requests y <code>T_{cache_lookup}</code> es mucho menor que <code>T_{inference}</code>. (Esto aplica a un cache de respuestas repetidas; el prompt caching de los proveedores solo ahorra el procesamiento del prefijo, la generacion se sigue pagando.)</p>
 
 <h3>Batch Processing</h3>
 <p>En lugar de procesar requests uno por uno, agrupalos:</p>
 
-<pre><code class="language-python"># Procesamiento en batch vs secuencial
+<pre><code class="language-python"># Procesamiento en batch vs secuencial (tiempos ilustrativos, no medidos)
 BATCH_STRATEGY = {
     "sequential": {
         "time_per_request": 2.0,  # segundos
@@ -812,7 +819,7 @@ BATCH_STRATEGY = {
     },
     "batch_16": {
         "time_per_batch": 3.0,  # segundos para 16 requests
-        "total_for_100": 3.0 * 7,  # ~19 segundos
+        "total_for_100": 3.0 * 7,  # 100/16 = 7 batches -> 21 segundos
         "pros": ["~10x mas rapido"],
         "cons": ["Latencia inicial mayor"]
     }
@@ -821,9 +828,9 @@ BATCH_STRATEGY = {
 <h3>Speculative Decoding</h3>
 <p>Usa un modelo pequeno para generar candidatos rapidos, y el modelo grande solo para verificarlos:</p>
 
-<p>Speedup = $\frac{T_{large}(n)}{T_{small}(n) + T_{verify}(k)}$</p>
+<p>Speedup esperado = $\frac{1-\alpha^{\gamma+1}}{(1-\alpha)(\gamma c+1)}$</p>
 
-<p>Donde <code>n</code> es la longitud total y <code>k</code> es el numero de tokens verificados.</p>
+<p>Donde <code>α</code> es la tasa de aceptacion de los tokens propuestos, <code>γ</code> cuantos tokens propone el modelo pequeno por paso y <code>c</code> el costo del modelo pequeno relativo al grande. La verificacion se hace en una sola pasada del modelo grande, y la distribucion de salida es identica a la del modelo grande solo.</p>
 
 <h2>Errores Comunes</h2>
 
@@ -836,7 +843,7 @@ BATCH_STRATEGY = {
 <p><strong>La solucion</strong>: Implementar un <code>IntelligentRouter</code> que seleccione el modelo optimo basado en la complejidad de la tarea. Mide la complejidad del prompt y balancea entre costo, latencia y calidad. La formula: <code>model_score = α * complexity_match + β * latency_fit + γ * cost_fit</code>.</p>
 
 <h3>Error 3: Over-Engineering</h3>
-<p><strong>El problema</strong>: Construir una arquitectura de 15 capas con circuit breakers, caches, rate limiters, yfallback a 3 modelos cuando solo necesitas un prompt simple.</p>
+<p><strong>El problema</strong>: Construir una arquitectura de 15 capas con circuit breakers, caches, rate limiters y fallback a 3 modelos cuando solo necesitas un prompt simple.</p>
 <p><strong>La solucion</strong>: Follow the YAGNI principle. Empieza simple, mide donde estan los cuellos de botella reales, y agrega complejidad solo cuando hayas identificado un problema concreto. Un buen pipeline de LLM es el que cumple su objetivo con la menor complejidad posible.</p>
 
 <h2>Resumen y Cierre</h2>

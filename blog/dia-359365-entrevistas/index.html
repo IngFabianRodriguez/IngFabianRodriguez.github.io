@@ -220,8 +220,34 @@ class CircuitBreaker:
         self.state = "CLOSED"  # CLOSED, OPEN, HALF_OPEN
         
     def call(self, func: Callable, *args, **kwargs):
-        """Ejecuta la función con circuit breaker."""
-        
+        """Ejecuta una funcion SINCRONA con circuit breaker."""
+        self._before_call()
+
+        try:
+            result = func(*args, **kwargs)
+            self._on_success()
+            return result
+        except self.expected_exception:
+            self._on_failure()
+            raise
+
+    async def call_async(self, func: Callable, *args, **kwargs):
+        """
+        Version para corrutinas. El `await` va DENTRO del try: si call() solo
+        devolviera la corrutina, la falla ocurriria fuera y el breaker nunca la contaria.
+        """
+        self._before_call()
+
+        try:
+            result = await func(*args, **kwargs)
+            self._on_success()
+            return result
+        except self.expected_exception:
+            self._on_failure()
+            raise
+
+    def _before_call(self):
+        """Rechaza la llamada si el circuit esta OPEN y todavia no toca probar."""
         if self.state == "OPEN":
             # Verificar si es tiempo de probar otra vez
             if self._should_attempt_reset():
@@ -231,14 +257,6 @@ class CircuitBreaker:
                 raise CircuitBreakerOpenError(
                     f"{self.name}: Circuit breaker is OPEN. Call rejected."
                 )
-        
-        try:
-            result = func(*args, **kwargs)
-            self._on_success()
-            return result
-        except self.expected_exception as e:
-            self._on_failure()
-            raise
     
     def _should_attempt_reset(self) -> bool:
         if self.last_failure_time is None:
@@ -343,7 +361,7 @@ class LLMPrometheusMetrics:
         self.latency_window = LatencyWindow(window_size_seconds=self.WINDOW_SECONDS)
         self._lock = threading.Lock()
         
-        # Model pricing (USD por 1M tokens)
+        # Model pricing (USD por 1M tokens; precios de referencia, verifica los vigentes)
         self.model_pricing = {
             "gpt-4o": {"input": 5.0, "output": 15.0},
             "gpt-4o-mini": {"input": 0.15, "output": 0.60},
@@ -458,22 +476,22 @@ class LLMPrometheusMetrics:
 <ul>
 <li>Si tu sistema tiene un MTBF de 720 horas (30 días) y un MTTR de 1 hora</li>
 <li>$$A = \frac{720}{720 + 1} = 0.9986 = 99.86\%$$</li>
-<li>Eso son aproximadamente 1.2 horas de downtime al mes</li>
+<li>Eso es aproximadamente 1 hora de downtime al mes</li>
 </ul>
 <h3>Relación Entre Número de Réplicas y Disponibilidad</h3>
 <p>$$A_{total} = 1 - (1 - A_{single})^n$$</p>
-<p>Donde $n$ es el número de réplicas independientes:</p>
+<p>Donde $n$ es el número de réplicas independientes (si comparten proveedor, región o despliegue, las fallas se correlacionan y la disponibilidad real es mucho menor), partiendo de $A_{single} = 99\%$:</p>
 <ul>
-<li>1 réplica: 99.0% → 87.6 horas de downtime/mes</li>
-<li>2 réplicas: 99.99% → 4.4 horas de downtime/mes</li>
-<li>3 réplicas: 99.999% → 26 minutos de downtime/mes</li>
+<li>1 réplica: 99% → 7.2 horas de downtime/mes</li>
+<li>2 réplicas: 99.99% → ~4.3 minutos de downtime/mes</li>
+<li>3 réplicas: 99.9999% → ~2.6 segundos de downtime/mes</li>
 </ul>
 <blockquote>
-<p>"En producción, la diferencia entre 99% y 99.9% de disponibilidad son 8 horas de downtime al mes. Esa diferencia tiene precio."</p>
+<p>"En producción, la diferencia entre 99% y 99.9% de disponibilidad son unas 6.5 horas de downtime al mes (7.2 horas contra 43 minutos). Esa diferencia tiene precio."</p>
 </blockquote>
 <hr>
 <h2>⚠️ Los 3 Errores Críticos en LLM Production Systems</h2>
-<h3>Error #1: No Diseñar para Producción Desde elInicio</h3>
+<h3>Error #1: No Diseñar para Producción Desde el Inicio</h3>
 <p><strong>El problema:</strong> La mayoría de los equipos construyen su LLM system como si fuera un script de Jupyter. Pegan el API key, hacen unas llamadas, funcionan en pruebas, y deployan. Pero cuando el tráfico real llega, el sistema no aguanta.</p>
 <p>Los problemas específicos incluyen:</p>
 <ul>
@@ -488,9 +506,16 @@ Production LLM Client con todos los patrones necesarios.
 """
 
 import asyncio
+import uuid
+from collections import deque
+from datetime import datetime, timedelta
 from typing import Optional
 import httpx
-from circuit_breaker import CircuitBreaker
+# CircuitBreaker, CircuitBreakerOpenError y Response: definidos en la seccion de arquitectura
+
+
+def generate_request_id() -> str:
+    return str(uuid.uuid4())
 
 
 class ProductionLLMClient:
@@ -567,7 +592,7 @@ class ProductionLLMClient:
         for attempt in range(self.max_retries):
             try:
                 # Circuit breaker check
-                response = await self.circuit_breaker.call(
+                response = await self.circuit_breaker.call_async(
                     self._call_llm_api,
                     prompt,
                     model
@@ -575,7 +600,7 @@ class ProductionLLMClient:
                 return response
                 
             except CircuitBreakerOpenError:
-                # Nointentar, return fallback inmediatamente
+                # No reintentar: devolver el fallback inmediatamente
                 if use_fallback:
                     return self._fallback_response(model, "circuit_breaker_open")
                 raise
@@ -589,8 +614,8 @@ class ProductionLLMClient:
                 
             except httpx.HTTPStatusError as e:
                 last_error = e
-                if e.response.status_code >= 500:
-                    # Error del servidor, retry tiene sentido
+                if e.response.status_code >= 500 or e.response.status_code == 429:
+                    # Error del servidor o rate limit (429): retry con backoff tiene sentido
                     if attempt < self.max_retries - 1:
                         await asyncio.sleep(2 ** attempt)
                     continue
@@ -653,7 +678,11 @@ class ProductionLLMClient:
         while self.request_timestamps and self.request_timestamps[0] < cutoff:
             self.request_timestamps.popleft()
         
-        return len(self.request_timestamps) < self.rate_limit_rpm</code></pre>
+        if len(self.request_timestamps) >= self.rate_limit_rpm:
+            return False
+        
+        self.request_timestamps.append(now)  # sin esto el limite nunca se alcanzaba
+        return True</code></pre>
 <h3>Error #2: No Monitorear el Sistema</h3>
 <p><strong>El problema:</strong> No tienes visibilidad de lo que está pasando. No sabes si el modelo está respondiendo más lento de lo normal, si el error rate está subiendo, o si estás gastando 10 veces más de lo que esperabas.</p>
 <p><strong>El fix:</strong></p>
@@ -728,7 +757,7 @@ class LLMProductionDashboard:
             alerts.append(f"💰 ALERTA: Costo por request elevado (${m['cost_per_request_usd']:.4f})")
         
         return alerts</code></pre>
-<h3>Error #3: No Manejar las Fallas Gritacios</h3>
+<h3>Error #3: No Manejar las Fallas con Gracia</h3>
 <p><strong>El problema:</strong> Cuando algo falla, falla completo. No hay retry, no hay fallback, no hay nada. El usuario se queda viendo una pantalla de error o, peor, la request se pierde en el limbo.</p>
 <p><strong>El fix:</strong></p>
 <pre><code class="language-python">"""
@@ -872,8 +901,8 @@ class ProductionErrorHandler:
         # Reintentar si hay policy para ello
         last_error = error
         for attempt in range(policy.max_retries):
-            if attempt > 0:
-                await self._sleep(policy.retry_delay_seconds * (2 ** (attempt - 1)))
+            # Backoff exponencial con tope de 60 s (sin tope, 10 reintentos de 30 s llegarian a horas)
+            await self._sleep(min(policy.retry_delay_seconds * (2 ** attempt), 60.0))
             
             try:
                 return await operation(*args, **kwargs)
@@ -916,9 +945,9 @@ class ProductionErrorHandler:
 <li><strong>Monitoreo Completo:</strong> Si no mides, no puedes mejorar. Latencia, error rate, costo — todo importa en producción.</li>
 <li><strong>Manejo de Errores:</strong> Los errores van a pasar. La diferencia entre un sistema que sobrevive y uno que se cae es cómo manejas esas fallas.</li>
 </ul>
-<p>La matemática no miente: con 3 réplicas y circuit breakers, puedes pasar de 99% a 99.999% de disponibilidad. Eso es la diferencia entre dormir tranquilo o que te llamen a las 3 de la mañana.</p>
-<p>Mañana en el Día 360 vamos a la segunda parte: cómo escalar estos sistemas cuando el tráfico crece, cómo optimizar costos, y cómo tener planes de backup para cuando todo falla. Eso sí que no se lo pierdan, dove.</p>
-<p>Hasta la próxima, !Pureza! ☕🇨🇴</p>
+<p>La matemática no miente: con 3 réplicas independientes, la fórmula pasa de 99% a 99.9999% de disponibilidad (en la práctica menos, por las fallas correlacionadas). Eso es la diferencia entre dormir tranquilo o que te llamen a las 3 de la mañana.</p>
+<p>Mañana en el Día 360 vamos a la segunda parte: cómo escalar estos sistemas cuando el tráfico crece, cómo optimizar costos, y cómo tener planes de backup para cuando todo falla. Eso sí que no se lo pierdan, parce.</p>
+<p>Hasta la próxima, ¡Pureza! ☕🇨🇴</p>
   </article>
   <script>
     document.getElementById('themeToggle').addEventListener('click', function() {

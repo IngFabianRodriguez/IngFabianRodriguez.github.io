@@ -214,6 +214,17 @@ class LLMLoadBalancer:
         prompt: Optional[str] = None,
         model_requirements: Optional[Dict] = None
     ) -> Optional[ModelReplica]:
+        """Elige una réplica y cuenta la request en su carga (record_request_result la descuenta)."""
+        replica = self._choose_replica(prompt, model_requirements)
+        if replica:
+            replica.current_load += 1
+        return replica
+
+    def _choose_replica(
+        self,
+        prompt: Optional[str] = None,
+        model_requirements: Optional[Dict] = None
+    ) -> Optional[ModelReplica]:
         """
         Selecciona la mejor réplica basado en la estrategia.
         """
@@ -245,7 +256,10 @@ class LLMLoadBalancer:
     
     def _round_robin(self, healthy: List[ModelReplica]) -> ModelReplica:
         """Round robin simple."""
-        return healthy[len(self.routing_metrics.requests_sent) % len(healthy)]
+        # Contador propio: requests_sent solo sube cuando llega un resultado, no al elegir
+        index = getattr(self, "_rr_index", 0)
+        self._rr_index = index + 1
+        return healthy[index % len(healthy)]
     
     def _least_loaded(self, healthy: List[ModelReplica]) -> ModelReplica:
         """Selecciona la réplica con menos carga actual."""
@@ -331,6 +345,7 @@ class LLMLoadBalancer:
             replica.current_load = max(0, replica.current_load - 1)
             
             if success:
+                replica.error_count = 0  # cuenta errores consecutivos, no historicos
                 # Actualizar latencia promedio con exponential moving average
                 if replica.avg_latency_ms == 0:
                     replica.avg_latency_ms = latency_ms
@@ -359,13 +374,14 @@ class LLMLoadBalancer:
                 # Verificar si está sobrecargada
                 if replica.current_load >= replica.max_rpm:
                     replica.is_healthy = False
+                    replica.last_error_time = now  # sin esto, nunca se revive
         
         self.last_health_check = now</code></pre>
 <hr>
 <h2>💾 Caching: La Optimización que más Impacto tiene</h2>
-<p>Voy a ser directo con ustedes: si no estás cacheando las respuestas de tus LLMs, estás tirando la mitad de tu dinero a la basura. Y no lo digo yo, lo dicen las matemáticas. En un sistema típico, entre el 30% y el 60% de las requests son idénticas o muy similares. Cachearlas puede reducir tu costo de API en ese porcentaje.</p>
+<p>Voy a ser directo con ustedes: si no estás cacheando las respuestas de tus LLMs, estás tirando la mitad de tu dinero a la basura. Y no lo digo yo, lo dicen las matemáticas. En muchos sistemas una fracción importante de las requests son idénticas o muy similares (depende mucho del caso de uso: un FAQ bot cachea mucho, un asistente de código casi nada). Cachearlas reduce el costo de API en proporción a tu tasa de hits.</p>
 <pre><code class="language-python">"""
-LLM Response Cache con semantick similarity.
+LLM Response Cache con semantic similarity.
 """
 
 from dataclasses import dataclass, field
@@ -446,9 +462,10 @@ class SemanticCache:
         En producción, esto llamaría al API de embeddings.
         """
         # Placeholder: en producción usar OpenAI embeddings API
-        # oSentence Transformers local
+        # o Sentence Transformers local
         import hashlib
-        # Simular embedding de dimensionality fija
+        # Placeholder: un hash NO es semantico (frases parecidas no dan vectores parecidos);
+        # solo simula un vector de dimension fija
         h = hashlib.sha256(text.encode()).digest()
         return [float(b) / 255.0 for b in h[:32]]
     
@@ -471,6 +488,8 @@ class SemanticCache:
         Retorna la respuesta cacheada si encuentra una coincidencia
         (exacta o semántica), o None si no hay match.
         """
+        # Nota: la temperatura no entra en la llave del cache. Con temperature > 0 una respuesta
+        # cacheada reemplaza una que habria variado: cachea con temperature=0 o acepta esa diferencia.
         # 1. Buscar en cache exacto primero
         prompt_hash = self._hash_prompt(prompt)
         
@@ -605,7 +624,8 @@ class SemanticCache:
 <li>$N_{output}$ = millones de tokens de output</li>
 </ul>
 <h3>Optimización de Costo por Tier</h3>
-<p>$$\text{Costo Optimizado} = \sum_{i} \text{Modelos}_{i} \times \left(\frac{N_{input\_i}}{1M} \times C_{input\_i} + \frac{N_{output\_i}}{1M} \times C_{output\_i}\right)$$</p>
+<p>Donde $i$ recorre los modelos usados y $N$ son tokens (no millones) asignados a cada uno:</p>
+<p>$$\text{Costo Optimizado} = \sum_{i} \left(\frac{N_{input,i}}{10^6} \times C_{input,i} + \frac{N_{output,i}}{10^6} \times C_{output,i}\right)$$</p>
 <p><strong>Ejemplo numérico:</strong></p>
 <pre><code class="language-python">"""
 Calculadora de costos de LLM con optimizaciones.
@@ -680,10 +700,11 @@ def calculate_optimized_cost(
         
         # Aplicar optimizaciones
         if use_caching and cache_hit_rate > 0:
-            # Cache reduce el costo de tokens de output drásticamente
-            cached_output = int(output_tok * cache_hit_rate)
-            actual_output = output_tok - cached_output
+            # Un hit de cache evita la llamada completa: ahorra input Y output
+            actual_input = int(input_tok * (1 - cache_hit_rate))
+            actual_output = int(output_tok * (1 - cache_hit_rate))
         else:
+            actual_input = input_tok
             actual_output = output_tok
         
         # Routing: elegir modelo apropiado por complejidad
@@ -700,12 +721,12 @@ def calculate_optimized_cost(
             model = "gpt-4o"
         
         # Calcular costo optimizado
-        optimized_cost = calculate_base_cost(model, input_tok, actual_output)
+        optimized_cost = calculate_base_cost(model, actual_input, actual_output)
         total_optimized_cost += optimized_cost
         
         # Tracking
         by_model[model]["requests"] += 1
-        by_model[model]["input_tokens"] += input_tok
+        by_model[model]["input_tokens"] += actual_input
         by_model[model]["output_tokens"] += actual_output
         by_model[model]["cost"] += optimized_cost
     
@@ -767,17 +788,17 @@ for model, data in result['by_model'].items():
     if data['requests'] > 0:
         print(f"  {model}: {data['requests']} requests, ${data['cost']:.2f}")</code></pre>
 <blockquote>
-<p>"Un sistema bien optimizado puede reducir costos de LLM en 60-80% sin sacrificar calidad. La clave es: routing inteligente + cache semántico + quantization."</p>
+<p>"En el ejemplo simulado de arriba, routing + cache (35% de hits) baja la factura cerca de 63%, y solo el routing, cerca de 43%. El ahorro real depende de tu mezcla de tareas y de tu tasa de hits, y hay que verificar que la calidad aguante."</p>
 </blockquote>
 <hr>
 <h2>🔄 Backup Plans: Cuando Todo Falla, Tener un Plan B</h2>
-<p>Y vamos a cerrar con algo que la mayoría ignora: qué pasa cuando tu proveedor principal de LLM se cae. No si, cuando. GPT-4 tuvo un outage de 3 horas hace unos meses. Anthropic también. Google también. Si tu sistema depende 100% de un solo proveedor y ese proveedor se cae, tu producto se cae. Y eso le puede costar a tu empresa miles o millones de dólares.</p>
+<p>Y vamos a cerrar con algo que la mayoría ignora: qué pasa cuando tu proveedor principal de LLM se cae. No si, cuando. Todos los grandes proveedores han tenido caídas de varias horas. Si tu sistema depende 100% de un solo proveedor y ese proveedor se cae, tu producto se cae. Y eso le puede costar a tu empresa miles o millones de dólares.</p>
 <pre><code class="language-python">"""
 Multi-Provider LLM Client con failover automático.
 """
 
 from dataclasses import dataclass, field
-from typing import List, Optional, Dict, Callable
+from typing import Any, List, Optional, Dict, Callable
 from enum import Enum
 from datetime import datetime, timedelta
 import logging
@@ -796,7 +817,7 @@ class ProviderStatus(Enum):
 class LLMProvider:
     """Un proveedor de LLM."""
     name: str
-    client: any  # Cliente API del proveedor
+    client: Any  # Cliente API del proveedor
     priority: int = 1  # 1 = más preferido
     status: ProviderStatus = ProviderStatus.UNTESTED
     last_success: Optional[datetime] = None
@@ -900,7 +921,7 @@ class MultiProviderLLMClient:
                 # Éxito: actualizar estado del proveedor
                 provider.last_success = datetime.now()
                 provider.consecutive_failures = 0
-                if provider.status == ProviderStatus.DEGRADED:
+                if provider.status in (ProviderStatus.DEGRADED, ProviderStatus.UNTESTED):
                     provider.status = ProviderStatus.HEALTHY
                 
                 self.current_provider = provider
@@ -1091,7 +1112,7 @@ def route_request(complexity: int, routing_config: dict) -> str:
     else:
         return routing_config["expensive_model"]
 
-# Números reales de ahorro
+# Cálculo ilustrativo de ahorro (mezcla de tareas simulada, no medida en un sistema real)
 ROUTING_CALCULATION = {
     "tasks": {
         "simple": {"count": 70000, "pct": 0.70},  # Clasificar, extraer, QA simple
@@ -1107,7 +1128,8 @@ ROUTING_CALCULATION = {
     }
 }
 
-# Savings con routing inteligente: ~65% de ahorro vs usar GPT-4o para todo</code></pre>
+# En el ejemplo simulado: ~43% de ahorro solo con routing, y ~63% con routing + cache de 35%,
+# frente a usar GPT-4o para todo</code></pre>
 <h3>Error #3: No Tener Backup Plans</h3>
 <p><strong>El problema:</strong> Depender 100% de un solo proveedor. Cuando ese proveedor se cae, tu producto está down y no hay nada que puedas hacer.</p>
 <p><strong>El fix:</strong></p>
@@ -1149,13 +1171,13 @@ MULTI_PROVIDER_SETUP = {
 <h2>📋 Resumen y Cierre Colombiano</h2>
 <p>Y ahí se los dejo, parcero. Día 360 y cubrimos la segunda parte de LLM Production Systems con todo lo que necesitan para escalar sin perder la camisa:</p>
 <ul>
-<li><strong>Load Balancing Inteligente:</strong> No todo es round-robin. Para LLMs importa la latencia, el costo y la carga. Una buena estrategia de routing puede mejorar throughput en 40%.</li>
-<li><strong>Caching Semántico:</strong> 30-60% de las requests son similares o idénticas. Cachearlas puede reducir tu factura de API a la mitad sin sacrificar calidad.</li>
-<li><strong>Optimización de Costos:</strong> Routing inteligente por complejidad + caching + el modelo correcto para cada tarea = 60-80% de ahorro.</li>
+<li><strong>Load Balancing Inteligente:</strong> No todo es round-robin. Para LLMs importa la latencia, el costo y la carga. Una buena estrategia de routing puede mejorar el throughput (cuánto, depende de tu carga).</li>
+<li><strong>Caching Semántico:</strong> 30-60% de las requests son similares o idénticas. Cachearlas recorta una parte importante de tu factura de API (proporcional a tu tasa de hits).</li>
+<li><strong>Optimización de Costos:</strong> Routing inteligente por complejidad + caching + el modelo correcto para cada tarea: en el ejemplo, ~63% de ahorro.</li>
 <li><strong>Backup Plans:</strong> Si no tienes múltiples proveedores y failover automático, cuando tu proveedor se caiga (que se va a caer), tu sistema se cae con él.</li>
 </ul>
 <p>Y miren, desde esta lonja y esta tierra de oportunidades donde uno aprende a estirar el peso, eso mismo aplica aquí: no necesitan GPUs de <span class="usd">$</span>100,000 para correr LLMs en producción. Necesitan arquitectura inteligente, caching agresivo, y saber qué modelo usar para cada tarea. Eso es lo que diferencia un equipo que gasta <span class="usd">$</span>50K al mes de uno que gasta <span class="usd">$</span>10K haciendo básicamente lo mismo.</p>
-<p>Mañana empezamos la última semana de este viaje de 365 días. Vamos a cerrar con broche de oro, dove. ☕🇨🇴</p>
+<p>Mañana empezamos la última semana de este viaje de 365 días. Vamos a cerrar con broche de oro, parce. ☕🇨🇴</p>
   </article>
 
   <script>

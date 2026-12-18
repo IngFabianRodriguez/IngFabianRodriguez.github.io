@@ -133,13 +133,13 @@ nav {
 </ul>
 <p>La matematica detras es elegante. Si antes teniamos:</p>
 <p>$$P(y|x) = \prod_{i=1}^{n} P(y_i|y_{&lt;i}, x)$$</p>
-<p>Ahora incorporate explicitamente el reasoning:</p>
+<p>Ahora incorporamos explicitamente el reasoning:</p>
 <p>$$P(y, r|x) = P(r|x) \cdot P(y|x, r)$$</p>
-<p>donde $r$ representa la cadena de razonamiento intermedias. El modelo no solo predice $y$, sino que genera explicitamente los steps de reasoning $r$ que lo justifican.</p>
+<p>donde $r$ representa la cadena de razonamiento intermedia. El modelo no solo predice $y$, sino que genera explicitamente los steps de reasoning $r$ que lo justifican.</p>
 <h3>2. Constitutional AI y RLHF Evolved</h3>
 <p>Anthropic popularizo el concepto de Constitutional AI, donde el modelo aprende principios de comportamiento a traves de auto-supervision guiada por un conjunto de reglas (la "constitucion"). Esto ha evolucionado hacia:</p>
 <ul>
-<li><strong>Hybrid Approaches</strong>: Combinacion de RLHF con规则的-based safety constraints</li>
+<li><strong>Hybrid Approaches</strong>: Combinacion de RLHF con safety constraints basadas en reglas (rule-based)</li>
 <li><strong>Dynamic constitutions</strong>: Principios que evolucionan based on feedback</li>
 <li><strong>Interpretability-guided alignment</strong>: Usando mechanistic interpretability para verificar comportamientos</li>
 </ul>
@@ -151,19 +151,19 @@ nav {
 <li>El resultado: capacidad de un modelo dense de $N$ parameters por el costo computacional de activar solo $K$</li>
 </ul>
 <p>La formula de eficiencia:</p>
-<p>$$\text{FLOPs por token} = 2 \cdot D_{\text{model}} \cdot K \cdot \text{num\_active\_experts}$$</p>
-<p>vs. $2 \cdot D_{\text{model}}$ para dense models — un ahorro dramatico en inference.</p>
+<p>$$\text{FLOPs}_{\text{FFN}} \approx 2 \cdot K \cdot P_{\text{expert}}$$</p>
+<p>donde $P_{\text{expert}}$ son los parametros de un experto. Un modelo denso con los mismos parametros totales gastaria $2 \cdot N \cdot P_{\text{expert}}$ en esas capas: un ahorro de $N/K$ veces (en Mixtral 8x7B, $N=8$ y $K=2$, o sea 4x en las capas feed-forward) — un ahorro dramatico en inference. Ojo: los $N$ experts igual tienen que caber en memoria.</p>
 <hr>
 <h2>Frameworks para Implementar Research Reciente</h2>
 <p>Ahora si, al codigo. Vamos a ver como implementar estas tecnicas con frameworks modernos.</p>
 <h3>Framework 1: DSPy — Declarative Self-Improving LLM Programs</h3>
-<p>DSPy (de Stanford NLP) es el framework mas importante que ha salido en el ultimo ano para trabajar con LLMs. Originalmente lo mencione cuando hablamos de ella en el dia 284, pero aqui va una version mas advanced.</p>
+<p>DSPy (de Stanford NLP) es el framework mas importante que ha salido en el ultimo ano para trabajar con LLMs. Aqui va una version mas advanced.</p>
 <pre><code class="language-python">import dspy
-from dspy import ChainOfThought, Thought
+from dspy import ChainOfThought
 
-# Configure DSPy con tu modelo preferido
-colbert = dspy.ColBERTv2(url='http://0.0.0.0:8890')
-dspy.settings.configure(colbert=colbert, lm='openai/gpt-4-turbo')
+# Configure DSPy con tu modelo preferido (la API key va en la variable de entorno)
+lm = dspy.LM('openai/gpt-4-turbo')
+dspy.configure(lm=lm)
 
 # Ejemplo: Chain of Thought con DSPy
 class ReasoningQA(dspy.Module):
@@ -177,14 +177,17 @@ class ReasoningQA(dspy.Module):
         result = self.cot(question=question)
         return result.answer
 
-# Para problemas mas complejos: Tree of Thoughts
+# Para problemas mas complejos: una version simplificada de Tree of Thoughts.
+# Ojo: es best-of-N (N ramas independientes + un evaluador), no un ToT completo con
+# expansion y poda por niveles (por eso `depth` no se usa). Y como DSPy cachea llamadas
+# iguales, para ramas distintas hace falta temperature > 0 y evitar el cache.
 class TreeOfThoughts(dspy.Module):
     def __init__(self, num_branches=3, depth=3):
         super().__init__()
         self.num_branches = num_branches
         self.depth = depth
         self.generate = dspy.Predict('problem -> solution')
-        self.evaluate = dspy.Predict('problem, solution -> score')
+        self.evaluate = dspy.Predict('problem, solution -> score: float')
     
     def forward(self, problem):
         solutions = []
@@ -192,47 +195,35 @@ class TreeOfThoughts(dspy.Module):
         for _ in range(self.num_branches):
             thought = self.generate(problem=problem)
             score = self.evaluate(problem=problem, solution=thought.solution)
-            solutions.append((thought.solution, score.score))
+            solutions.append((thought.solution, float(score.score)))
         
         # Retorna la mejor solucion segun el evaluator
         return max(solutions, key=lambda x: x[1])</code></pre>
 <p>Lo powerful de DSPy es que no solo ejecutas prompts — defines programas que pueden ser compilados y optimizados automaticamente. El framework trata los prompts como weights que pueden ser tuned via tu training data.</p>
 <h3>Framework 2: Outlines — Structured Generation</h3>
 <p>Para cuando necesitas output estructurado (JSON, Pydantic models, regex), Outlines es el framework de referencia:</p>
-<pre><code class="language-python">from outlines import models, generate, json, samplers
-
-# Configura el modelo
-model = models.openai("gpt-4-turbo")
-
-# Genera JSON estructurado sin post-processing
-@json(model)
-def extract_entities(text: str) -> list[dict]:
-    """Extrae entidades nombradas del texto."""
-    return [
-        {"name": str, "type": str, "confidence": float}
-    ]
-
-# O con Pydantic para schemas mas complejos
+<pre><code class="language-python">import outlines
 from pydantic import BaseModel, Field
 
+# Outlines necesita acceso a los logits para enmascarar tokens, asi que corre sobre
+# modelos locales (transformers, vLLM, llama.cpp), no sobre una API cerrada como OpenAI.
+# API de Outlines 0.x; en 1.x cambia (outlines.from_transformers): revisa la documentacion.
+model = outlines.models.transformers("mistralai/Mistral-7B-Instruct-v0.2")
+
+# Schema con Pydantic: el modelo solo puede generar JSON que lo cumpla
 class ResearchSummary(BaseModel):
     main_claim: str = Field(description="Reclamo principal del paper")
     methodology: str = Field(description="Metodologia usada")
     limitations: list[str] = Field(description="Limitaciones mencionadas")
     score: float = Field(description="Score de calidad 0-10", ge=0, le=10)
 
-@json(model, schema=ResearchSummary)
-def summarize_paper(paper_text: str) -> ResearchSummary:
-    """Resume un paper de investigacion."""
-    pass
+summarizer = outlines.generate.json(model, ResearchSummary)
+summary = summarizer("Resume este paper de investigacion:\n" + paper_text)
 
-# Para generation con constraints de regex
-@samplers.multinomial(model)
-@json(model)
-def generate_code_snippet(language: str, task: str) -> str:
-    """Genera codigo para una tarea especifica."""
-    return str  # El output sera codigo valido</code></pre>
-<p>Outlines厉害之处: hace generation condicionada a nivel de token, no post-hoc. Esto significa que el modelo solo genera tokens validos segun tu schema desde el inicio, sin retry loops ni correccion de JSON malformed.</p>
+# Generation con constraints de regex (por ejemplo, un celular colombiano)
+phone_gen = outlines.generate.regex(model, r"\+57 3\d{2} \d{3} \d{4}")
+phone = phone_gen("Genera un numero de celular de ejemplo: ")</code></pre>
+<p>Lo potente de Outlines: hace generation condicionada a nivel de token, no post-hoc. Esto significa que el modelo solo genera tokens validos segun tu schema desde el inicio, sin retry loops ni correccion de JSON malformed.</p>
 <h3>Framework 3: vLLM — High-Throughput Serving</h3>
 <p>Para inference en produccion, vLLM es el estandar actual. Su PagedAttention mechanism revoluciono como hacemos serving de LLMs:</p>
 <pre><code class="language-python">from vllm import LLM, SamplingParams
@@ -271,33 +262,32 @@ for output in outputs:
     print(f"Tokens: {output.outputs[0].token_ids}")
     print("---")
 
-# Para structured output con vLLM + Outlines
-from vllm.engine.arg_utils import EngineArgs
-from vllm.entrypoints.openai.protocol import ChatCompletionRequest
-
-# Streaming response
-outputs_stream = llm.generate(prompts, sampling_params, use_tqdm=True)
-for output in outputs_stream:
-    print(output.outputs[0].text, end="", flush=True)</code></pre>
-<p>vLLM logra throughputs de 10-50x sobre HF inference servers gracias a PagedAttention, que managea el KV cache como paginas de memoria virtual, eliminando fragmentation y permitiendo batch sizes mucho mas grandes.</p>
+# llm.generate() devuelve las salidas completas (con barra de progreso).
+# Para streaming real, levanta el servidor compatible con OpenAI (vllm serve)
+# y llamalo con stream=True.
+outputs = llm.generate(prompts, sampling_params, use_tqdm=True)</code></pre>
+<p>vLLM reporta throughputs de hasta ~24x sobre HF Transformers (segun el paper de PagedAttention) gracias a PagedAttention, que managea el KV cache como paginas de memoria virtual, reduciendo casi a cero la fragmentation y permitiendo batch sizes mucho mas grandes.</p>
 <hr>
 <h2>Errores Comunes en la Implementacion de Research</h2>
 <h3>Error 1: Ignoring Research — Usar Tecnicas Obsoletas sin Razon</h3>
 <p><strong>El problema</strong>: Muchos practitioneros todavia usan prompts vanilla cuando existen tecnicas documentadas que mejoran dramaticamente los resultados. Por ejemplo:</p>
 <ul>
-<li>Usar zero-shot cuando few-shot esta probado que mejora en 10-30% para tareas complejas</li>
+<li>Usar zero-shot cuando few-shot esta documentado que mejora de forma notable en tareas complejas</li>
 <li>No usar chain-of-thought para tareas de reasoning multi-step</li>
 <li>Ignorar instruct tuning cuando el modelo lo necesita para tu tarea especifica</li>
 </ul>
-<p><strong>La solucion</strong>: Antes de implementar, dedica 30 minutos a revisarPapers With Code y-arxiv para tu task especifica. No necesitas leer todo el paper — el abstract y los experimentos principales te dan una idea clara de que funciona. Herramientas como Elicit.org o Semantic Scholar pueden ayudarte a encontrar papers relevantes rapidamente.</p>
-<pre><code class="language-python"># Antes: prompt vanilla (MAL)
-response = openai.ChatCompletion.create(
+<p><strong>La solucion</strong>: Antes de implementar, dedica 30 minutos a revisar Hugging Face Papers y arXiv para tu task especifica. No necesitas leer todo el paper — el abstract y los experimentos principales te dan una idea clara de que funciona. Herramientas como Elicit.org o Semantic Scholar pueden ayudarte a encontrar papers relevantes rapidamente.</p>
+<pre><code class="language-python">from openai import OpenAI
+client = OpenAI()
+
+# Antes: prompt vanilla (MAL)
+response = client.chat.completions.create(
     model="gpt-4",
     messages=[{"role": "user", "content": "Clasifica este review como positivo o negativo"}]
 )
 
 # Despues: few-shot + chain-of-thought (BIEN)
-response = openai.ChatCompletion.create(
+response = client.chat.completions.create(
     model="gpt-4",
     messages=[
         {"role": "system", "content": "Eres un analizador de sentimientos. Clasifica y explica tu razonamiento."},
@@ -309,7 +299,7 @@ response = openai.ChatCompletion.create(
 <h3>Error 2: Not Validating Claims — Tomar Resultados a Aceptar por Fe</h3>
 <p><strong>El problema</strong>: Un paper dice "nuestro metodo mejora 40% sobre baselines" y la gente lo implementa sin verificar. Los benchmarks de NLP son notorious por tener frictions con aplicaciones del mundo real. Lo que funciona en MMLU puede no funcionar en tu task especifica.</p>
 <p><strong>La solucion</strong>: Always valida en tu domain especifico. Establece tu propio baseline con prompts vanilla y mide improvement real antes de adoptar una tecnica.</p>
-<pre><code class="language-python">from sklearn.metrics import accuracy, f1_score
+<pre><code class="language-python">from sklearn.metrics import accuracy_score, f1_score
 import numpy as np
 
 def evaluate_technique(pipeline_fn, test_set, technique_name):
@@ -357,13 +347,15 @@ else:
 <li>Inference costs que multiplican tu OpEx por 10x sin mejora proporcional</li>
 <li>Latency unacceptable para aplicaciones real-time</li>
 </ul>
-<p><strong>La solucion</strong>: Haz back-of-envelope calculations sobre costo-beneficio antes de adoptar. Un LLM de 7B fine-tuned para tu domain especifico outperformara a GPT-4 en tareas narrow con 1/10 del costo y 1/50 de la latency.</p>
+<p><strong>La solucion</strong>: Haz back-of-envelope calculations sobre costo-beneficio antes de adoptar. Un LLM de 7B fine-tuned para tu domain especifico puede igualar o superar a GPT-4 en tareas muy narrow con una fraccion del costo y de la latency (mide en tu caso, no asumas).</p>
 <pre><code class="language-python">def cost_benefit_analysis(task_type, candidates):
     """
     Analiza candidates de modelo para una tarea especifica.
     
     Considera: costo por 1K tokens, latency tipica, accuracy estimada.
     """
+    # estimate_*, get_api_cost e is_api son helpers hipoteticos: implementalos
+    # con los precios publicos y tus propias mediciones
     results = []
     
     for model in candidates:
@@ -407,7 +399,7 @@ for r in analysis:
 <li>Frameworks como DSPy, Outlines y vLLM democratizan la implementacion de research sofisticado. No necesitas ser researcher para usar tecnicas avanzadas.</li>
 <li>Los errores mas comunes no son tecnicos — son estrategicos. Ignorar la literatura, no validar claims, y sobreingeniar soluciones son pitfalls que cuestan tiempo y dinero.</li>
 </ul>
-<p>La proxima vez —Dia 350— vamos a cerrar esta serie de LLMs con una discusion sobre unresolved problems y open questions. Porque si hay algo que he aprendido en estos 349 dias de IA, es que los problemas mas interesantes son los que no tienen respuesta facil.</p>
+<p>La proxima vez —Dia 350— seguimos con mas contenido. Porque si hay algo que he aprendido en estos 349 dias de IA, es que los problemas mas interesantes son los que no tienen respuesta facil.</p>
 <p>Nos vemos en el Dia 350, parcero. Aqui en Bogota, desde las montanas de Chapinero, continuamos aprendiendo.</p>
 </article>
 

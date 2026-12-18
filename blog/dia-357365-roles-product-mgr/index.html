@@ -151,7 +151,7 @@ def create_faiss_index(embeddings: np.ndarray, metric: str = "l2") -> faiss.Inde
         faiss.normalize_L2(embeddings)
     
     # Index Flat: busqueda exacta pero lenta para grandes datasets
-    # Bueno para menos de 1M vectores
+    # Aqui lo usamos por debajo de 100K vectores; con mas, IVF o HNSW
     if n < 100_000:
         index = faiss.IndexFlatIP(d) if metric == "ip" else faiss.IndexFlatL2(d)
         index.add(embeddings)
@@ -162,7 +162,11 @@ def create_faiss_index(embeddings: np.ndarray, metric: str = "l2") -> faiss.Inde
     # Divide el espacio en nlist clusters
     nlist = min(4096, n // 100)  # numero de clusters
     quantizer = faiss.IndexFlatIP(d) if metric == "ip" else faiss.IndexFlatL2(d)
-    index = faiss.IndexIVFFlat(quantizer, d, nlist)
+    # Sin la metrica explicita, IVFFlat usaria L2 aunque el quantizer sea de producto interno
+    index = faiss.IndexIVFFlat(
+        quantizer, d, nlist,
+        faiss.METRIC_INNER_PRODUCT if metric == "ip" else faiss.METRIC_L2
+    )
     
     # Entrenar el indice (necesario para IVF)
     index.train(embeddings)
@@ -204,7 +208,7 @@ if __name__ == "__main__":
         index.nprobe = 64  # Numero de clusters a buscar (default: 1)
     
     # Query de ejemplo
-    query = np.random.rand(dim).astype('float32')
+    query = np.random.rand(1, dim).astype('float32')  # normalize_L2 exige un array 2D
     faiss.normalize_L2(query)
     
     # Buscar
@@ -212,7 +216,7 @@ if __name__ == "__main__":
     
     print(f"\nTop 5 resultados:")
     for i, (dist, idx) in enumerate(zip(distances, indices)):
-        print(f"  {i+1}. Doc {idx}, distancia: {dist:.4f}")</code></pre>
+        print(f"  {i+1}. Doc {idx}, score (coseno): {dist:.4f}")</code></pre>
 
 <h2>Chroma: La Opcion Local y Simple</h2>
 
@@ -223,10 +227,10 @@ from chromadb.config import Settings
 # === CONFIGURACION ===
 def setup_chroma(persist_directory: str = "./chroma_db"):
     """Configura Chroma con persistencia local"""
-    client = chromadb.Client(Settings(
-        persist_directory=persist_directory,
-        anonymized_telemetry=False
-    ))
+    client = chromadb.PersistentClient(
+        path=persist_directory,
+        settings=Settings(anonymized_telemetry=False)
+    )
     return client
 
 
@@ -267,11 +271,11 @@ def example_with_openai():
     # NOTA: Necesitas OPENAI_API_KEY en tu entorno
     
     # client = OpenAI()  # from openai import OpenAI
-    # embeddings = [client.embeddings.create(input=doc, model="text-embedding-3-small") 
-    #               for doc in documents]
+    # resp = client.embeddings.create(input=documents, model="text-embedding-3-small")
+    # embeddings = [d.embedding for d in resp.data]
     
     # Ejemplo simplificado con Chroma
-    client = chromadb.Client(Settings(persist_directory="./mi_chroma_db"))
+    client = chromadb.PersistentClient(path="./mi_chroma_db")
     collection = client.get_or_create_collection("articulos")
     
     docs = [
@@ -339,48 +343,46 @@ def add_with_metadata(collection):
 
 <h2>Pinecone: Vector Database como Servicio</h2>
 
-<pre><code class="language-python"># === PINECONE (Instalar: pip install pinecone-client) ===
-import pinecone
+<pre><code class="language-python"># === PINECONE (Instalar: pip install pinecone) ===
+# API actual (v3+). El paquete antiguo `pinecone-client` con pinecone.init() ya no se usa.
+from pinecone import Pinecone, ServerlessSpec
 
 # === CONFIGURACION ===
-def setup_pinecone(api_key: str, environment: str = "us-east-1"):
-    """Inicializa conexion a Pinecone"""
-    pinecone.init(api_key=api_key, environment=environment)
-    return pinecone
+def setup_pinecone(api_key: str) -> Pinecone:
+    """Inicializa el cliente de Pinecone"""
+    return Pinecone(api_key=api_key)
 
 
-def create_index(name: str, dimension: int = 1536, metric: str = "cosine"):
+def create_index(pc: Pinecone, name: str, dimension: int = 1536, metric: str = "cosine"):
     """
-    Crea un indice en Pinecone.
+    Crea un indice serverless en Pinecone.
     
-    dimension: depende del modelo de embedding (OpenAI ada-002 = 1536)
+    dimension: depende del modelo de embedding (text-embedding-3-small = 1536)
     metric: "cosine", "euclidean", o "dotproduct"
     """
-    if name in pinecone.list_indexes():
+    if name in pc.list_indexes().names():
         print(f"Index {name} ya existe")
-        return pinecone.Index(name)
+        return pc.Index(name)
     
-    pinecone.create_index(
+    pc.create_index(
         name=name,
         dimension=dimension,
         metric=metric,
-        pods=1,  # Numero de pods (escala con mas datos)
-        replicas=1,
-        shards=1
+        spec=ServerlessSpec(cloud="aws", region="us-east-1")
     )
     
     print(f"Index {name} creado")
-    return pinecone.Index(name)
+    return pc.Index(name)
 
 
-def upsert_vectors(index, vectors: dict, namespace: str = ""):
+def upsert_vectors(index, vectors: list, namespace: str = ""):
     """
     Inserta o actualiza vectores.
     
-    vectors: dict con {id: {"values": embedding, "metadata": {...}}}
+    vectors: lista de {"id": ..., "values": embedding, "metadata": {...}}
     namespace: namespace opcional para multitenant
     """
-    index.upsert(vectors, namespace=namespace)
+    index.upsert(vectors=vectors, namespace=namespace)
     print(f"Upserted {len(vectors)} vectors")
 
 
@@ -400,10 +402,10 @@ def query_pinecone(index, vector: list, top_k: int = 5, filter_dict: dict = None
 def example_pinecone():
     """Ejemplo completo de uso de Pinecone"""
     # Initialize
-    # pinecone.init(api_key="tu-api-key")
+    # pc = setup_pinecone("tu-api-key")
     
     # Create index
-    # index = create_index("rag-index", dimension=1536)
+    # index = create_index(pc, "rag-index", dimension=1536)
     
     # Prepare vectors
     documents = [
@@ -413,16 +415,17 @@ def example_pinecone():
     ]
     
     # En produccion: usar embeddings reales
-    vectors = {
-        doc["id"]: {
+    vectors = [
+        {
+            "id": doc["id"],
             "values": [0.1] * 1536,  # Simulado
             "metadata": {"text": doc["text"]}
         }
         for doc in documents
-    }
+    ]
     
     # Upsert
-    # index.upsert(vectors)
+    # index.upsert(vectors=vectors)
     
     # Query
     # results = index.query(vector=[0.1] * 1536, top_k=2)
@@ -433,11 +436,12 @@ def example_pinecone():
 def advanced_query(index):
     """Ejemplo de query con filtrado por metadatos"""
     
-    # Filtrar por fecha y categoria
+    # Los operadores de comparacion ($gt, $gte, $lt, $lte) solo aceptan numeros,
+    # asi que la fecha se guarda como timestamp (1704067200 = 2024-01-01 UTC)
     filter_dict = {
         "$and": [
             {"categoria": {"$eq": "tecnologia"}},
-            {"fecha": {"$gte": "2024-01-01"}}
+            {"fecha_ts": {"$gte": 1704067200}}
         ]
     }
     
@@ -465,31 +469,24 @@ def advanced_query(index):
 def create_product_quantization_index(embeddings: np.ndarray, m: int = 96):
     """
     Product Quantization (PQ) para compresion extrema.
-    Reduce memoria de O(n*d) a O(n*m) donde m << d.
+    Reduce la memoria por vector de d*4 bytes a m bytes (con 8 bits por subvector).
     
-    m: numero de subvectores (debe ser divisible por d)
+    m: numero de subvectores (d debe ser divisible por m)
     """
     n, d = embeddings.shape
     
-    # 1. Entrenar el quantizer
     # PQ divide cada vector en m subvectores de d/m dimensiones
-    # y los cuantiza independientemente
-    bytes_per_vector = m  # cada subvector se guarda en 1 byte
-    pq = faiss.ProductQuantizer(d, m, bytes_per_vector)
-    
-    # Train
-    pq.train(embeddings)
-    
-    # 2. Crear indice con el quantizer
+    # y cuantiza cada uno independientemente con 8 bits
     # IVF reduce el espacio de busqueda
     nlist = min(4096, n // 100)
-    quantizer = faiss.IndexFlatIP(d)
+    quantizer = faiss.IndexFlatL2(d)  # con vectores normalizados, L2 y coseno ordenan igual
     index = faiss.IndexIVFPQ(quantizer, d, nlist, m, 8)  # 8 bits por subvector
     
+    # El indice entrena su propio quantizer (hace falta antes de add)
     index.train(embeddings)
     index.add(embeddings)
     
-    return index, pq
+    return index
 
 
 def create_hnsw_index(d: int, m: int = 32, ef_construction: int = 200):
@@ -518,7 +515,7 @@ def search_hnsw(index, query: np.ndarray, k: int = 5, ef_search: int = 128):
 
 # === BENCHMARK ===
 def benchmark_indices(embeddings: np.ndarray, queries: np.ndarray, k: int = 10):
-    """Compara velocidad y precision de diferentes indices"""
+    """Compara la velocidad de diferentes indices (no mide recall: para eso compara sus resultados contra los de Flat)"""
     n = len(embeddings)
     
     results = {}
@@ -534,7 +531,10 @@ def benchmark_indices(embeddings: np.ndarray, queries: np.ndarray, k: int = 10):
     
     # IVF
     nlist = min(100, n // 1000)
-    ivf = faiss.IndexIVFFlat(faiss.IndexFlatIP(embeddings.shape[1]), embeddings.shape[1], nlist)
+    ivf = faiss.IndexIVFFlat(
+        faiss.IndexFlatIP(embeddings.shape[1]), embeddings.shape[1], nlist,
+        faiss.METRIC_INNER_PRODUCT
+    )
     ivf.train(embeddings)
     ivf.add(embeddings)
     ivf.nprobe = 10
@@ -544,7 +544,7 @@ def benchmark_indices(embeddings: np.ndarray, queries: np.ndarray, k: int = 10):
     results["IVF (nprobe=10)"] = time.time() - start
     
     # HNSW
-    hnsw = faiss.IndexHNSWFlat(embeddings.shape[1], 16)
+    hnsw = faiss.IndexHNSWFlat(embeddings.shape[1], 16, faiss.METRIC_INNER_PRODUCT)
     hnsw.add(embeddings)
     start = time.time()
     for q in queries:
@@ -571,7 +571,7 @@ def benchmark_indices(embeddings: np.ndarray, queries: np.ndarray, k: int = 10):
 
 <p>La eleccion depende de tu caso de uso especifico y escala. Para prototipar: Chroma. Para produccion mediana: FAISS. Para escala enterprise: Pinecone o servicios similares como Weaviate o Qdrant.</p>
 
-<p>Mañana en el Dia 358 cerramos esta mini-serie de infrastructure de IA con temas de <strong>evaluacion y monitoreo de pipelines de LLM</strong>. Eso es bien practico para cuando tienes algo en produccion.</p>
+<p>Mañana en el Dia 358 seguimos con LLMs: <strong>open source vs proprietary</strong>, y como decidir con numeros de costo y no con hype.</p>
 
 <p>Un abrazao y hasta manana.</p>
 

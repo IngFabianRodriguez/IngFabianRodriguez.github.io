@@ -125,9 +125,9 @@ nav {
 <h2>🎯 ¿Cuándo Hacer Fine-tuning en Producción?</h2>
 <p>La pregunta del millón: ¿cuándo vale la pena hacer fine-tuning vs. seguir con prompting engineering o RAG? La respuesta está en entender la matemática del aprendizaje:</p>
 <p>La función de pérdida de un modelo pre-entrenado vs. uno fine-tuned tiene formas muy diferentes. Un modelo base captura conocimiento general con alta incertidumbre en tareas específicas. Un modelo fine-tuned reduce esa incertidumbre pero introduce un costo de generalización si sobre-entrenamos.</p>
-<p><strong>La fórmula clave del sesgo-varianza en fine-tuning:</strong></p>
+<p><strong>La fórmula clave de la regularización en fine-tuning:</strong></p>
 <p>$$L_{total} = L_{base} + \lambda \cdot \Omega(\theta)$$</p>
-<p>Donde $L_{base}$ es la pérdida del modelo pre-entrenado, $\lambda$ es el factor de regularización, y $\Omega(\theta)$ es la complejidad de los pesos entrenados. Un buen fine-tuning minimiza $L_{base}$ sin inflar $\Omega(\theta)$ — eso es exactamente lo que logran técnicas como LoRA y QLoRA.</p>
+<p>Donde $L_{base}$ es la pérdida de la tarea medida sobre tus datos de fine-tuning, $\lambda$ es el factor de regularización, y $\Omega(\theta)$ es la complejidad (o el tamaño del cambio) de los pesos entrenados. Un buen fine-tuning minimiza $L_{base}$ sin inflar $\Omega(\theta)$ — ese es el espíritu de técnicas como LoRA y QLoRA, que restringen la actualización a matrices de bajo rango.</p>
 <hr>
 <h2>🔧 Pipeline de Fine-tuning para Producción</h2>
 <pre><code class="language-python">"""
@@ -352,18 +352,21 @@ class FineTuningPipeline:
         """
         Evalúa el modelo fine-tuned.
         """
-        # Placeholder: en producción usar lm-eval-harness
+        # Placeholder: en producción usar lm-eval-harness.
+        # Los scores de abajo son SIMULADOS (ilustrativos), no medidos.
         results = {}
+        # Offset determinista (hash() de un str cambia en cada ejecución de Python)
+        offset = sum(model_path.encode()) % 100 / 1000
         for metric in metrics:
             # Simulación de evaluación
             if metric == "accuracy":
-                score = 0.87 + hash(model_path[0]) % 100 / 1000
+                score = 0.87 + offset
             elif metric == "f1":
-                score = 0.85 + hash(model_path[0]) % 100 / 1000
+                score = 0.85 + offset
             elif metric == "rouge":
-                score = 0.42 + hash(model_path[0]) % 100 / 1000
+                score = 0.42 + offset
             else:
-                score = 0.80 + hash(model_path[0]) % 100 / 1000
+                score = 0.80 + offset
             results[metric] = score
         
         # Calcular mejora vs baseline
@@ -561,10 +564,13 @@ class LLMEvaluationFramework:
         for s in samples:
             by_difficulty[s.get("difficulty", "medium")].append(s)
         
+        proportions = {"easy": 0.2, "medium": 0.5, "hard": 0.3}
+        # Normalizar por los estratos presentes para no devolver menos de n muestras
+        total = sum(proportions.get(d, 0.33) for d in by_difficulty)
         result = []
         for diff, items in by_difficulty.items():
-            proportion = {"easy": 0.2, "medium": 0.5, "hard": 0.3}.get(diff, 0.33)
-            k = max(1, int(n * proportion))
+            proportion = proportions.get(diff, 0.33) / total
+            k = max(1, round(n * proportion))
             result.extend(items[:k])
         
         return result[:n]
@@ -642,7 +648,7 @@ class LLMEvaluationFramework:
         if len(recent_evals) < 3:
             return None
         
-        # Comparar con evaluación más reciente del baseline
+        # Baseline = la evaluación más antigua registrada de este modelo
         baseline = min(
             [e for e in self.evaluation_history if e.model_id == model_id],
             key=lambda x: x.timestamp
@@ -677,19 +683,20 @@ class LLMEvaluationFramework:
         suite: EvalSuite
     ) -> Dict[str, Any]:
         """
-        Compara dos modelos con A/B testing estadístico.
+        Compara dos modelos sobre la misma suite (con un umbral fijo de diferencia,
+        no con una prueba estadística; ver nota abajo).
         """
         perf_a = self.evaluate_model(model_a, suite)
         perf_b = self.evaluate_model(model_b, suite)
         
-        # Test t para significancia estadística
-        # Placeholder: en producción usar scipy.stats.ttest_ind
-        from math import sqrt
+        # Placeholder: esto NO es una prueba de significancia. Usa un umbral fijo.
+        # En producción: correctness por muestra de AMBOS modelos sobre las mismas
+        # muestras y una prueba pareada (p. ej. scipy.stats.ttest_rel) o bootstrap,
+        # reportando el intervalo de confianza de la diferencia.
         
         n_a = perf_a.metrics.get("total_samples", 100)
         n_b = perf_b.metrics.get("total_samples", 100)
         
-        # Simulación de test t
         mean_diff = perf_b.metrics["weighted_accuracy"] - perf_a.metrics["weighted_accuracy"]
         
         return {
@@ -703,7 +710,7 @@ class LLMEvaluationFramework:
             "latency_b_ms": perf_b.latency_p50_ms,
             "cost_a": perf_a.cost_per_1k_tokens,
             "cost_b": perf_b.cost_per_1k_tokens,
-            "statistically_significant": abs(mean_diff) > 0.02,
+            "exceeds_min_effect": abs(mean_diff) > 0.02,  # umbral fijo, no es un p-valor
             "recommendation": "USE_B" if mean_diff > 0.01 else "KEEP_A"
         }</code></pre>
 <hr>
@@ -748,7 +755,7 @@ MODEL_SELECTION_POLICY = {
 <li><strong>Iterar constantemente</strong>: El mejor modelo de hoy puede no serlo mañana</li>
 <li><strong>Automatizar lo repetible</strong>: La evaluación debe correr sin que tengas que acordarte</li>
 </ul>
-<p>Mañana en el Día 362 cerramos esta saga de LLM Production Systems con el tema que muchos ignoran hasta que les duele: Security, Compliance y Privacy. No se lo pierdan — en Colombia sabemos lo que pasa cuando no cuidamos bien la información.</p>
+<p>Mañana en el Día 362 seguimos esta saga de LLM Production Systems con el tema que muchos ignoran hasta que les duele: Security, Compliance y Privacy. No se lo pierdan — en Colombia sabemos lo que pasa cuando no cuidamos bien la información.</p>
 <p><em>Nos vemos en el Día 362.</em></p>
   </article>
 
