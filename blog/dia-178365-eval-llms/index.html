@@ -160,7 +160,7 @@ $$\hat{S} = \frac{1}{K}\sum_{k=1}^{K} s_k$$
 <p>donde $s_k$ son puntajes muestreados con temperature alta. El promedio $\hat{S}$ es tu métrica; la varianza entre $s_k$ es tu incertidumbre.</p>
 <p><strong>Cohen's kappa</strong> mide acuerdo entre dos jueces corrigiendo por azar:</p>
 $$\kappa = \frac{p_o - p_e}{1 - p_e}$$
-<p>donde $p_o$ es la proporción de acuerdo observado y $p_e$ la esperada por azar marginal. $\kappa \geq 0.81$ es acuerdo casi perfecto; $\kappa < 0.4$ es peor que el azar. Si tu juez no concuerda consigo mismo entre runs, no tienes métrica, tienes ruido.</p>
+<p>donde $p_o$ es la proporción de acuerdo observado y $p_e$ la esperada por azar marginal. $\kappa \geq 0.81$ es acuerdo casi perfecto; $\kappa < 0.4$ es acuerdo pobre, y $\kappa \leq 0$ es igual o peor que el azar. Si tu juez no concuerda consigo mismo entre runs, no tienes métrica, tienes ruido.</p>
 <h2>2. Como ragas y deepeval resuelven esto por vos</h2>
 <p><strong>ragas</strong> está optimizado para RAG. Sus métricas nativas asumen la tupla <code>(question, answer, contexts, ground_truth)</code>:</p>
 <ul>
@@ -227,6 +227,10 @@ test_case = LLMTestCase(
     retrieval_context=[
         "Todos los clientes son elegibles para devolución completa de 30 días sin costo."
     ],
+    # HallucinationMetric compara contra `context` (la verdad de referencia), no contra retrieval_context
+    context=[
+        "Todos los clientes son elegibles para devolución completa de 30 días sin costo."
+    ],
 )
 
 # Métricas estándar con threshold para CI/CD
@@ -246,7 +250,7 @@ evaluate(
     test_cases=[test_case],
     metrics=[faithfulness, hallucination, relevancy, tone],
 )</code></pre>
-<p>Si tu threshold no se cumple, <code>evaluate</code> levanta un <code>AssertionError</code> que rompe el CI. Eso es lo que quieres: un PR con faithfulness en 0.62 debe <strong>no mergear</strong>.</p>
+<p><code>evaluate</code> solo reporta qué métricas pasaron o fallaron. Para que el CI se rompa, usa <code>assert_test(test_case, metrics)</code> dentro de un test de pytest (se corre con <code>deepeval test run</code>), que levanta un <code>AssertionError</code> si no se cumple un threshold. Eso es lo que quieres: un PR con faithfulness en 0.62 debe <strong>no mergear</strong>.</p>
 <h2>4. Implementacion Production-Ready: UnifiedEvalEngine</h2>
 <p>Lo siguiente es código que uso en sistemas reales. Abstrae ambos frameworks detrás de un único motor que te da (a) ejecución paralela, (b) bootstrap CIs, (c) calibración entre jueces, (d) detección de drift.</p>
 <h3>4.1 Tipos y protocolos</h3>
@@ -305,8 +309,8 @@ class RagasJudge:
     def __init__(self, metric_cls, llm, n_samples: int = 5):
         # metric_cls es Faithfulness, AnswerRelevancy, etc.
         # n_samples es cuántas veces muestreamos para estimar varianza
-        self.metric_name = metric_cls.__name__
         self.metric = metric_cls(llm=llm)
+        self.metric_name = self.metric.name  # p. ej. "faithfulness" (no el nombre de la clase)
         self.n_samples = n_samples
 
     async def score(self, sample: EvalSample) -&gt; Sequence[MetricScore]:
@@ -320,8 +324,9 @@ class RagasJudge:
                 "contexts": [list(sample.contexts)],
                 "ground_truth": [sample.ground_truth or ""],
             })
-            result = ragas_evaluate(ds, metrics=[self.metric])
-            scores.append(float(result[self.metric_name]))
+            # ragas.evaluate es sincrono: va a un thread para no bloquear el event loop
+            result = await asyncio.to_thread(ragas_evaluate, ds, metrics=[self.metric])
+            scores.append(float(result.to_pandas()[self.metric_name].mean()))
 
         return [MetricScore(
             name=f"ragas/{self.metric_name}",
@@ -345,9 +350,10 @@ class DeepEvalJudge:
             expected_output=sample.ground_truth,
             retrieval_context=list(sample.contexts),
         )
-        self.metric.measure(tc)
+        await asyncio.to_thread(self.metric.measure, tc)  # measure() es sincrono
+        metric_name = getattr(self.metric, "name", None) or self.metric.__name__
         return [MetricScore(
-            name=f"deepeval/{self.metric.name}",
+            name=f"deepeval/{metric_name}",
             value=self.metric.score,
             reason=self.metric.reason,
         )]
@@ -374,11 +380,15 @@ class UnifiedEvalEngine:
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
         per_metric: dict[str, list[float]] = defaultdict(list)
+        errors = [r for r in results if isinstance(r, Exception)]
         for r in results:
             if isinstance(r, Exception):
                 continue
             name, value = r
             per_metric[name].append(value)
+
+        if errors:  # no descartes fallos en silencio: sesgan las metricas
+            print(f"AVISO: {len(errors)} de {len(results)} evaluaciones fallaron: {errors[0]!r}")
 
         return dict(per_metric)</code></pre>
 <h3>4.3 Utilidades de análisis y verificación</h3>
@@ -417,7 +427,7 @@ def bootstrap_ci(
 def cohens_kappa(rater1: Sequence[int], rater2: Sequence[int]) -&gt; float:
     """
     Cohen's kappa para acuerdo entre dos jueces categóricos.
-    rater1/rater2 son listas de etiquetas (0=k pass, 1=fail, etc.) del mismo largo.
+    rater1/rater2 son listas de etiquetas (0 = pass, 1 = fail, etc.) del mismo largo.
     Verificación numérica: si ambos coinciden perfecto, kappa=1.0; si solo azar, kappa=0.0.
     """
     assert len(rater1) == len(rater2) &gt; 0
@@ -439,23 +449,23 @@ def detect_drift(
     threshold: float = 0.05,
 ) -&gt; dict:
     """
-    Welch's t-test sin dependencias externas para detectar drift significativo.
+    Estadistico de Welch con aproximacion normal (n grande), sin dependencias externas.
     H0: medias iguales. p &lt; 0.05 -&gt; drift real, no ruido.
     """
     import math
     m1, m2 = statistics.mean(baseline), statistics.mean(current)
-    v1, v2 = statistics.pvariance(baseline), statistics.pvariance(current)
+    v1, v2 = statistics.variance(baseline), statistics.variance(current)
     n1, n2 = len(baseline), len(current)
     se = math.sqrt(v1 / n1 + v2 / n2)
     if se == 0:
         return {"drift": False, "delta": m2 - m1, "p_value": 1.0}
     t = (m2 - m1) / se
-    # Aproximación: |t| &gt; 1.96 -&gt; p&lt;0.05 para n grandes
-    p_approx = 2 * (1 - min(0.999, abs(t) / 4.0))
+    # Para n grande, t ~ N(0, 1): p bilateral = erfc(|t| / sqrt(2)); |t| &gt; 1.96 -&gt; p &lt; 0.05
+    p_value = math.erfc(abs(t) / math.sqrt(2))
     return {
-        "drift": p_approx &lt; 0.05 and abs(m2 - m1) &gt; threshold,
+        "drift": p_value &lt; 0.05 and abs(m2 - m1) &gt; threshold,
         "delta": m2 - m1,
-        "p_value": p_approx,
+        "p_value": p_value,
     }</code></pre>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <p><strong>Caso 1: Chatbot de soporte con ground truth parcial.</strong> Tienes 200 tickets históricos con respuesta aprobada por agente. Quieres saber si un nuevo prompt del LLM los responde igual de bien.</p>
@@ -510,7 +520,7 @@ judges = [
 ]
 
 resultado = asyncio.run(UnifiedEvalEngine(samples_legal, judges).run())</code></pre>
-<p><strong>Caso 3: Comparar dos modelos A/B.</strong> <code>n_samples</code> en <code>RagasJudge</code> te da el IC para decidir si la diferencia es significativa o ruido. Con 200 muestras y CI al 95%, diferencias menores a ~0.03 son ruido — no cambies de modelo por eso.</p>
+<p><strong>Caso 3: Comparar dos modelos A/B.</strong> <code>n_samples</code> en <code>RagasJudge</code> te da el IC para decidir si la diferencia es significativa o ruido. Con 200 muestras y CI al 95%, si la desviación estándar de tu métrica ronda 0.2, diferencias menores a ~0.03 son ruido — no cambies de modelo por eso (calcula tu propio ancho de IC).</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <p><strong>Problema 1: el juez LLM no concuerda consigo mismo.</strong> Corres la misma evaluación dos veces y <code>faithfulness</code> da 0.78 y 0.62. No es drift de tu sistema, es <strong>drift del juez</strong>: el LLM tiene temperature > 0 y sus puntajes muestreados tienen varianza.</p>
 <pre><code class="language-python"># debug_1_judge_drift.py
@@ -531,19 +541,20 @@ print(f"Cohen's kappa juez consigo mismo: {kappa:.3f}")
 <p><strong>Problema 2: faithfulness reporta 1.0 pero el usuario se queja.</strong> El juez LLM no detecta una alucinación obvia. Esto pasa cuando el contexto y la respuesta comparten vocabulario pero la respuesta introduce un hecho nuevo.</p>
 <pre><code class="language-python"># debug_2_hallucination_falso_negativo.py
 from deepeval.metrics import HallucinationMetric
+from deepeval.test_case import LLMTestCase
 
-# HallucinationMetric usa NLI como señal adicional, mejor que faithfulness solo
+# HallucinationMetric mide contradicciones contra `context`: mira otra señal que faithfulness
 hallu = HallucinationMetric(threshold=0.3, model="gpt-4o-mini", include_reason=True)
 
 caso_sospechoso = LLMTestCase(
     input="¿Cuándo se fundó la empresa?",
     actual_output="La empresa fue fundada en 1923 por Juan Pérez.",
-    retrieval_context=["Documentos de constitución de 1998 mencionan la fundación inicial."],
+    context=["Documentos de constitución de 1998 mencionan la fundación inicial."],
 )
 hallu.measure(caso_sospechoso)
 print(f"Score: {hallu.score}, Reason: {hallu.reason}")
 # Score cercano a 1.0 = alta alucinación detectada</code></pre>
-<p><strong>Soluciones</strong>: (a) combinar <code>FaithfulnessMetric</code> + <code>HallucinationMetric</code> (NLI complementa al LLM); (b) hacer <strong>human-in-the-loop</strong> sobre una muestra semanal para recalibrar; (c) revisar manualmente los casos con score entre 0.4 y 0.7 — ahí está la zona gris.</p>
+<p><strong>Soluciones</strong>: (a) combinar <code>FaithfulnessMetric</code> + <code>HallucinationMetric</code> (miran señales distintas); (b) hacer <strong>human-in-the-loop</strong> sobre una muestra semanal para recalibrar; (c) revisar manualmente los casos con score entre 0.4 y 0.7 — ahí está la zona gris.</p>
 <p><strong>Problema 3: bootstrap CI no cierra.</strong> Tu IC al 95% es [0.45, 0.85] y el threshold de producción es 0.7. No puedes decidir si despliegas.</p>
 <p><strong>Solución</strong>: o subes <code>n</code> (más samples = IC más estrecho, ~$1/\sqrt{n}$), o reduces el threshold con un percentil más conservador del IC (p.ej., percentil 5 en lugar de la media). También verifica que tus samples no estén agrupados — si todos son del mismo dominio, la varianza está subestimada.</p>
 <h2>7. Optimizaciones de Produccion</h2>
@@ -561,11 +572,11 @@ def sample_hash(sample: EvalSample, metric: str) -&gt; str:
     return h.hexdigest()
 
 # En producción usa Redis con TTL de 24h, no lru_cache en memoria</code></pre>
-<p><strong>Trade-off</strong>: cachear reduce costo ~70% en re-evaluaciones, pero introduce riesgo de <strong>stale scores</strong> si el juez cambió de versión. TTL de 24h y versionar por <code>model_id</code>.</p>
-<p><strong>Batch evaluation con juez más pequeño.</strong> Para smoke tests en cada PR usa <code>gpt-4o-mini</code>; para el audit semanal usa <code>gpt-4o</code> o <code>claude-3-5-sonnet</code>. La correlación entre mini y grande es ~0.85 en faithfulness — suficiente para gates pero no para decisiones estratégicas.</p>
+<p><strong>Trade-off</strong>: cachear reduce el costo de las re-evaluaciones en proporción a tu tasa de aciertos de cache, pero introduce riesgo de <strong>stale scores</strong> si el juez cambió de versión. TTL de 24h y versionar por <code>model_id</code>.</p>
+<p><strong>Batch evaluation con juez más pequeño.</strong> Para smoke tests en cada PR usa <code>gpt-4o-mini</code>; para el audit semanal usa <code>gpt-4o</code> o <code>claude-3-5-sonnet</code>. La correlación entre mini y grande suele ser alta pero no perfecta (mídela en tu dominio) — suficiente para gates pero no para decisiones estratégicas.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
-  <li><strong>Eval LLMs es ingeniería de calidad, no análisis exploratorio.</strong> Treat your eval suite as production code: versioned, tested, monitored for drift.</li>
+  <li><strong>Eval LLMs es ingeniería de calidad, no análisis exploratorio.</strong> Trata tu suite de eval como código de producción: versionada, testeada y monitoreada por drift.</li>
   <li><strong>ragas</strong> para RAG con ground truth; <strong>deepeval</strong> para el resto y CI/CD; ambos detrás de un <code>Judge</code> protocol cuando necesitas visión unificada.</li>
   <li><strong>Bootstrap CI > promedios solos.</strong> Una métrica de 0.72 sin IC es un número; con IC es una decisión que puedes defenderle al PM.</li>
   <li><strong>Cohen's kappa entre jueces</strong> es el control que te dice si tu juez sirve o si estás midiendo con un metro de goma.</li>

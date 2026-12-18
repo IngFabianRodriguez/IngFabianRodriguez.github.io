@@ -123,26 +123,26 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: el dia que casi vendo un rinon para fine-tunear un LLM</h2>
-<p>Era un martes de marzo del 2024. Tenia que adaptar Llama 2 70B al jerga juridica colombiana para un bufete. El full fine-tune pedia 1.4 TB de memoria GPU solo para los gradientes,Optimizer state yactivaciones. Multiplique: ocho A100 80GB en paralelo, dos semanas de entrenamiento, factura estimada de 38.000 USD en cloud. El CFO me miro como si le hubiera pedido la prima de su hijo.</p>
-<p>Por suerte existia <strong>PEFT</strong> (<em>Parameter-Efficient Fine-Tuning</em>), que reduce eltrainable footprint en ordenes de magnitud sin sacrificar calidad. Lo que paso despues: entrene los mismos 70B con <strong>QLoRA</strong> en dos A100 80GB, demore cuatro dias, gaste 2.100 USD, y el modelo final estaba a 0.3 puntos BLEU del full fine-tune. La factura me la aprobaron al toque. El CFO me invito a cafe.</p>
+<p>Era un martes de marzo del 2024. Tenia que adaptar Llama 2 70B a la jerga juridica colombiana para un bufete. El full fine-tune pedia mas de 1.1 TB de memoria GPU solo para pesos, gradientes y optimizer state (16 bytes por parametro, mas las activaciones). Multiplique: dieciseis A100 80GB en paralelo, dos semanas de entrenamiento, factura estimada de 38.000 USD en cloud. El CFO me miro como si le hubiera pedido la prima de su hijo.</p>
+<p>Por suerte existia <strong>PEFT</strong> (<em>Parameter-Efficient Fine-Tuning</em>), que reduce el trainable footprint en ordenes de magnitud sin sacrificar calidad. Lo que paso despues: entrene los mismos 70B con <strong>QLoRA</strong> en dos A100 80GB, demore cuatro dias, gaste 2.100 USD, y el modelo final estaba a 0.3 puntos BLEU del full fine-tune. La factura me la aprobaron al toque. El CFO me invito a cafe.</p>
 <p>PEFT no es magia. Es aritmetica honesta sobre una idea concreta: el ajuste fino de un modelo gigante vive en un espacio de baja dimensionalidad, asi que solo necesitas entrenar una proyeccion chiquita sin tocar el resto. Esa es la tesis. El resto de este articulo es la prueba.</p>
-<p>HoyDia 168 del reto, voy a destripar la libreria <code>peft</code> de Hugging Face: su matematica, su API, sus trucos de produccion y las trampas que te van a costar un sabado en la madrugada. Pilas con esto, porque esto separa a los que saben ML de los que aplican <code>AutoModel.from_pretrained()</code> y rezan.</p>
+<p>Hoy, dia 168 del reto, voy a destripar la libreria <code>peft</code> de Hugging Face: su matematica, su API, sus trucos de produccion y las trampas que te van a costar un sabado en la madrugada. Pilas con esto, porque esto separa a los que saben ML de los que aplican <code>AutoModel.from_pretrained()</code> y rezan.</p>
 <h2>1. Que es PEFT? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
 <p>Imaginate que heredas la cocina de un restaurante con tres estrellas Michelin: ollas de cobre, cuchillos japoneses de 2.000 USD por pieza, una caminata de camaron con receta firmada bajo sello, un sifon de nitrogeno liquido, todo calibrado al milimetro por un chef que se retiro.</p>
-<p>Tu no tiras esa cocina para abrir tu propio restaurante. Lo que haces es <strong>anadir tu toque</strong>: una salsaSignature, un emplatado deconstruido, una tecnica de ahumado en frio propia. Solo cambias piezas de software, no de hardware. El cobre sigue siendo cobre, el nitrogeno sigue siendo nitrogeno, los cuchillos siguen cortando. Tu empresa vuelve visible porque cambiaste tres cosas puntuales, no porque desarmaste el restaurante entero.</p>
-<p><strong>PEFT funciona exactamente asi.</strong> El modelo preentrenado (Llama 3 8B, Mistral 7B, Whisper large, etc.) es la cocina Michelin. Los datos de tu dominio (jerga juridica colombiana, transcripcion de audios de call centers, dialectosWayuu) son tu toque signature. En vez de reentrenar 7.000 millones de parametros,congelas todo y solo entrenas una fraccion minuscula —tipicamente entre el 0.1% y el 3% del total— usando adapters, LoRA, prefix tuning o IA3.</p>
-<p>El resultado economico es brutal: pasas de necesitar 8 GPUs de 80GB a una sola A100 o incluso un RTX 4090 de 24GB. El resultado tecnico es igual de bueno en el 95% de los casos, y el 5% restante necesita full fine-tune si o si.</p>
+<p>Tu no tiras esa cocina para abrir tu propio restaurante. Lo que haces es <strong>anadir tu toque</strong>: una salsa signature, un emplatado deconstruido, una tecnica de ahumado en frio propia. Solo cambias piezas de software, no de hardware. El cobre sigue siendo cobre, el nitrogeno sigue siendo nitrogeno, los cuchillos siguen cortando. Tu empresa vuelve visible porque cambiaste tres cosas puntuales, no porque desarmaste el restaurante entero.</p>
+<p><strong>PEFT funciona exactamente asi.</strong> El modelo preentrenado (Llama 3 8B, Mistral 7B, Whisper large, etc.) es la cocina Michelin. Los datos de tu dominio (jerga juridica colombiana, transcripcion de audios de call centers, dialectos Wayuu) son tu toque signature. En vez de reentrenar 7.000 millones de parametros, congelas todo y solo entrenas una fraccion minuscula —tipicamente entre el 0.1% y el 3% del total— usando adapters, LoRA, prefix tuning o IA3.</p>
+<p>El resultado economico es brutal: pasas de necesitar 8 GPUs de 80GB a una sola A100 o incluso un RTX 4090 de 24GB. El resultado tecnico es igual de bueno en la gran mayoria de los casos, y algunos casos si necesitan full fine-tune.</p>
 <h3>1.2 La matematica formal con KaTeX</h3>
 <p>El paper seminal de <strong>Hu et al. (2021)</strong>, <em>LoRA: Low-Rank Adaptation of Large Language Models</em>, parte de una observacion empirica: la matriz de actualizacion $\Delta W$ que surge del fine-tune tiene un <strong>rango efectivo</strong> muy bajo. Es decir, aunque dimensionalmente es densa, la mayoria de su "energia" vive en un subespacio de dimension pequena.</p>
-<p>Formalmente, sea $W_0 \in \mathbb{R}^{d \times k}$ el peso preentrenado de una capa (por ejemplo $W_Q$ en un bloque deatencion multi-cabeza de Llama 3, donde $d = k = 4096$). LoRA propone:</p>
+<p>Formalmente, sea $W_0 \in \mathbb{R}^{d \times k}$ el peso preentrenado de una capa (por ejemplo $W_Q$ en un bloque de atencion multi-cabeza de Llama 3, donde $d = k = 4096$). LoRA propone:</p>
 $$\Delta W = B A$$
-<p>donde $B \in \mathbb{R}^{d \times r}$ y $A \in \mathbb{R}^{r \times k}$ son matrices entrenables, y$r$ es el <strong>rank</strong> latente, con $r \ll \min(d, k)$.</p>
+<p>donde $B \in \mathbb{R}^{d \times r}$ y $A \in \mathbb{R}^{r \times k}$ son matrices entrenables, y $r$ es el <strong>rank</strong> latente, con $r \ll \min(d, k)$.</p>
 <p>El forward pass queda:</p>
 $$h = W_0 x + \Delta W x = W_0 x + B A x$$
 <p>Inicializacion canon (regla de la casa en <code>peft</code>):</p>
 <ul>
-  <li>$A \sim \mathcal{U}\left(-\frac{1}{\sqrt{r}}, \frac{1}{\sqrt{r}}\right)$ (uniforme pequena para romper simetria)</li>
+  <li>$A \sim \mathcal{U}\left(-\frac{1}{\sqrt{k}}, \frac{1}{\sqrt{k}}\right)$ (uniforme pequena para romper simetria; en <code>peft</code> es la init Kaiming uniforme con $k$ = in_features)</li>
   <li>$B = 0$ (asi $\Delta W = 0$ al inicio, el modelo arranca identico al base)</li>
 </ul>
 <p>Simbolo por simbolo:</p>
@@ -179,16 +179,16 @@ $$h = W_0 x + \Delta W x = W_0 x + B A x$$
 </tr>
 </tbody>
 </table>
-<p>Ese <strong>0.78%</strong> es la cifra clave. Multiplicada en todas las matrices <code>q_proj</code>, <code>k_proj</code>, <code>v_proj</code>, <code>o_proj</code> de las 32 capas de Llama 3 8B, da unos 3.4M parametros entrenables contra 8.03B totales. Eso cabe de sobra en una sola GPU.</p>
+<p>Ese <strong>0.78%</strong> es la cifra clave. Multiplicada en todas las matrices <code>q_proj</code>, <code>k_proj</code>, <code>v_proj</code>, <code>o_proj</code> de las 32 capas de Llama 3 8B, da unos 13.6M parametros entrenables (en Llama 3 8B <code>k_proj</code> y <code>v_proj</code> van de 4096 a 1024 por GQA) contra 8.03B totales. Eso cabe de sobra en una sola GPU.</p>
 <p>Otras familias de PEFT que <code>peft</code> soporta:</p>
 <ol>
-  <li><strong>Prefix Tuning</strong>: prepende vectores $P \in \mathbb{R}^{l \times d}$ entrenables al KV-cache deatencion.</li>
+  <li><strong>Prefix Tuning</strong>: prepende vectores $P \in \mathbb{R}^{l \times d}$ entrenables al KV-cache de atencion.</li>
   <li><strong>P-Tuning v2</strong>: igual idea, vectores por capa.</li>
-  <li><strong>IA3</strong> (<em>Infused Adapter by Inhibiting and Amplifying Inner Activations</em>): multiplicaactivaciones por vectores $l \in \mathbb{R}^{d}$ aprendidos,類似 a FiLM pero mas simple.</li>
+  <li><strong>IA3</strong> (<em>Infused Adapter by Inhibiting and Amplifying Inner Activations</em>): multiplica activaciones por vectores $l \in \mathbb{R}^{d}$ aprendidos, similar a FiLM pero mas simple.</li>
   <li><strong>Adapters (Houlsby et al.)</strong>: pequenas MLP que se insertan en serie despues de $W_0$.</li>
 </ol>
 <h2>2. Como <code>peft</code> (HF library) resuelve esto por vos</h2>
-<p>La libreria <code>peft</code> es laimplementacion de referencia de Hugging Face para todos losmetodos anteriores. Suarquitectura interna tiene tres capas:</p>
+<p>La libreria <code>peft</code> es la implementacion de referencia de Hugging Face para todos los metodos anteriores. Su arquitectura interna tiene tres capas:</p>
 <p><strong>Capa 1: <code>PeftConfig</code></strong>. Dataclass que congela el metodo (LoRA, IA3, Prefix, etc.) y sus hiperparametros. La mas usada es <code>LoraConfig</code>:</p>
 <pre><code class="language-python">from peft import LoraConfig, TaskType
 
@@ -201,9 +201,9 @@ LoraConfig(
     target_modules=["q_proj", "v_proj"],  # donde inyectar B y A
     modules_to_save=None,          # modulos extra a entrenar completos (cuidado)
 )</code></pre>
-<p>**Capa 2: inyectores (<code>inject_adapter_in_model</code>)<code>. Recorre los modulos del modelo base, busca por nombre los </code>target_modules<code>, y los reemplaza por una </code>peft.tuners.lora.Linear<code> que envuelve la </code>nn.Linear<code> original. La magia es que todo lo demas queda congelado automaticamente; PyTorch ni siquiera registra </code>requires_grad=True` sobre ellos.</p>
+<p><strong>Capa 2: inyectores (<code>inject_adapter_in_model</code>)</strong>. Recorre los modulos del modelo base, busca por nombre los <code>target_modules</code>, y los reemplaza por una <code>peft.tuners.lora.Linear</code> que envuelve la <code>nn.Linear</code> original. La magia es que todo lo demas queda congelado automaticamente: <code>peft</code> marca esos pesos con <code>requires_grad=False</code> y solo las matrices <code>lora_A</code> y <code>lora_B</code> reciben gradiente.</p>
 <p><strong>Capa 3: <code>PeftModel</code> y helpers</strong>. Una vez envuelto, obtienes un <code>PeftModel</code> que se comporta exactamente como el modelo original (mismo forward, mismo <code>generate()</code>) pero con <code>Delta W</code> inyectado en runtime.</p>
-<p>Lasub-api mas usada en produccion:</p>
+<p>La sub-api mas usada en produccion:</p>
 <table>
 <thead>
 <tr>
@@ -226,7 +226,7 @@ LoraConfig(
 </tr>
 <tr>
   <td><code>model.save_pretrained(path)</code></td>
-  <td>Guardar solo los pesos del adapter (~10-30 MB)</td>
+  <td>Guardar solo los pesos del adapter (decenas de MB)</td>
 </tr>
 <tr>
   <td><code>set_adapter(name)</code> / <code>disable_adapter()</code></td>
@@ -247,9 +247,9 @@ base = AutoModelForCausalLM.from_pretrained("meta-llama/Meta-Llama-3-8B")
 config = LoraConfig(r=16, lora_alpha=32, target_modules="all-linear")
 peft_model = get_peft_model(base, config)
 peft_model.print_trainable_parameters()
-# trainable params: 20,971,520 || all params: 8,030,261,248 || trainable%: 0.2612</code></pre>
-<p><code>target_modules="all-linear"</code> es una <em>magia</em> de <code>peft</code> 0.6+: aplica LoRA a <strong>toda</strong> capa <code>nn.Linear</code>. Util cuando no quieres pensar,peligroso porque quintuplica memoria. Para casos disciplinados,pasa una lista explicita: <code>["q_proj", "v_proj"]</code> arranca en Llama 3; <code>["q_proj", "k_proj", "v_proj", "o_proj"]</code> ya esagresivo.</p>
-<p>Para control fino, la flag clave es <strong><code>modules_to_save</code></strong>. Aqui <em>no</em> se inyecta LoRA: se <strong>entrena el modulo completo</strong> (con backprop completo, no adapter). Util para <code>lm_head</code> o <code>embed_tokens</code> si quieresadaptar el vocabulario o la cabeza de salida. Pero ojo, ese modulo pesa muchisimo: <code>embed_tokens</code> en Llama 3 8B son 524M parametros. Si lo agregas a <code>modules_to_save</code>, se te va la economia del PEFT al garete.</p>
+# trainable params: 41,943,040 || all params: 8,072,204,288 || trainable%: 0.5196</code></pre>
+<p><code>target_modules="all-linear"</code> es una <em>magia</em> de las versiones recientes de <code>peft</code>: aplica LoRA a <strong>toda</strong> capa <code>nn.Linear</code> (menos la cabeza de salida). Util cuando no quieres pensar, pero multiplica los parametros entrenables (arriba, con $r = 16$, 41.9M contra 13.6M solo en atencion). Para casos disciplinados, pasa una lista explicita: <code>["q_proj", "v_proj"]</code> arranca en Llama 3; <code>["q_proj", "k_proj", "v_proj", "o_proj"]</code> ya es agresivo.</p>
+<p>Para control fino, la flag clave es <strong><code>modules_to_save</code></strong>. Aqui <em>no</em> se inyecta LoRA: se <strong>entrena el modulo completo</strong> (con backprop completo, no adapter). Util para <code>lm_head</code> o <code>embed_tokens</code> si quieres adaptar el vocabulario o la cabeza de salida. Pero ojo, ese modulo pesa muchisimo: <code>embed_tokens</code> en Llama 3 8B son ~525M parametros (128,256 x 4096). Si lo agregas a <code>modules_to_save</code>, se te va la economia del PEFT al garete.</p>
 <pre><code class="language-python">LoraConfig(
     target_modules=["q_proj", "v_proj"],
     modules_to_save=["lm_head"],  # solo si sabes lo que haces
@@ -375,13 +375,16 @@ class PEFTTrainingPipeline:
         trainer.model.save_pretrained(adapter_dir)
         self.tokenizer.save_pretrained(adapter_dir)
         return adapter_dir</code></pre>
-<p>Notas de la implementacion: <code>packing=True</code> concatena muestras hasta <code>max_seq_length</code> y entrena con documentattention causal completa. <code>optim="paged_adamw_8bit"</code> mueve eloptimizer state a RAM cuando se satura la VRAM, salvandote de OOM silenciosos. <code>gradient_checkpointing</code> recomputaactivaciones bajo demanda y baja el peak de VRAM a ~40% del costo original.</p>
+<p>Notas de la implementacion: <code>packing=True</code> concatena muestras hasta <code>max_seq_length</code> y entrena con atencion causal sobre toda la secuencia empaquetada (las muestras pueden verse entre si). <code>optim="paged_adamw_8bit"</code> mueve el optimizer state a RAM cuando se satura la VRAM, salvandote de OOM silenciosos. <code>gradient_checkpointing</code> recomputa activaciones bajo demanda y baja el peak de VRAM a cambio de computo extra.</p>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
-<p>Tres checks que te salvan antes de pegarte untiro:</p>
+<p>Tres checks que te salvan antes de pegarte un tiro:</p>
 <pre><code class="language-python">from peft import PeftModel
 
 def sanity_check_adapter(base_path: str, adapter_path: Path) -&gt; None:
     """Verifica que el adapter realmente se diferencia del base."""
+    # PeftModel.from_pretrained inyecta las capas LoRA EN EL SITIO sobre `base`,
+    # asi que necesitamos una copia limpia como referencia.
+    reference = AutoModelForCausalLM.from_pretrained(base_path, dtype=torch.bfloat16)
     base = AutoModelForCausalLM.from_pretrained(base_path, dtype=torch.bfloat16)
     with_adapter = PeftModel.from_pretrained(base, str(adapter_path))
 
@@ -390,21 +393,21 @@ def sanity_check_adapter(base_path: str, adapter_path: Path) -&gt; None:
         if "lora_" not in name:
             assert not p.requires_grad, f"Bug: {name} esta entrenable"
 
-    # Check 2: pesos base identicos byte a byte
+    # Check 2: pesos base identicos a la referencia
+    ref_sd = reference.state_dict()
     diff_norm = 0.0
-    for (n1, p1), (n2, p2) in zip(
-        base.named_parameters(),
-        with_adapter.named_parameters(),
-    ):
-        if "lora_" not in n2:
-            diff_norm += (p1 - p2).float().norm().item() ** 2
+    for n, p in with_adapter.named_parameters():
+        if "lora_" in n:
+            continue
+        key = n.replace("base_model.model.", "", 1).replace(".base_layer", "")
+        diff_norm += (ref_sd[key].float() - p.detach().float()).norm().item() ** 2
     assert diff_norm == 0.0, "Pesos base fueron modificados: congelamiento roto"
 
     # Check 3: outputs sin adapter != outputs con adapter (medido en logits)
     tok = AutoTokenizer.from_pretrained(base_path)
     inputs = tok("Hola, esto es una prueba", return_tensors="pt")
     with torch.no_grad():
-        out_base = base(**inputs).logits
+        out_base = reference(**inputs).logits
         out_ada = with_adapter(**inputs).logits
     delta = (out_base - out_ada).abs().mean().item()
     assert delta &gt; 1e-6, "Adapter no esta haciendo nada: B probablemente esta en 0"
@@ -427,39 +430,46 @@ def sanity_check_adapter(base_path: str, adapter_path: Path) -&gt; None:
 )
 pipeline = PEFTTrainingPipeline(spec)
 adapter_path = pipeline.run()
-# trainable params: 13,631,488 || all params: 8,030,261,248 || trainable%: 0.1698
-# VRAM pico observado en RTX 4090 24GB: ~18.7GB (vs OOM en full)</code></pre>
+# trainable params: 13,631,488 (~0.17% de los 8.03B del modelo base; con 4-bit,
+# print_trainable_parameters muestra un 'all params' distinto por el empaquetado)
+# VRAM pico: depende de batch y secuencia; medela con torch.cuda.max_memory_allocated()</code></pre>
 <h3>Caso 2: Multi-tenant serving con hot-swap de adapters</h3>
 <pre><code class="language-python">import torch
 from peft import PeftModel
 
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+model_id = "meta-llama/Meta-Llama-3-8B-Instruct"
+tokenizer = AutoTokenizer.from_pretrained(model_id)
 base = AutoModelForCausalLM.from_pretrained(
-    "meta-llama/Meta-Llama-3-8B-Instruct",
+    model_id,
     dtype=torch.bfloat16,
     device_map="cuda:0",
 )
 
 class MultiTenantRouter:
-    def __init__(self, base, adapter_dir: Path):
-        self.peft = PeftModel.from_pretrained(base, str(adapter_dir))
-        self.adapter_names = ["default", "tenant_bavaria", "tenant_sura"]
-
-    def load_all(self, adapter_dir: Path) -&gt; None:
-        for tenant in self.adapter_names:
-            path = adapter_dir / tenant
-            self.peft.load_adapter(str(path), adapter_name=tenant)
+    def __init__(self, base, tokenizer, adapter_dir: Path):
+        self.tokenizer = tokenizer
+        self.tenants = ["tenant_bavaria", "tenant_sura"]
+        # El primer adapter crea el PeftModel; los demas se cargan encima.
+        self.peft = PeftModel.from_pretrained(
+            base, str(adapter_dir / self.tenants[0]), adapter_name=self.tenants[0]
+        )
+        for tenant in self.tenants[1:]:
+            self.peft.load_adapter(str(adapter_dir / tenant), adapter_name=tenant)
 
     def route(self, tenant: str, prompt: str) -&gt; str:
-        with self.peft.disable_adapter():
-            self.peft.set_adapter(tenant if tenant in self.adapter_names else "default")
-        return self.peft.generate(
-            **self.tokenizer(prompt, return_tensors="pt").to("cuda:0"),
-            max_new_tokens=512,
-        )
+        inputs = self.tokenizer(prompt, return_tensors="pt").to("cuda:0")
+        if tenant in self.tenants:
+            self.peft.set_adapter(tenant)  # hot-swap: sin recargar el modelo base
+            out = self.peft.generate(**inputs, max_new_tokens=512)
+        else:
+            with self.peft.disable_adapter():  # tenant desconocido: modelo base puro
+                out = self.peft.generate(**inputs, max_new_tokens=512)
+        return self.tokenizer.decode(out[0], skip_special_tokens=True)
 
-router = MultiTenantRouter(base, Path("./adapters"))
-router.load_all(Path("./adapters"))
-# 3 tenants comparten UN modelo base de 16GB en VRAM, total adapters: ~80MB</code></pre>
+router = MultiTenantRouter(base, tokenizer, Path("./adapters"))
+# Los tenants comparten UN modelo base de 16GB en VRAM; cada adapter suma decenas de MB</code></pre>
 <h3>Caso 3: Adapter mergeado para distribucion</h3>
 <pre><code class="language-python">from peft import PeftModel
 
@@ -471,23 +481,25 @@ merged = peft.merge_and_unload()
 merged.save_pretrained("./dist/juridico-co-merged")
 
 # Conversion a GGUF para ollama/llama.cpp
-# !python llama.cpp/convert.py ./dist/juridico-co-merged --outfile juridico-co.gguf
-# Tamanos: adapter solo = 52MB. merged = 16GB. mismo accuracy post-merge.</code></pre>
+# !python llama.cpp/convert_hf_to_gguf.py ./dist/juridico-co-merged --outfile juridico-co.gguf
+# Tamanos: adapter solo = ~52MB (r=16, 4 proyecciones de atencion, fp32). merged = 16GB.</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: "Entrene 5 epochs y la loss no bajo de 2.1"</h3>
 <p><strong>Como reproducirlo.</strong> Configuras <code>learning_rate=5e-5</code> con <code>target_modules=["q_proj"]</code> y <code>r=4</code>. La loss se queda pegada.</p>
-<p><strong>Deteccion numerica.</strong> <code>lora_alpha/r</code> da <code>4/4 = 1.0</code>. La actualizacion efectiva es $(1.0) \cdot BA$, que es minima comparada con la magnitud tipica de losactivaciones. Ademas <code>lr=5e-5</code> esbajo para LoRA: <code>peft</code> recomienda entre <code>1e-4</code> y <code>5e-4</code>, porque solo entrenas un 0.2% de los pesos y necesitan subir rapido.</p>
+<p><strong>Deteccion numerica.</strong> <code>lora_alpha/r</code> da <code>4/4 = 1.0</code>. La actualizacion efectiva es $(1.0) \cdot BA$, que es minima comparada con la magnitud tipica de las activaciones. Ademas <code>lr=5e-5</code> es bajo para LoRA: lo habitual es entre <code>1e-4</code> y <code>5e-4</code>, porque solo entrenas un 0.2% de los pesos y necesitan subir rapido.</p>
 <p><strong>Soluciones.</strong></p>
 <ol>
   <li>Subir <code>lora_alpha</code> a 32 con <code>r=16</code> para tener <code>alpha/r = 2.0</code>.</li>
   <li>Subir <code>learning_rate</code> a <code>2e-4</code>.</li>
   <li>Aumentar <code>r</code> a 16 o 32 si el dominio es muy lejano al preentrenamiento.</li>
 </ol>
-<pre><code class="language-python">LoraConfig(r=16, lora_alpha=32, learning_rate=2e-4)  # ratio = 2.0, LR 4x mayor</code></pre>
+<pre><code class="language-python">LoraConfig(r=16, lora_alpha=32)                    # alpha/r = 2.0
+TrainingArguments(output_dir="out", learning_rate=2e-4)  # LR 4x mayor (antes 5e-5)</code></pre>
 <h3>Problema 2: Catastrophic forgetting silencioso</h3>
 <p><strong>Como reproducirlo.</strong> Anades <code>modules_to_save=["embed_tokens"]</code> por error, entrenas 3 epochs, y tu perplexity en dataset general se dispara de 8.2 a 47.3.</p>
-<p><strong>Deteccion.</strong> El sanity check de la seccion 4.3 caseria el entrenamiento de <code>embed_tokens</code> (deberia ser congelado), pero no lo hace si esta en <code>modules_to_save</code>. Agrega una verificacion explicita:</p>
+<p><strong>Deteccion.</strong> El sanity check de la seccion 4.3 cazaria el entrenamiento de <code>embed_tokens</code> (deberia ser congelado), pero no lo hace si esta en <code>modules_to_save</code>. Agrega una verificacion explicita:</p>
 <pre><code class="language-python">def check_no_forgetting(base_path: str, adapter_path: Path, eval_prompts: list[str]):
+    import math
     base = AutoModelForCausalLM.from_pretrained(base_path, dtype=torch.bfloat16)
     ada = PeftModel.from_pretrained(base, str(adapter_path))
     tok = AutoTokenizer.from_pretrained(base_path)
@@ -507,29 +519,30 @@ merged.save_pretrained("./dist/juridico-co-merged")
             ).item())
 
     # Regla: subida de perplexity &gt; 10% indica forgetting
-    rel = (sum(ada_ppl) / len(ada_ppl)) / (sum(base_ppl) / len(base_ppl))
+    # (las listas guardan cross-entropy; perplexity = exp(cross-entropy))
+    rel = math.exp(sum(ada_ppl) / len(ada_ppl)) / math.exp(sum(base_ppl) / len(base_ppl))
     assert rel &lt; 1.10, f"Forgetting detectado: ratio perplexity = {rel:.3f}"</code></pre>
 <p><strong>Soluciones.</strong></p>
 <ol>
   <li>Quitar <code>embed_tokens</code> y <code>lm_head</code> de <code>modules_to_save</code>.</li>
   <li>Anadir KL-divergence regularization con el modelo base como teacher.</li>
-  <li>Mezclar 5-10% de datosgenerales en cada batch.</li>
+  <li>Mezclar un 5-10% de datos generales en cada batch.</li>
 </ol>
 <h3>Problema 3: Adapter no carga en produccion con error <code>size mismatch</code></h3>
 <p><strong>Deteccion.</strong> <code>RuntimeError: size mismatch for base_model.model.layers.0.self_attn.q_proj.lora_A: copying a param with shape torch.Size([16, 4096])</code>.</p>
-<p>La causa tipica es que guardaste el adapter con Llama 3 8B (hidden 4096) y lo intentascargar sobre Llama 2 7B (hidden 4096 tambien, pero la estructura de modulos cambia). Otra variante: cambio la version de <code>peft</code> entre training e inference.</p>
+<p>La causa tipica es que guardaste el adapter con Llama 3 8B (hidden 4096) y lo intentas cargar sobre Llama 2 7B (hidden 4096 tambien, pero las dimensiones de <code>k_proj</code> y <code>v_proj</code> cambian por GQA). Otra variante: cambio la version de <code>peft</code> entre training e inference.</p>
 <p><strong>Soluciones.</strong> Validar antes de desplegar:</p>
 <pre><code class="language-python">from safetensors.torch import load_file
 ckpt = load_file(Path(adapter_path) / "adapter_model.safetensors")
 # Verifica que las shapes correspondan a tu modelo destino
-expected = base_model.q_proj.weight.shape  # [out_features, in_features]
+expected = base_model.model.layers[0].self_attn.q_proj.weight.shape  # [out_features, in_features]
 assert "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight" in ckpt
 assert ckpt["base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"].shape[1] == expected[1]
 print("Adapter compatible con el modelo destino")</code></pre>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>Optimizacion 1: QLoRA + double quantization (Dettmers et al., 2023)</h3>
-<p>El truco es <strong>cuantizar el modelo base a 4 bits</strong> (NF4, <em>normal float 4-bit</em>) y entrenar LoRA encima en bf16. La double quantization cuantiza las <strong>constantes de cuantizacion</strong> mismas, ahorrando ~0.5 bits por parametro en promedio. Resultado: puedes entrenar Llama 3 8B en <strong>una sola GPU de 24GB</strong> con batch_size=2. Sin QLoRA, OOM inmediato.</p>
-<p>Trade-off: la cuantizacion 4-bit tiene un costo de ~1% en accuracy vs fp16. Pero combinado con LoRA, el efecto compuesto es despreciable y economizas 4x en VRAM.</p>
+<p>El truco es <strong>cuantizar el modelo base a 4 bits</strong> (NF4, <em>normal float 4-bit</em>) y entrenar LoRA encima en bf16. La double quantization cuantiza las <strong>constantes de cuantizacion</strong> mismas, ahorrando ~0.37 bits por parametro en promedio. Resultado: puedes entrenar Llama 3 8B en <strong>una sola GPU de 24GB</strong> con batch_size=2. Sin QLoRA, OOM inmediato.</p>
+<p>Trade-off: la cuantizacion 4-bit tiene un costo pequeno en accuracy vs fp16 (mide el tuyo). Combinado con LoRA, el efecto suele ser reducido y economizas ~4x en la VRAM de los pesos del modelo base.</p>
 <pre><code class="language-python">bnb_config = BitsAndBytesConfig(
     load_in_4bit=True,
     bnb_4bit_quant_type="nf4",
@@ -538,7 +551,7 @@ print("Adapter compatible con el modelo destino")</code></pre>
     bnb_4bit_quant_storage=torch.uint8,
 )</code></pre>
 <h3>Optimizacion 2: DoRA (Liu et al., 2024) — Weight-Decomposed LoRA</h3>
-<p>DoRA descompone cada peso $W$ como $W = m \cdot \frac{V}{\|V\|_c}$ donde $m$ es un vector de magnitudes entrenable y $V$ es la direccion (sobre la que aplica LoRA). El paper reporta hasta 2.3 puntos de accuracy extra sobre LoRA regular en benchmarks como GSM8K y HumanEval, con los mismos parametros entrenables.</p>
+<p>DoRA descompone cada peso $W$ como $W = m \cdot \frac{V}{\|V\|_c}$ donde $m$ es un vector de magnitudes entrenable y $V$ es la direccion (sobre la que aplica LoRA). El paper reporta mejoras de accuracy sobre LoRA regular en varios benchmarks (la magnitud depende del modelo y la tarea), con practicamente los mismos parametros entrenables.</p>
 <pre><code class="language-python">from peft import LoraConfig
 config = LoraConfig(
     r=16,
@@ -546,16 +559,16 @@ config = LoraConfig(
     target_modules=["q_proj", "v_proj"],
     use_dora=True,  # un solo flag activa la descomposicion
 )</code></pre>
-<p>Costo: 1.2x tiempo de entrenamiento vs LoRA plano. Vale la pena para dominios sensibles (legal, medico, finanzas).</p>
+<p>Costo: algo mas de tiempo de entrenamiento que LoRA plano (mide cuanto). Vale la pena para dominios sensibles (legal, medico, finanzas).</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p><strong>Recapitulando lo que aprendiste hoy:</strong></p>
 <ul>
-  <li><strong>PEFT</strong> entrena una fraccion minuscula de los parametros —tipicamente 0.1% a 3%— sobre un modelo preentrenado congelado, manteniendo el 95%+ de la calidad de un full fine-tune.</li>
-  <li><strong>LoRA</strong> descompone $\Delta W = B A$ con $r \ll \min(d, k)$, demostrando que el ajuste vive en un subespacio de baja dimensionalidad.</li>
-  <li>La libreria <code>peft</code> de Hugging Faceimplementa LoRA, IA3, Prefix Tuning, Adapters y mas con una API uniforme: <code>LoraConfig</code> + <code>get_peft_model()</code>.</li>
+  <li><strong>PEFT</strong> entrena una fraccion minuscula de los parametros —tipicamente 0.1% a 3%— sobre un modelo preentrenado congelado, manteniendo una calidad cercana a la de un full fine-tune en la mayoria de las tareas.</li>
+  <li><strong>LoRA</strong> descompone $\Delta W = B A$ con $r \ll \min(d, k)$, sugiriendo que el ajuste vive en un subespacio de baja dimensionalidad.</li>
+  <li>La libreria <code>peft</code> de Hugging Face implementa LoRA, IA3, Prefix Tuning, Adapters y mas con una API uniforme: <code>LoraConfig</code> + <code>get_peft_model()</code>.</li>
   <li><strong>QLoRA</strong> cuantiza el modelo base a 4-bit (NF4) y entrena LoRA en bf16 sobre esa base comprimida, permitiendo entrenar modelos de 8B en una sola GPU de 24GB.</li>
   <li><strong>Multi-tenant serving</strong> con hot-swap de adapters te da N clientes con UN modelo base cargado en VRAM.</li>
-  <li><strong>DoRA</strong> descompone magnitud y direccion para ganar 2+ puntos de accuracy sobre LoRA regular con el mismo costo de parametros.</li>
+  <li><strong>DoRA</strong> descompone magnitud y direccion para ganar accuracy sobre LoRA regular con casi el mismo costo de parametros.</li>
 </ul>
 <p><strong>Mini-checklist antes de mandar a produccion:</strong></p>
 <ol>

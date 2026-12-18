@@ -124,7 +124,7 @@ nav {
   <article class="article-body">
 <h2>Introduccion: La busqueda que se te murio en produccion a las 3am</h2>
 <p>Hay un momento que todo MLOps reconoce: abres el dashboard de tu sistema RAG y el P99 de retrieval se fue al carajo. Pasó de 180 ms a 4.7 segundos. Empezaste con 50 mil chunks, hoy tienes cinco millones, y tu <code>for chunk in collection: cosine(...)</code> que funcionaba en el notebook se está arrastrando como un job batch que nunca termina. Eso, parce, es porque no entendiste qué es una vector database hasta que te mordió, y te mordió el viernes a las 5pm cuando ya no había DevOps disponible.</p>
-<p>El patrón real del problema es siempre el mismo: el brute force $O(N \cdot d)$ te parece lineal y barato cuando $N$ es 10 mil. Cuando $N$ pasa del millón, la aritmética te explota en la cara. Un embedding de 1024 dimensiones con cinco millones de vectores en <code>float32</code> son 20 GB solo de datos crudos, y cada query tiene que tocarlos todos. Si haces 50 QPS, estás leyendo 1 TB/s de RAM solo para mover los embeddings. No hay forma con NumPy, ni con FAISS en CPU plana, ni con rezos. La ley de Amdahl te pasa la factura.</p>
+<p>El patrón real del problema es siempre el mismo: el brute force $O(N \cdot d)$ te parece lineal y barato cuando $N$ es 10 mil. Cuando $N$ pasa del millón, la aritmética te explota en la cara. Un embedding de 1024 dimensiones con cinco millones de vectores en <code>float32</code> son 20 GB solo de datos crudos, y cada query tiene que tocarlos todos. Si haces 50 QPS, estás leyendo 1 TB/s de RAM solo para mover los embeddings. No hay forma con NumPy, ni con FAISS en CPU plana, ni con rezos. El ancho de banda de memoria te pasa la factura.</p>
 <p>Las vector databases no son "Postgres con un índice nuevo". Son estructuras de datos especializadas (HNSW, IVF, PQ, DiskANN, ScaNN) que aproximan nearest neighbors en $O(\log N)$ con recall controlable, y esa diferencia entre $O(N)$ y $O(\log N)$ es exactamente la que separa un demo en Streamlit de un sistema que factura siete cifras. Este artículo es sobre esa diferencia: cómo funciona por dentro, cómo se operan Pinecone, Milvus y ChromaDB en producción, y en dónde te van a fallar para que no te agarre dormido como me agarró a mí la primera vez.</p>
 <h2>1. Que es una Vector Database? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana: la bodega de repuestos de cinco pisos</h3>
@@ -156,23 +156,23 @@ $$
 $$
 T_{\text{brute}} = O(N \cdot d)
 $$
-<p>Con $N = 5 \times 10^6$ y $d = 1024$, son $5.12 \times 10^9$ operaciones de punto flotante por query. A 50 GFLOPs (CPU moderna AVX-512), son ~100 ms mínimo, sin contar el ancho de banda de memoria, que es el verdadero cuello de botella: leer 20 GB secuenciales desde RAM a 50 GB/s son 400 ms solo de memcpy. Multiplica eso por 50 QPS y tienes 20 GB/s sostenidos de tráfico de memoria. No hay CPU que aguante.</p>
+<p>Con $N = 5 \times 10^6$ y $d = 1024$, son $5.12 \times 10^9$ operaciones de punto flotante por query. A 50 GFLOPs (CPU moderna AVX-512), son ~100 ms mínimo, sin contar el ancho de banda de memoria, que es el verdadero cuello de botella: leer 20 GB secuenciales desde RAM a 50 GB/s son 400 ms solo de memcpy. Multiplica eso por 50 QPS y tienes 1 TB/s sostenido de tráfico de memoria. No hay CPU que aguante.</p>
 <p><strong>HNSW</strong> reduce esto drásticamente. La complejidad de búsqueda promedio es:</p>
 $$
 T_{\text{HNSW}} \approx O(\log N \cdot M \cdot d)
 $$
 <p>Donde $M$ es el número promedio de conexiones bidireccionales por nodo en el grafo (típicamente 16-48). Con $\log_2(5 \times 10^6) \approx 22$ y $M = 16$, son $22 \cdot 16 \cdot 1024 \approx 360$ mil operaciones. <strong>Cuatro órdenes de magnitud menos</strong> que el brute force. La intuición geométrica es la bodega de Manolo: cada capa del grafo provee "atajos" que colapsan la dimensionalidad efectiva del espacio de búsqueda. El precio es construcción $O(N \cdot \log N \cdot M \cdot d)$ y memoria extra por las aristas del grafo (factor $\sim 1.5$ sobre el tamaño del vector crudo).</p>
-<p><strong>IVF-PQ</strong> (Inverted File with Product Quantization) ataca el problema desde otro flanco: en vez de acelerar la navegación, comprime los vectores en disco y RAM. PQ divide cada vector en $m$ sub-vectores de $d/m$ dimensiones y reemplaza cada sub-vector por el ID de su centroide más cercano en un codebook de $k$ centroides (típicamente $k = 256$). Memoria por vector:</p>
+<p><strong>IVF-PQ</strong> (Inverted File with Product Quantization) ataca el problema desde otro flanco: en vez de acelerar la navegación, comprime los vectores en disco y RAM. PQ divide cada vector en $m$ sub-vectores de $d/m$ dimensiones y reemplaza cada sub-vector por el ID de su centroide más cercano en un codebook de $k$ centroides (típicamente $k = 256$). Con $m = 128$ sub-vectores de 8 dimensiones cada uno, la memoria por vector es:</p>
 $$
-\text{bytes}_{\text{PQ}} = \frac{d \cdot \log_2 k}{8} = \frac{1024 \cdot 8}{8} = 128 \text{ bytes}
+\text{bytes}_{\text{PQ}} = \frac{m \cdot \log_2 k}{8} = \frac{128 \cdot 8}{8} = 128 \text{ bytes}
 $$
-<p>vs. 4096 bytes en <code>float32</code>. <strong>Compresión 32x</strong>. El recall cae del ~0.99 al ~0.95, lo cual es brutal para casi todos los casos de RAG. IVF complementa PQ particionando el espacio en <code>nlist</code> celdas de Voronoi y buscando solo en las <code>nprobe</code> celdas más cercanas al query:</p>
+<p>vs. 4096 bytes en <code>float32</code>. <strong>Compresión 32x</strong>. Tipicamente el recall cae del ~0.99 a algo cercano a ~0.95 (depende del dataset), lo cual es tolerable para casi todos los casos de RAG. IVF complementa PQ particionando el espacio en <code>nlist</code> celdas de Voronoi y buscando solo en las <code>nprobe</code> celdas más cercanas al query:</p>
 $$
 T_{\text{IVF-PQ}} \approx O(\text{nprobe} \cdot \frac{N}{\text{nlist}} \cdot d_{\text{comprimida}})
 $$
 <h2>2. Como Pinecone, Milvus y ChromaDB resuelven esto por vos</h2>
 <p>Los tres motores usan variantes de estos algoritmos. La diferencia está en cuánto control fino te dan y cuánto tienes que operar tú.</p>
-<p><strong>Pinecone</strong> es serverless puro desde su versión 3. Abres una cuenta, creas un índice vía API REST o gRPC, subes vectores, consultas. Por debajo usa un HNSW propietario con sharding automático y replicación multi-zona. Te abstrae la operación pero te ata a su pricing por pod y a sus regiones (AWS us-east-1, us-west-2, etc.). La nueva API <code>pc.Index()</code> con <code>ServerlessSpec</code> cobra por GB-vector-mes y por operaciones de lectura. Sirve para producción mediana/grande si no quieres operar infraestructura y tu latencia objetivo no es sub-50ms.</p>
+<p><strong>Pinecone</strong> ofrece indices serverless desde su versión 3 (los indices pod-based siguen existiendo). Abres una cuenta, creas un índice vía API REST o gRPC, subes vectores, consultas. Por debajo usa un HNSW propietario con sharding automático y replicación multi-zona. Te abstrae la operación pero te ata a su pricing (por pod o por uso, segun el tipo de indice) y a sus regiones (AWS us-east-1, us-west-2, etc.). La nueva API <code>pc.Index()</code> con <code>ServerlessSpec</code> cobra por GB-vector-mes y por operaciones de lectura. Sirve para producción mediana/grande si no quieres operar infraestructura y tu latencia objetivo no es sub-50ms.</p>
 <p><strong>Milvus</strong> es open source (LF AI & Data) y corre como cluster de microservicios. Maneja HNSW, IVF, Flat, DiskANN, PQ, SQ, RBAC, multi-tenancy, sharding consistente por hash, separación storage-compute (etcd para metadata, MinIO/S3 para object storage, Pulsar/Kafka opcional para WAL). Es lo que montas cuando necesitas controlar cada tuerca del sistema. La curva de aprendizaje es empinada: <code>attu</code> (la UI), <code>milvus_cli</code>, los <code>index_params</code> por tipo de índice, la gestión de segmentos. Pero una vez que lo dominas, puedes servir 100M+ vectores con P95 controlado.</p>
 <p><strong>ChromaDB</strong> es la opción "rápida y sucia": un solo binario Python, persiste en DuckDB o SQLite, sin cluster, sin sharding. Perfecto para prototipos, notebooks, y sistemas chicos (menos de 500 mil vectores). Para producción real necesitas migrar a Milvus o Pinecone porque ChromaDB no tiene failover, no escala horizontalmente, y su concurrencia es limitada.</p>
 <p>El diagrama de capas de un sistema moderno se ve así:</p>
@@ -187,7 +187,7 @@ $$
 [Reranker (cross-encoder)]
             ↓
 [LLM con contexto + citas]</code></pre>
-<p>Cada capa añade costo y latencia. Un stack sin rerank es más rápido pero menos preciso; con rerank sumas 30-80 ms y subes recall del 0.85 al 0.95. La decisión depende de si tu LLM downstream puede "sobrevivir" con ruido en el top-k o si necesitas precision quirúrgica (legal, médico, finanzas).</p>
+<p>Cada capa añade costo y latencia. Un stack sin rerank es más rápido pero menos preciso; con rerank sumas decenas de ms y el recall suele subir (orden de magnitud ilustrativo: de 0.85 a 0.95, depende del corpus). La decisión depende de si tu LLM downstream puede "sobrevivir" con ruido en el top-k o si necesitas precision quirúrgica (legal, médico, finanzas).</p>
 <h2>3. Pinecone, Milvus, ChromaDB: Uso Directo y Casos de Control Fino</h2>
 <p>Veamos los tres con el mismo ejemplo: indexar 10 mil chunks de documentos jurídicos colombianos y buscar por consulta semántica con filtro por metadata.</p>
 <p><strong>Pinecone (serverless, SDK v5+):</strong></p>
@@ -225,38 +225,36 @@ results = index.query(
 <pre><code class="language-python">from pymilvus import MilvusClient
 
 client = MilvusClient(uri="http://milvus.internal:19530")
+index_params = client.prepare_index_params()
+index_params.add_index(
+    field_name="vector",
+    index_type="HNSW",  # Tambien puedes crear indice IVF_PQ, DiskANN, etc.
+    metric_type="COSINE",
+    params={"M": 16, "efConstruction": 200},
+)
 client.create_collection(
     collection_name="jurisprudencia",
     dimension=1024,
     metric_type="COSINE",
-    index_params={
-        "index_type": "HNSW",
-        "params": {"M": 16, "efConstruction": 200},
-    },
-    # Tambien puedes crear indice IVF_PQ, DiskANN, etc.
+    index_params=index_params,
 )
 
 # Bulk insert con primary key y metadata estructurada
 data = [
     {"id": i, "vector": emb.tolist(),
-     "fuente": "corte", "año": 2024, "texto": text}
+     "fuente": "corte", "anio": 2024, "texto": text}
     for i, emb, text in zip(ids, embeddings, texts)
 ]
 client.insert(collection_name="jurisprudencia", data=data)
 
-# HNSW ef_search se sube en caliente sin reindexar (muy util en debug)
-client.alter_index_properties(
-    collection_name="jurisprudencia",
-    index_name="vector",
-    properties={"efSearch": 128},
-)
-
+# HNSW ef (efSearch) se pasa por query en search_params, asi que se sube
+# en caliente sin reindexar (muy util en debug)
 results = client.search(
     collection_name="jurisprudencia",
     data=[query_vec],
-    filter='fuente == "corte" and año &gt;= 2020',
+    filter='fuente == "corte" and anio &gt;= 2020',
     limit=10,
-    output_fields=["texto", "metadata"],
+    output_fields=["texto", "fuente"],
     search_params={"metric_type": "COSINE", "params": {"ef": 128}},
 )</code></pre>
 <p><strong>ChromaDB (local, single-node):</strong></p>
@@ -466,8 +464,8 @@ class HybridRetriever:
 hits = retriever.retrieve(
     query=query,
     filter_expr={
-        "tipo_documento": "sentencia_t",
-        "año": {"$gte": 2016},
+        "tipo_documento": {"$in": ["sentencia_t", "sentencia_c", "sentencia_su"]},
+        "año": {"$gte": 2008},
     },
 )
 
@@ -532,29 +530,29 @@ class SemanticCache:
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: El recall se desplomó de 0.92 a 0.61 despues de un upgrade</h3>
 <p>Síntoma en producción: las respuestas del RAG empiezan a ser irrelevantes de un día para otro. Tu equipo tocó el modelo de embedding de <code>bge-base</code> (768 dim) a <code>bge-m3</code> (1024 dim) "porque es mejor en el paper" y se le olvidó reindexar el collection.</p>
-<p><strong>Diagnóstico numérico:</strong> verifica la dimensión y la distribución de normas de los embeddings almacenados vs los nuevos. Si el índice fue creado con <code>dimension=768</code> y le metes vectores de 1024, Milvus y Pinecone truncan en silencio. ChromaDB lanza un error de dimensión.</p>
+<p><strong>Diagnóstico numérico:</strong> verifica la dimensión y la distribución de normas de los embeddings almacenados vs los nuevos. Si el índice fue creado con <code>dimension=768</code> y le metes vectores de 1024, Milvus, Pinecone y ChromaDB lanzan un error de dimensión. Lo que degrada el recall en silencio es cambiar a un modelo con la misma dimensión (o consultar con un modelo distinto al que indexó) sin reindexar.</p>
 <pre><code class="language-python">import numpy as np
 from pymilvus import Collection
 
 collection = Collection("jurisprudencia")
 sample = collection.query(
-    expr="id &lt; 1000", limit=1000, output_fields=["embedding"]
+    expr="id &lt; 1000", limit=1000, output_fields=["vector"]
 )
-vectors = np.array([r["embedding"] for r in sample], dtype=np.float32)
+vectors = np.array([r["vector"] for r in sample], dtype=np.float32)
 print(f"shape={vectors.shape} mean_norm={np.linalg.norm(vectors, axis=1).mean():.3f}")
 # Esperado: shape=(1000, 1024) mean_norm=1.000
-# Si shape=(1000, 768) -&gt; dim mismatch silencioso, hay que reindexar
+# Si shape=(1000, 768) -&gt; el indice sigue en el modelo viejo, hay que reindexar
 # Si mean_norm != 1.0 -&gt; modelo no normaliza los embeddings</code></pre>
 <p><strong>Soluciones:</strong></p>
 <ol>
   <li><strong>Versiona el esquema del índice</strong>: almacena el nombre del modelo de embedding en metadata del collection y valida en cada upsert que <code>len(embedding) == schema.dim</code>.</li>
   <li><strong>Reindexa en background</strong>: usa Milvus <code>release_collection</code> → <code>drop_index</code> → recrear → bulk insert; o en Pinecone crea un índice nuevo con sufijo <code>-v2</code> y migra con un script de upsert dual.</li>
-  <li><strong>Snapshot pre-upgrade</strong>: siempre toma un dump del collection antes de cualquier cambio. Milvus tiene <code>milvus_backup</code>; Pinecone tiene <code>index.export()</code>. Sin fiesta si no tienes esto.</li>
+  <li><strong>Snapshot pre-upgrade</strong>: siempre toma un dump del collection antes de cualquier cambio. Milvus tiene <code>milvus_backup</code>; Pinecone ofrece backups de indices serverless. Sin fiesta si no tienes esto.</li>
   <li><strong>Canary deployment</strong>: enruta 5% del tráfico al nuevo índice, mide recall@10 en shadow mode durante 48 horas antes de promover.</li>
 </ol>
 <h3>Problema 2: P99 de latencia subio de 200 ms a 3.4 segundos</h3>
 <p>Síntoma: los primeros queries del día van rápido, pero después de 6 horas el P99 se va al piso. Miras <code>vmstat</code> y ves <code>si/so</code> (swap in/out) alto. Tu índice no cabe en RAM.</p>
-<p><strong>Diagnóstico:</strong> tu colección es de 8M vectores de 1024 dim en <code>float32</code> = 32 GB de datos crudos. Con overhead de HNSW (factor ~1.5x) son ~48 GB. Tu nodo tiene 24 GB de RAM. El OS está swappeando parte del índice a disco. HNSW en disco es 50-100x más lento que en RAM.</p>
+<p><strong>Diagnóstico:</strong> tu colección es de 8M vectores de 1024 dim en <code>float32</code> = ~30.5 GiB (32.8 GB) de datos crudos. Con overhead de HNSW (factor ~1.5x) son ~46 GiB. Tu nodo tiene 24 GB de RAM. El OS está swappeando parte del índice a disco. HNSW en disco es mucho más lento que en RAM.</p>
 <pre><code class="language-python"># Cuanta memoria necesitas realmente:
 n_vectors = 8_000_000
 dim = 1024
@@ -565,20 +563,20 @@ print(f"RAM minima: {total_gb:.1f} GB")
 # Esperado: ~45.8 GB. Tu nodo de 24 GB no sirve.</code></pre>
 <p><strong>Soluciones:</strong></p>
 <ol>
-  <li><strong>Quantization</strong>: habilita SQ (scalar quantization) o PQ. SQ8 baja memoria 4x con recall ~0.97. PQ baja 16-32x pero requiere reentrenar codebooks.</li>
+  <li><strong>Quantization</strong>: habilita SQ (scalar quantization) o PQ. SQ8 baja memoria 4x con una caida de recall pequena (orden de magnitud: recall ~0.97, depende del dataset). PQ baja 16-32x pero requiere reentrenar codebooks.</li>
   <li><strong>Sharding</strong>: parte el índice en N shards por hash del <code>document_id</code>. Cada shard cabe en un nodo separado, sumas RAM linealmente.</li>
-  <li><strong>DiskANN</strong>: si tu N pasa de 100M, migra a DiskANN (de Microsoft Research) que vive en SSD NVMe con latencia controlada < 10ms para ANN.</li>
+  <li><strong>DiskANN</strong>: si tu N pasa de 100M, migra a DiskANN (de Microsoft Research) que vive en SSD NVMe con latencia controlada (milisegundos) para ANN.</li>
   <li><strong>Tiered cache</strong>: las queries frecuentes se sirven de un cache RAM chico (top 1% hot vectors vía LRU), el resto va al índice completo en SSD.</li>
 </ol>
 <h3>Problema 3: Resultados vacios despues de un filtro de metadata</h3>
 <p>Síntoma: tu query sin filtro devuelve 10 resultados; con <code>filter={"año": 2024}</code> devuelve 0. El filtro está bien escrito pero Milvus no devuelve nada.</p>
 <p><strong>Causa común:</strong> Milvus hace <strong>prefilter</strong> por defecto: primero filtra todos los chunks con <code>año == 2024</code>, luego corre ANN solo sobre ese subset. Si el subset es muy chico (< 1000 vectores), el índice HNSW degrada porque las conexiones por capa son insuficientes y la búsqueda explota sin encontrar vecinos.</p>
-<p><strong>Solución:</strong> usa <strong>iterative filter</strong> o sube <code>iterative_filter_max_empty_buckets</code>, o mueve el filtro al rerank: trae 200 candidatos sin filtro y filtra en rerank.</p>
+<p><strong>Solución:</strong> usa <strong>iterative filter</strong> o pasa <code>hints: iterative_filter</code> en <code>search_params</code>, o mueve el filtro al rerank: trae 200 candidatos sin filtro y filtra en rerank.</p>
 <pre><code class="language-python"># MAL: prefilter duro que degrada recall en subsets pequenos
 results = client.search(
     collection_name="jurisprudencia",
     data=[query_vec],
-    filter='año == 2024',
+    filter='anio == 2024',
     limit=10,
 )
 
@@ -586,14 +584,12 @@ results = client.search(
 results = client.search(
     collection_name="jurisprudencia",
     data=[query_vec],
-    filter='año == 2024',
+    filter='anio == 2024',
     limit=10,
     search_params={
         "metric_type": "COSINE",
-        "params": {
-            "ef": 256,
-            "iterative_filter_max_empty_buckets": 100,
-        },
+        "hints": "iterative_filter",
+        "params": {"ef": 256},
     },
 )</code></pre>
 <h2>7. Optimizaciones de Produccion</h2>
@@ -604,28 +600,29 @@ index_params = {
     "index_type": "IVF_PQ",
     "params": {
         "nlist": 4096,        # numero de Voronoi cells (regla: ~4*sqrt(N))
-        "m": 8,               # sub-vectores (debe dividir d exacto)
+        "m": 128,             # sub-vectores (debe dividir d exacto: 1024/128 = 8 dims cada uno)
         "nbits": 8,           # bits por sub-vector codebook (2^nbits = 256 centroides)
     },
     "metric_type": "COSINE",
 }</code></pre>
 <p><strong>Trade-off:</strong> memoria cae 32x pero recall cae ~3-5%. En RAG, ese delta es tolerable porque el cross-encoder rerank compensa; en búsqueda de imágenes médicas donde el top-1 debe ser exacto, no es aceptable.</p>
 <h3>Optimizacion 2: Metadata filtering con indice bitmap</h3>
-<p>Si filtras siempre por el mismo campo (<code>tenant_id</code> en multi-tenancy, <code>status</code> en pipelines), crea un <strong>índice de bitmap</strong> sobre ese campo. Milvus y Pinecone lo soportan nativamente:</p>
+<p>Si filtras siempre por el mismo campo (<code>tenant_id</code> en multi-tenancy, <code>status</code> en pipelines), crea un <strong>índice de bitmap</strong> sobre ese campo. Milvus lo soporta nativamente (Pinecone indexa la metadata por su cuenta). Ojo: el bitmap rinde con campos de baja cardinalidad; con miles de tenants usa particiones o un índice <code>INVERTED</code>:</p>
 <pre><code class="language-python"># Milvus: indice bitmap sobre campo escalar
+index_params = client.prepare_index_params()
+index_params.add_index(field_name="tenant_id", index_type="BITMAP")
 client.create_index(
     collection_name="jurisprudencia",
-    field_name="tenant_id",
-    index_params={"index_type": "BITMAP"},
+    index_params=index_params,
 )</code></pre>
-<p>Ahora <code>filter='tenant_id == "bufete-xyz"'</code> es $O(1)$ en lookup en lugar de scan lineal sobre todos los vectores. En multi-tenancy con miles de tenants la diferencia es brutal: pasas de 800ms a 50ms por query.</p>
+<p>Ahora <code>filter='tenant_id == "bufete-xyz"'</code> se resuelve con el índice en lugar de un scan lineal sobre todos los vectores. En multi-tenancy la diferencia puede ser grande (orden de magnitud ilustrativo: de cientos de ms a decenas de ms por query, depende de tus datos).</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong>Versión del modelo de embedding en metadata</strong>: si cambiaste el modelo, ¿reindexaste? Compruébalo con <code>np.linalg.norm</code> antes de llorar en el canal de Slack.</li>
   <li><strong>Memoria primero, latencia después</strong>: un índice que no cabe en RAM es un índice muerto. Mide RAM, planeá shards, no improvises.</li>
   <li><strong>ef_search y efConstruction son tu perilla de recall</strong>: súbelos cuando bajes el modelo de embedding (768 → 384 dim pierdes recall); bájelos cuando necesites latencia sub-100ms.</li>
   <li><strong>Metadata filter es tu amigo y tu enemigo</strong>: prefilter ahorra cómputo pero degrada recall en subsets chicos. Itera, sube <code>ef</code>, o filtra en rerank.</li>
-  <li><strong>Cache semántico antes que RAG caro</strong>: si tienes queries repetitivas, un cosine > 0.92 te ahorra 60-80% del costo de LLM sin tocar la calidad.</li>
+  <li><strong>Cache semántico antes que RAG caro</strong>: si tienes queries repetitivas, un cosine > 0.92 te ahorra una fracción del costo de LLM proporcional a la tasa de queries repetidas (con 30% repetidas, hasta ~30%), a cambio de vigilar los falsos positivos del umbral.</li>
 </ul>
 <p>El día que tu sistema RAG pase de demo a producción, la diferencia entre "funciona en mi laptop" y "aguanta 50 QPS con P95 < 250 ms y recall@10 > 0.9" es exactamente la diferencia entre un array de NumPy y una vector database bien operada. No te confíes del tutorial del blog que dice "usa FAISS y ya". FAISS es una librería; Pinecone, Milvus y ChromaDB son productos con semánticas de operación muy distintas. Escoge el que tu equipo puede operar a las 3am del domingo, no el que tiene mejor benchmark en el paper.</p>
 <p>Hagale pues, ponlo en producción, instrumenta bien, y mide recall antes de mandar al usuario. 🔧</p>

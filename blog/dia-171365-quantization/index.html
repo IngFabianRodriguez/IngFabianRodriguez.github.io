@@ -124,11 +124,11 @@ nav {
   <article class="article-body">
 <h2>Introduccion: cuando el modelo no te cabe en la GPU y la factura llega</h2>
 <p>Te lo digo de una, parce: el dia que intentas cargar Llama-3.1-70B en una sola A100 de 80GB y te sale <code>CUDA out of memory</code> con 32GB ya ocupados, ese es el momento en que cuantizar deja de ser "una opcion del paper de Dettmers" y se vuelve "la unica manera de que esto llegue a produccion esta semana". Es lo que separa el demo que le muestras al CTO en una laptop del sistema que sirve 200 req/s en una GPU.</p>
-<p>El dolor real es economico, no tecnico. Una H100 de 80GB cuesta mas que un carro en Colombia. Si puedes correr el mismo modelo en una A10G de 24GB, tu costo por token baja de ~<span class="usd">$</span>0.0008 a ~<span class="usd">$</span>0.0002. Eso no es "optimizacion", es sostenibilidad del producto.</p>
+<p>El dolor real es economico, no tecnico. Una H100 de 80GB cuesta mas que un carro en Colombia. Si puedes correr el mismo modelo (o uno de la misma familia mas chico) en una GPU de 24GB, tu costo por token baja de forma notable (mide el tuyo: depende de tu proveedor y de tu carga). Eso no es "optimizacion", es sostenibilidad del producto.</p>
 <p>Y la segunda verdad que nadie te cuenta en el blog post: cuantizar mal no "casi funciona". Un modelo cuantizado a INT4 con calibration data de Wikipedia y luego desplegado para responder preguntas medicas colombianas funciona peor que el modelo FP16 pequeno. La cuantizacion no es magia, es un compromiso explicito entre bytes y precision. Si no mides el error en tu dominio, estas jugando a la loteria con tu accuracy.</p>
 <h2>1. Que es Quantization? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana: el piano de cola y el piano del bar</h3>
-<p>Imaginate un concertista que ensaya durante meses con un Steinway de cola afinado a 440 Hz, con teclas de marfil y pedal de sustain que responde en milisegundos. Llega el dia de la funcion y le dicen: "lo unico que tenemos es el piano electrico del bar de la esquina, el que tiene tres teclas pegadas y el volumen del低音 que zumba".</p>
+<p>Imaginate un concertista que ensaya durante meses con un Steinway de cola afinado a 440 Hz, con teclas de marfil y pedal de sustain que responde en milisegundos. Llega el dia de la funcion y le dicen: "lo unico que tenemos es el piano electrico del bar de la esquina, el que tiene tres teclas pegadas y el volumen de los bajos que zumba".</p>
 <p>El concertista toca. Las teclas pegadas le ganan dos o tres notas. El sustain se queda abajo cuando no debe. Pero la melodia sigue siendo reconocible. El publico tararea la cancion. La funcion "funciona", aunque no como el ensayo.</p>
 <p>Eso es quantization en ML. Tu modelo esta entrenado en FP32 (32 bits por peso, ~4.3 mil millones de valores representables). Lo "comprimes" a INT4 (4 bits, 16 valores posibles). Pierdes precision en cada peso individual, pero el modelo sigue produciendo salida util. Y lo mejor: cabe en una sola GPU de 24GB en vez de pedirte un cluster de 8xA100.</p>
 <p>Pero "sigue produciendo salida util" no es un regalo. Si cuantizas mal, el piano se desafina tanto que el publico se va antes del segundo acto. Por eso necesitas saber que estas haciendo, no solamente aplicar <code>load_in_4bit=True</code> y rezar.</p>
@@ -142,33 +142,33 @@ $$x \approx s \cdot q + z$$
   <li>$x$ es el peso original en FP32 (cualquier valor real dentro del rango del tensor).</li>
   <li>$q$ es el cuantizado en entero (por ejemplo INT8: $-128 \le q \le 127$, INT4 signed: $-8 \le q \le 7$).</li>
   <li>$s$ es el <strong>scale factor</strong> (cuanto "mundo real" cubre cada unidad entera; es el tamano del paso en la rejilla).</li>
-  <li>$z$ es el <strong>zero-point</strong> (que valor entero representa al cero en FP32; corrige el desbalance cuando el rango no es simetrico alrededor de cero).</li>
+  <li>$z$ es el <strong>offset</strong> de la rejilla: aqui, el valor real que corresponde a $q = 0$ (en el ejemplo de abajo, $z = \min(x) = -1.2$). Corrige el desbalance cuando el rango no es simetrico alrededor de cero. La variante con <em>zero-point</em> entero guarda en cambio $z_{\text{int}}$, el entero que representa al cero real: $q = \text{round}(x/s) + z_{\text{int}}$ y $x \approx s\,(q - z_{\text{int}})$.</li>
   <li>$\text{round}$ es la funcion de redondeo al entero mas cercano (banker's rounding en la mayoria de implementaciones).</li>
 </ul>
 <p>Por ejemplo, si un tensor tiene $\min(x) = -1.2$ y $\max(x) = 1.5$, mapeandolo a INT8 unsigned ($[0, 255]$):</p>
 $$s = \frac{1.5 - (-1.2)}{255} = \frac{2.7}{255} \approx 0.0106$$
-$$z = \text{round}\left(\frac{0 - (-1.2)}{0.0106}\right) = \text{round}(113.2) = 113$$
-<p>Asi, un peso $x = 0.5$ se cuantiza a $q = \text{round}((0.5 - (-1.2)) / 0.0106) = \text{round}(160.4) = 160$, y se dequantiza como $x \approx 0.0106 \cdot 160 + (-1.2) = 0.496$. Error de cuantizacion: $|0.5 - 0.496| = 0.004$.</p>
-<p>Para <strong>NF4</strong> (el formato de bitsandbytes), la rejilla no es uniforme. Los 16 niveles de cuantizacion se eligen como los cuantiles de una distribucion normal $\mathcal{N}(0, 1)$. Esto importa: los pesos en redes neuronales se distribuyen aproximadamente normales, por lo que una rejilla no-uniforme adapta mejor la resolucion donde hay mas densidad de probabilidad. La formula del nivel $i$-esimo (de 0 a 15) es:</p>
-$$q_i = \Phi^{-1}\left(\frac{i + 0.5}{16}\right), \quad i = 0, 1, \ldots, 15$$
-<p>Donde $\Phi^{-1}$ es la inversa de la CDF normal estandar. Los valores resultantes (redondeados) son aproximadamente: $-1.0, -0.696, -0.525, -0.397, -0.291, -0.155, -0.039, 0.039, 0.155, 0.291, 0.397, 0.525, 0.696, 0.874, 1.0$.</p>
+$$z_{\text{int}} = \text{round}\left(\frac{0 - (-1.2)}{0.0106}\right) = \text{round}(113.2) = 113$$
+<p>(En la formula de arriba el offset es $z = -1.2$; el entero $113$ es el zero-point de la variante simetrica en enteros.) Asi, un peso $x = 0.5$ se cuantiza a $q = \text{round}((0.5 - (-1.2)) / 0.0106) = \text{round}(160.4) = 160$, y se dequantiza como $x \approx 0.0106 \cdot 160 + (-1.2) = 0.496$. Error de cuantizacion: $|0.5 - 0.496| = 0.004$.</p>
+<p>Para <strong>NF4</strong> (el formato de bitsandbytes), la rejilla no es uniforme. Los 16 niveles de cuantizacion se eligen a partir de los cuantiles de una distribucion normal $\mathcal{N}(0, 1)$. Esto importa: los pesos en redes neuronales se distribuyen aproximadamente normales, por lo que una rejilla no-uniforme adapta mejor la resolucion donde hay mas densidad de probabilidad. La idea del nivel $i$-esimo es:</p>
+$$q_i = \frac{\Phi^{-1}(p_i)}{\max_j \left|\Phi^{-1}(p_j)\right|}$$
+<p>Donde $\Phi^{-1}$ es la inversa de la CDF normal estandar y las posiciones de cuantil $p_i$ se eligen para incluir un cero exacto (7 niveles negativos, el cero y 8 positivos), normalizando todo al rango $[-1, 1]$. Los 16 valores de NF4 en <code>bitsandbytes</code> (redondeados) son: $-1.0, -0.6962, -0.5251, -0.3949, -0.2844, -0.1848, -0.0911, 0.0, 0.0796, 0.1609, 0.2461, 0.3379, 0.4407, 0.5626, 0.7230, 1.0$.</p>
 <p><strong>GPTQ</strong> tiene otra matematica. Aqui el objetivo es minimizar el error de salida del layer, no el error local por peso:</p>
-$$\hat{W} = \arg\min_{\hat{W}} \| W X - \hat{W} X \|_F^2 = \arg\min_{\hat{W}} \frac{1}{2}\text{tr}\left((W - \hat{W})^\top H (W - \hat{W})\right)$$
+$$\hat{W} = \arg\min_{\hat{W}} \| W X - \hat{W} X \|_F^2 = \arg\min_{\hat{W}} \frac{1}{2}\text{tr}\left((W - \hat{W}) H (W - \hat{W})^\top\right)$$
 <p>Donde:</p>
 <ul>
   <li>$W$ es la matriz de pesos FP32 original, $\hat{W}$ es la cuantizada.</li>
-  <li>$X$ es la matriz de activaciones de calibracion (típicamente $128 \times d$ ejemplos).</li>
+  <li>$X$ es la matriz de activaciones de calibracion que entran a esa capa (típicamente de ~128 secuencias de texto).</li>
   <li>$H = 2 X X^\top$ es la <strong>Hessian</strong> del error de cuantizacion respecto a los pesos.</li>
   <li>$\|\cdot\|_F$ es la norma de Frobenius.</li>
 </ul>
-<p>GPTQ resuelve esto iterativamente columna por columna, usando la <strong>descomposicion de Cholesky</strong> de $H$ para calcular la compensacion del error de cuantizacion de las columnas previas:</p>
-$$\hat{W}_{:,j} = \text{quantize}\left(W_{:,j} - \sum_{k&lt;j} \frac{H_{jk}}{H_{jj}}\left(W_{:,k} - \hat{W}_{:,k}\right)\right)$$
-<p>En palabras: para cada columna $j$, GPTQ resta el error acumulado de las columnas anteriores (escalado por la inversa de la diagonal de $H$), y cuantiza el resultado. Asi la columna $j$ "absorbe" parte del error de las previas, distribuyendo el error total en vez de acumularlo al final. Es <strong>Optimal Brain Quantization</strong> aplicado a GPU moderna, pero optimizado para correr columna-por-columna en lugar de greedy fila-por-fila.</p>
+<p>GPTQ resuelve esto iterativamente columna por columna, usando la <strong>descomposicion de Cholesky</strong> de la inversa de $H$ para repartir el error de cuantizacion de cada columna entre las columnas que todavia no se cuantizaron:</p>
+$$W_{:,\,j+1:} \leftarrow W_{:,\,j+1:} - \frac{W_{:,j} - \hat{W}_{:,j}}{\left[H^{-1}\right]_{jj}} \left[H^{-1}\right]_{j,\,j+1:}, \qquad \hat{W}_{:,j} = \text{quantize}\left(W_{:,j}\right)$$
+<p>En palabras: despues de cuantizar la columna $j$, GPTQ mide su error ($W_{:,j} - \hat{W}_{:,j}$) y lo compensa en las columnas restantes, ponderado por la inversa de la Hessiana. Asi las columnas que faltan "absorben" el error de las ya cuantizadas, distribuyendo el error total en vez de acumularlo al final. Es <strong>Optimal Brain Quantization</strong> aplicado a GPU moderna, pero optimizado para cuantizar las columnas en el mismo orden para todas las filas, en lugar de un orden greedy por fila.</p>
 <h2>2. Como bitsandbytes y auto-gptq resuelven esto por vos</h2>
 <p><strong>bitsandbytes</strong> implementa dos optimizaciones que casi nadie te cuenta en blog posts:</p>
 <ol>
-  <li><strong>NF4 + double quantization</strong>: usa la rejilla NormalFloat de 16 niveles (no uniforme) por bloque de 64 elementos, y comprime las escalas de FP32 a FP8. Resultado: ~4.3 bits por peso promedio (en vez de 4 bits "puros"), con menos perdida de precision. Las escalas comprimidas ahorran ~0.3 bits/peso adicional a costa de una dequantizacion de dos pasos.</li>
-  <li><strong>Fused dequantize + matmul</strong>: el kernel CUDA dequantiza on-the-fly en el mismo kernel donde hace la multiplicacion de matrices. Nunca materializa el tensor dequantizado en memoria global (que es lo que cuesta en VRAM y bandwidth). Esto explica por que bitsandbytes no es mas lento que FP16 en GPUs Ampere+, y a veces es mas rapido: menos memoria que mover.</li>
+  <li><strong>NF4 + double quantization</strong>: usa la rejilla NormalFloat de 16 niveles (no uniforme) por bloque de 64 elementos, y comprime las escalas de FP32 a FP8. Resultado: ~4.13 bits por peso promedio con double quantization (4.5 sin ella, por la escala fp32 de cada bloque de 64), en vez de 4 bits "puros". Las escalas comprimidas ahorran ~0.37 bits/peso a costa de una dequantizacion de dos pasos.</li>
+  <li><strong>Dequantizacion on-the-fly</strong>: los pesos viven en 4 bits y se dequantizan al vuelo a <code>compute_dtype</code> justo antes de la matmul (con kernels especializados para batch size 1 y dequantizacion por capa con batches mayores), asi que nunca tienes el modelo completo en 16 bits en VRAM. Ojo: lo que compras es memoria, no velocidad. Si el modelo ya cabe en FP16, la version cuantizada suele ser igual o mas lenta.</li>
 </ol>
 <p><strong>auto-gptq</strong> implementa el algoritmo GPTQ con calibration data. Necesitas:</p>
 <ul>
@@ -176,7 +176,7 @@ $$\hat{W}_{:,j} = \text{quantize}\left(W_{:,j} - \sum_{k&lt;j} \frac{H_{jk}}{H_{
   <li>Las activaciones del modelo en ese dataset (capturadas via hooks).</li>
   <li>Computa la Hessian por layer, y aplica la cuantizacion columna por columna con compensacion de error.</li>
 </ul>
-<p>La diferencia crucial: <strong>bitsandbytes es "quantize at load time"</strong> (lazy, no necesitas datos de calibracion, carga ~30s mas lento), <strong>GPTQ es "quantize offline and ship"</strong> (eager, una sola vez, despues cargas INT4 directo de disco en ~5s).</p>
+<p>La diferencia crucial: <strong>bitsandbytes es "quantize at load time"</strong> (lazy, no necesitas datos de calibracion, pero la cuantizacion se repite en cada carga), <strong>GPTQ es "quantize offline and ship"</strong> (eager, una sola vez, despues cargas INT4 directo de disco, mas rapido).</p>
 <pre><code class="language-text">                ┌──────────────────┐
                 │   FP32 Weights   │  (32 bits/peso)
                 └────────┬─────────┘
@@ -206,7 +206,7 @@ bnb_config = BitsAndBytesConfig(
     load_in_4bit=True,
     bnb_4bit_quant_type="nf4",            # nf4 vs fp4 - usa nf4 casi siempre
     bnb_4bit_compute_dtype=torch.bfloat16,
-    bnb_4bit_use_double_quant=True,       # ahorra ~0.3 bits/peso extra
+    bnb_4bit_use_double_quant=True,       # ahorra ~0.37 bits/peso extra
     bnb_4bit_quant_storage=torch.uint8,   # formato de serializacion
 )
 
@@ -225,6 +225,7 @@ model = AutoModelForCausalLM.from_pretrained(
 <h3>3.2 auto-gptq — control fino con calibration</h3>
 <pre><code class="language-python">from auto_gptq import AutoGPTQForCausalLM, BaseQuantizeConfig
 from datasets import load_dataset
+from transformers import AutoTokenizer
 
 # 1) Definir configuracion de cuantizacion
 quantize_config = BaseQuantizeConfig(
@@ -245,12 +246,15 @@ model = AutoGPTQForCausalLM.from_pretrained(
 
 # 3) Preparar datos de calibracion
 dataset = load_dataset("wikitext", "wikitext-2-raw-v1", split="train")
+tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-3.1-8B-Instruct")
+# auto-gptq espera ejemplos ya tokenizados (input_ids + attention_mask), no strings
 calibration_samples = [
-    dataset[i]["text"] for i in range(128)
+    tokenizer(dataset[i]["text"], truncation=True, max_length=512)
+    for i in range(128)
     if len(dataset[i]["text"].strip()) &gt; 200
 ]
 
-# 4) Cuantizar (toma ~5-10 minutos para 8B en A100)
+# 4) Cuantizar (minutos a decenas de minutos para 8B, segun la GPU)
 model.quantize(calibration_samples, use_triton=True)
 
 # 5) Guardar para shipping
@@ -258,9 +262,9 @@ model.save_quantized("./llama-3.1-8b-gptq-4bit")</code></pre>
 <p>Que controla cada parametro:</p>
 <ul>
   <li><code>bits</code>: 4 o 8. Para LLMs en produccion, 4 es la frontera razonable; 8 si necesitas precision adicional sin pagar FP16 completo.</li>
-  <li><code>group_size</code>: 128 es el default. <code>group_size=64</code> da mas precision (mas scales/zeros por peso) pero ~2x mas overhead de metadata. <code>group_size=-1</code> = per-tensor (peor calidad, no recomendado).</li>
-  <li><code>desc_act</code>: si True, reordena las filas del peso segun la magnitud media de las activaciones. Mejora calidad ~0.5-1 punto de perplexity, pero rompe inferencia con kernels que asumen orden canonico. <strong>False para produccion</strong>, True solo si tienes kernel custom (exllamav2 con soporte).</li>
-  <li><code>true_sequential</code>: procesa los layers uno a uno en CPU/GPU para evitar OOM en modelos grandes. Costo: ~10% mas lento en quantization, pero permite correr modelos que no caben en una sola pasada.</li>
+  <li><code>group_size</code>: 128 es el default. <code>group_size=64</code> da mas precision (mas scales/zeros por peso) pero ~2x mas overhead de metadata. <code>group_size=-1</code> = sin grupos, una escala por columna (peor calidad, no recomendado).</li>
+  <li><code>desc_act</code>: si True, reordena las filas del peso segun la magnitud media de las activaciones. Puede mejorar la perplexity, pero es mas lento o incompatible con kernels que asumen orden canonico. <strong>False para produccion</strong>, True solo si tienes kernel custom (exllamav2 con soporte).</li>
+  <li><code>true_sequential</code>: procesa los layers uno a uno en CPU/GPU para evitar OOM en modelos grandes. Costo: la cuantizacion tarda mas, pero permite correr modelos que no caben en una sola pasada.</li>
 </ul>
 <h2>4. Implementacion Production-Ready: QuantAudit</h2>
 <p>Una clase wrapper que unifica ambos backends y expone utilidades de verificacion.</p>
@@ -387,7 +391,12 @@ def quantization_error_stats(model_fp16, model_quant, tokenizer,
             # KL(P_fp16 || P_quant) - mide cuanto se "desvia" la distribucion cuantizada
             p = F.log_softmax(logits_fp16.float(), dim=-1)
             q = F.log_softmax(logits_quant.float(), dim=-1)
-            kl = F.kl_div(p, q, log_target=True, reduction="batchmean")
+            # F.kl_div(input, target) = KL(target || input): el baseline va de target.
+            # Se aplana a (tokens, vocab) para promediar por token.
+            kl = F.kl_div(
+                q.flatten(0, 1), p.flatten(0, 1),
+                log_target=True, reduction="batchmean",
+            )
             divergences.append(kl.item())
 
     return {
@@ -412,16 +421,17 @@ model = load_quantized("meta-llama/Llama-3.1-8B-Instruct", spec)
 tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-3.1-8B-Instruct")
 
 # Verificacion numerica esperada:
-# FP16 8B: ~16000 MB de pesos
-# NF4 8B:  ~4300 MB de pesos (8e9 params * 4.3 bits / 8 / 1e6)
+# FP16 8B: ~15300 MB de pesos
+# NF4 8B:  ~3.6 GB en los linears (6.98e9 params * 4.13 bits / 8) mas ~2.1 GB de
+#          embeddings y lm_head, que siguen en 16 bits: ~5400-5700 MB en total
 print(f"Memoria cuantizada: {memory_footprint_mb(model):.0f} MB")
-# Salida esperada en A100: ~4500-5500 MB
+# Salida esperada: del orden de 5400-5700 MB
 
 ppl = perplexity(model, tokenizer, n_samples=100)
 print(f"Perplexity NF4: {ppl:.2f}")
-# Esperado para Llama-3.1-8B-Instruct NF4: ~6.7-7.5
-# FP16 baseline: ~6.2
-# Degradacion aceptable: &lt; 1.0 puntos</code></pre>
+# Esperado: algo mayor que el baseline FP16 (mide ambos en tu mismo subset;
+# el valor absoluto depende del subset y de max_length)
+# Degradacion aceptable: la que tolere tu caso de uso (ej. &lt; 1.0 puntos)</code></pre>
 <h3>Caso 2: Comparacion side-by-side FP16 vs NF4 vs GPTQ</h3>
 <pre><code class="language-python">import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -456,16 +466,17 @@ prompts = [
 
 print("NF4 vs FP16:",
       quantization_error_stats(model_fp16, model_nf4, tokenizer, prompts))
-# Esperado: mean_kl ~ 0.01-0.03 para buena cuantizacion
+# Esperado: mean_kl pequeno (orden de magnitud ilustrativo: centesimas por token)
 
 print("GPTQ vs FP16:",
       quantization_error_stats(model_fp16, model_gptq, tokenizer, prompts))
-# Esperado: mean_kl ~ 0.005-0.02 (GPTQ suele ganar a NF4 en KL)</code></pre>
+# Esperado: mean_kl del mismo orden; compara ambos con tus prompts y decide</code></pre>
 <h3>Caso 3: Embedding model con INT8</h3>
 <pre><code class="language-python">from transformers import AutoModel, BitsAndBytesConfig
 
-# Para embeddings, INT8 suele preservar &gt; 99% de la calidad semantica
-# y duplica el throughput vs FP16 al reducir bandwidth de memoria.
+# Para embeddings, INT8 suele preservar casi toda la calidad semantica
+# (mide recall en tu gold set) y reduce a la mitad la memoria. No esperes
+# mas throughput: LLM.int8() suele ser igual o mas lento que FP16.
 bnb_cfg = BitsAndBytesConfig(
     load_in_8bit=True,
     llm_int8_threshold=6.0,   # umbral para mantener outliers en FP16
@@ -477,9 +488,8 @@ embed_model = AutoModel.from_pretrained(
     device_map="auto",
 )
 
-# El llm_int8_threshold=6.0 significa: columnas con outlier &gt; 6.0 * sigma
-# se mantienen en FP16 (no se cuantizan). Esto preserva la cola larga
-# que codifica informacion semantica rara en embeddings.</code></pre>
+# El llm_int8_threshold=6.0 significa: las dimensiones de las activaciones con
+# magnitud &gt; 6.0 (outliers) se procesan en FP16 y el resto en INT8.</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: NaN losses despues de cargar cuantizado</h3>
 <p>Sintoma: cargas el modelo con <code>load_in_4bit=True</code>, infieres en un batch y obtienes NaN en logits o losses.</p>
@@ -543,30 +553,30 @@ def benchmark_throughput(model, tokenizer, n_tokens: int = 100,
     return n_tokens / elapsed  # tokens/segundo</code></pre>
 <p>Soluciones:</p>
 <ol>
-  <li>Usa ExllamaV2 para GPTQ: <code>model = AutoGPTQForCausalLM.from_quantized(..., use_exllama_v2=True)</code>.</li>
+  <li>Usa ExllamaV2 para GPTQ: <code>AutoGPTQForCausalLM.from_quantized(...)</code> lo activa por defecto; verifica que no lo desactivaste con <code>disable_exllamav2=True</code>.</li>
   <li>Si usas bitsandbytes, verifica que <code>compute_dtype=torch.bfloat16</code>.</li>
   <li>Aumenta batch size o usa continuous batching (vLLM, TGI).</li>
-  <li>En GPUs antiguas (T4), 4-bit puede ser mas lento que 8-bit - usa INT8 en ese caso.</li>
+  <li>En GPUs antiguas (T4), 4-bit puede ser mas lento que FP16 - si el modelo cabe en FP16, usalo.</li>
 </ol>
 <h3>Problema 3: Accuracy collapse en tareas especificas</h3>
 <p>Sintoma: el modelo cuantizado pasa el test de perplexity pero falla en tu eval de dominio (math, code, multi-step reasoning).</p>
 <p>Causa comun: la cuantizacion acumula error a lo largo de las capas. Tareas con muchas dependencias entre steps (chain-of-thought, agentes multi-turno) son las primeras en degradarse. Adicionalmente, si tu calibration data no representa tu distribucion de inference, GPTQ va a "proteger" el error en regiones que no te importan.</p>
 <p>Soluciones:</p>
 <ol>
-  <li><strong>No cuantices a 4-bit si necesitas precision fina</strong>: usa INT8 o NF4 con <code>double_quant=False</code>.</li>
+  <li><strong>No cuantices a 4-bit si necesitas precision fina</strong>: usa INT8, o GPTQ con <code>group_size=64</code>.</li>
   <li><strong>Aplica QLoRA fine-tuning</strong>: entrena LoRA adapters sobre el modelo cuantizado para "recuperar" precision en tu dominio.</li>
   <li><strong>Cambia el calibration data</strong>: usa ejemplos representativos de tu tarea, no wikitext generico. Para un chatbot de soporte medico colombiano, calibra con conversaciones medicas reales (anonimizadas, claro).</li>
   <li><strong>Verifica con tu eval real, no perplexity</strong>: perplexity es proxy barato; tu eval de dominio es la verdad.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>7.1 ExllamaV2 kernel para GPTQ</h3>
-<p>ExllamaV2 es un kernel CUDA especifico para GPTQ-int4 que es ~2x mas rapido que el kernel default. El truco: mantiene los pesos cuantizados en formato "exllama" (pack de 4 bits en uint32) y dequantiza directamente durante la matmul, sin pasar por cudaMalloc intermedio.</p>
+<p>ExllamaV2 es un kernel CUDA especifico para GPTQ-int4 que suele ser bastante mas rapido que el kernel default (mide cuanto en tu GPU). El truco: mantiene los pesos cuantizados en formato "exllama" (pack de 4 bits en uint32) y dequantiza directamente durante la matmul, sin materializar el tensor dequantizado.</p>
 <pre><code class="language-python">from auto_gptq import AutoGPTQForCausalLM, BaseQuantizeConfig
 
 model = AutoGPTQForCausalLM.from_quantized(
     "./llama-3.1-8b-gptq-4bit",
     quantize_config=BaseQuantizeConfig(bits=4, group_size=128),
-    use_exllama_v2=True,  # ESTO es lo importante
+    disable_exllamav2=False,  # ExLlamaV2 activo (es el default): ESTO es lo importante
     device_map="auto",
 )
 
@@ -574,9 +584,9 @@ model = AutoGPTQForCausalLM.from_quantized(
 # el loader hace fallback automatico a exllama v1 o triton.
 # Verifica: torch.cuda.get_device_capability()
 # 7.0 = V100, 7.5 = T4, 8.0 = A100, 9.0 = H100</code></pre>
-<p>Trade-off: ExllamaV2 sacrifica flexibilidad (no soporta <code>desc_act=True</code>, no soporta cuantizacion no-uniforme) por velocidad maxima. Para LLMs de produccion donde ya calibraste bien con <code>desc_act=False</code>, vale 100% la pena. Para investigacion donde iteras la config constantemente, deja el kernel default para no esperar la recompilacion.</p>
+<p>Trade-off: ExllamaV2 sacrifica flexibilidad (solo GPTQ de 4 bits; no soporta cuantizacion no-uniforme como NF4) por velocidad maxima. Para LLMs de produccion donde ya calibraste bien con <code>desc_act=False</code>, vale 100% la pena. Para investigacion donde iteras la config constantemente, deja el kernel default para no esperar la recompilacion.</p>
 <h3>7.2 QLoRA: cuantizar + fine-tune con costo de un cafe</h3>
-<p>QLoRA (Dettmers et al., 2023) mantiene el modelo base cuantizado a 4-bit y entrena solo LoRA adapters encima. Resultado: puedes fine-tunear un 65B en una sola GPU de 24GB, algo imposible con FP16 normal.</p>
+<p>QLoRA (Dettmers et al., 2023) mantiene el modelo base cuantizado a 4-bit y entrena solo LoRA adapters encima. Resultado: puedes fine-tunear un 65B en una sola GPU de 48GB, algo imposible con FP16 normal.</p>
 <pre><code class="language-python">from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 from transformers import (AutoModelForCausalLM, BitsAndBytesConfig,
                           TrainingArguments, Trainer)
@@ -602,7 +612,7 @@ model = prepare_model_for_kbit_training(
     model, use_gradient_checkpointing=True
 )
 
-# 3) Anadir adapters LoRA (solo ~0.1% de parametros entrenables)
+# 3) Anadir adapters LoRA (solo ~0.17% de parametros entrenables)
 lora_cfg = LoraConfig(
     r=16, lora_alpha=32, lora_dropout=0.05,
     target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
@@ -610,8 +620,8 @@ lora_cfg = LoraConfig(
 )
 model = get_peft_model(model, lora_cfg)
 model.print_trainable_parameters()
-# Esperado: ~8M / 8B = 0.1% parametros entrenables</code></pre>
-<p>Trade-off: QLoRA entrena 100x menos parametros, pero la convergencia es ~10-30% mas lenta que un fine-tune completo. Si tienes budget de GPU (4xA100), fine-tune FP16 + LoRA sigue siendo mejor. Si lo que tienes es una sola 24GB, QLoRA es la unica opcion real. Pilas con esto: QLoRA no es "el mismo fine-tune mas barato", es un fine-tune con restricciones de capacidad que tienes que aceptar.</p>
+# Esperado: ~13.6M / 8B = ~0.17% parametros entrenables</code></pre>
+<p>Trade-off: QLoRA entrena cientos de veces menos parametros y puede dejar algo de calidad sobre la mesa en tareas dificiles frente a un fine-tune completo (mide en tu tarea). Si tienes budget de GPU (4xA100), fine-tune FP16 + LoRA sigue siendo mejor. Si lo que tienes es una sola 24GB, QLoRA es la unica opcion real. Pilas con esto: QLoRA no es "el mismo fine-tune mas barato", es un fine-tune con restricciones de capacidad que tienes que aceptar.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong>Quantization no es magia, es compromiso explicito</strong>: cada bit que quitas es precision que pierdes. La pregunta no es "¿puedo cuantizar?" sino "¿cuanta degradacion tolera mi use case?". Si tu accuracy baseline es 95%, una degradacion de 2 puntos a 93% es razonable. Si tu baseline es 70%, esos mismos 2 puntos te pueden sacar de viability.</li>
@@ -620,7 +630,7 @@ model.print_trainable_parameters()
   <li><strong>bitsandbytes = lazy quantization, GPTQ = eager quantization</strong>: uno carga y cuantiza al vuelo (perfecto para experimentar rapido en un notebook), el otro pre-cuantiza offline y guarda (perfecto para servir en produccion con latencia consistente).</li>
 </ul>
 <ul>
-  <li><strong>El calibration data importa MAS que el algoritmo</strong>: GPTQ con data mala le gana a bitsandbytes con data buena en tu dominio especifico. Si tu caso es especializado (medico, legal, financiero colombiano), calibra con datos representativos reales, no con wikitext.</li>
+  <li><strong>El calibration data importa</strong>: GPTQ con calibracion mala puede quedar peor que bitsandbytes, que no necesita calibrar, en tu dominio especifico. Si tu caso es especializado (medico, legal, financiero colombiano), calibra con datos representativos reales, no con wikitext.</li>
 </ul>
 <ul>
   <li><strong>Mide siempre con tu eval real, no perplexity sola</strong>: perplexity es proxy barato, pero tu eval de dominio (F1, exact match, win-rate vs humano) es la verdad. Un modelo con perplexity 7.5 puede superar a uno con 6.8 en tu tarea especifica.</li>
@@ -632,7 +642,7 @@ model.print_trainable_parameters()
 <ul>
   <li>[ ] Degradacion de perplexity vs baseline < 1.0 puntos</li>
   <li>[ ] KL divergence vs FP16 baseline < 0.05 en prompts representativos</li>
-  <li>[ ] Throughput >= FP16 baseline (no aceptes "casi igual", exigi mejora medible)</li>
+  <li>[ ] Throughput medido y aceptable para tu SLA (cuantizar suele comprar memoria, no velocidad)</li>
   <li>[ ] GPU memory < 80% de capacidad (deja espacio para KV cache y variabilidad de batch)</li>
   <li>[ ] Test de tu use case real ejecutado, no solo perplexity generica</li>
 </ul>

@@ -143,7 +143,7 @@ $$r: \mathcal{I} \times \mathcal{C} \to \mathcal{O}$$
 <p>Sobre estos morfismos, LCEL define tres operaciones fundamentales:</p>
 <p><strong>Composición secuencial:</strong></p>
 $$r_1 \mid r_2 : x \mapsto r_2(r_1(x))$$
-<p>Es simplemente la composición de funciones $f \circ g$ que ya conocías del colegio. El requisito formal es que el codominio de $r_1$ sea compatible con el dominio de $r_2$. LCEL valida esto en tiempo de construcción (con <code>Pydantic</code> v2 en <code>langchain-core</code>).</p>
+<p>Es simplemente la composición de funciones $f \circ g$ que ya conocías del colegio. El requisito formal es que el codominio de $r_1$ sea compatible con el dominio de $r_2$. Ojo: LCEL infiere esquemas de entrada y salida (con <code>Pydantic</code> en <code>langchain-core</code>, los ves en <code>chain.input_schema</code>), pero no verifica esa compatibilidad al construir la cadena: un desajuste aparece al ejecutar.</p>
 <p><strong>Composición paralela:</strong></p>
 $$\{r_1, r_2\} : x \mapsto (r_1(x), r_2(x))$$
 <p>Un <code>RunnableParallel</code> recibe un input y lo distribuye a $N$ ramas; cada rama ejecuta de forma independiente; los resultados se empaquetan en un dict. Formalmente, es el producto de morfismos en una categoría.</p>
@@ -157,7 +157,7 @@ $$M = (S, A, P, R, \gamma)$$
 $$\pi_\theta(a \mid s) = P(a_t = a \mid s_t = s; \theta)$$
 <p>En la práctica, LangChain implementa esto con <code>create_tool_calling_agent</code> (o <code>create_react_agent</code> para modelos sin function-calling nativo) y un <code>AgentExecutor</code> que itera hasta convergencia o <code>max_iterations</code>.</p>
 <h2>2. Como LangChain resuelve esto por vos: el Runnable Protocol</h2>
-<p>Cada <code>Runnable</code> expone seis métodos que LCEL aprovecha por debajo:</p>
+<p>Cada <code>Runnable</code> expone cinco familias de métodos que LCEL aprovecha por debajo:</p>
 <table>
 <thead>
 <tr>
@@ -193,14 +193,14 @@ $$\pi_\theta(a \mid s) = P(a_t = a \mid s_t = s; \theta)$$
   <td>Acepta un iterador y devuelve un iterador (ideal para streams infinitos)</td>
 </tr>
 <tr>
-  <td><code>stream_events</code></td>
+  <td><code>astream_events</code></td>
   <td>—</td>
   <td>solo async</td>
   <td>Callback tipado de todos los eventos del grafo</td>
 </tr>
 </tbody>
 </table>
-<p>Cuando escribís <code>chain.invoke(input)</code>, LangChain inspecciona qué subclase de <code>Runnable</code> es cada eslabón, valida los tipos con <code>Pydantic</code>, y dispara <code>RunnableConfig</code> con tus callbacks, tags y metadata. Esa config se inyecta en cada eslabón automáticamente — no se pierde en la composición, no contamina el dato de negocio.</p>
+<p>Cuando escribís <code>chain.invoke(input)</code>, LangChain inspecciona qué subclase de <code>Runnable</code> es cada eslabón, arma la ejecución (secuencial, paralela o batch) y propaga <code>RunnableConfig</code> con tus callbacks, tags y metadata. Esa config se inyecta en cada eslabón automáticamente — no se pierde en la composición, no contamina el dato de negocio.</p>
 <p>El <code>RunnableConfig</code> es el canal lateral que te permite hacer tracing distribuido (LangSmith, OpenTelemetry, Honeycomb) sin acoplar tu lógica de negocio al sistema de observabilidad. Cada chunk lleva adjunto el <code>run_id</code> padre, los tags y la metadata que vos definas — útilísimo cuando un cliente te llama con "ese response raro del lunes a las 4pm".</p>
 <h2>3. LangChain: Uso Directo con LCEL</h2>
 <p>Veamos cómo se ve esto sin adornos. Una chain simple de pregunta-respuesta en menos de diez líneas:</p>
@@ -226,7 +226,7 @@ result = chain.invoke(
 )
 print(result)  # 'Un Runnable es la unidad básica de cómputo en LangChain...'</code></pre>
 <p>Cada componente es ejecutable por sí solo (<code>prompt.invoke({...})</code>, <code>llm.invoke(...)</code>, <code>parser.invoke(...)</code>) y testeable de forma aislada. Eso es lo que el monoidismo te compra: componibilidad sin magia, depuración sin abrir cinco archivos.</p>
-<p>Verificación manual: si el output del LLM fuera un objeto <code>AIMessage</code> y el parser esperara <code>str</code>, la invocación explota en runtime. Pero si usás un parser custom con validación Pydantic, LCEL falla en tiempo de construcción. Esa es la diferencia entre depurar en desarrollo y depurar a las 2am en el post-mortem.</p>
+<p>Verificación manual: si el output del LLM fuera un objeto <code>AIMessage</code> y el parser esperara <code>str</code>, la invocación explota en runtime. Y LCEL no te avisa al construir la cadena: lo ves al ejecutarla. Por eso testeás cada eslabón por separado y corrés un smoke test en CI: esa es la diferencia entre depurar en desarrollo y depurar a las 2am en el post-mortem.</p>
 <h2>4. Implementacion Production-Ready: RAG con observabilidad y retries</h2>
 <h3>4.1 Tipos y protocolos</h3>
 <p>Vamos a montar un RAG (Retrieval Augmented Generation) sobre documentación interna. Necesitamos:</p>
@@ -238,6 +238,7 @@ print(result)  # 'Un Runnable es la unidad básica de cómputo en LangChain...'<
 </ul>
 <h3>4.2 El motor principal</h3>
 <pre><code class="language-python">import os
+import bs4
 from langchain_community.document_loaders import WebBaseLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_openai import OpenAIEmbeddings, ChatOpenAI
@@ -249,7 +250,7 @@ from langchain_core.output_parsers import StrOutputParser
 # 1. Carga y particionado
 loader = WebBaseLoader(
     web_paths=["https://docs.langchain.com/oss/python/langchain/overview"],
-    bs_kwargs={"parse_only": {"class_": "article"}}
+    bs_kwargs={"parse_only": bs4.SoupStrainer("article")}
 )
 docs = loader.load()
 splitter = RecursiveCharacterTextSplitter(
@@ -257,7 +258,7 @@ splitter = RecursiveCharacterTextSplitter(
     chunk_overlap=100,
     separators=["\n\n", "\n", ". ", " ", ""]
 )
-chunks = splitter.split_documents(docs)  # ~120 chunks para 30KB de doc
+chunks = splitter.split_documents(docs)  # ~45 chunks para 30KB de texto (30,000 / (800 - 100))
 
 # 2. Embeddings + VectorStore (esto cuesta $$$ la primera vez)
 embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
@@ -329,11 +330,11 @@ from langchain_core.language_models.fake_chat_models import FakeListChatModel
 
 fake = FakeListChatModel(responses=["respuesta fake 1", "respuesta fake 2"])
 chain_test = prompt | fake | StrOutputParser()
-assert chain_test.invoke({"question": "x"}) == "respuesta fake 1"</code></pre>
+assert chain_test.invoke({"context": "ctx", "question": "x"}) == "respuesta fake 1"</code></pre>
 <p>El callback handler imprime latencias por eslabón, tokens consumidos y errores. Cuando estés depurando un caso de soporte, esto vale oro: no tenés que improvisar logs, ya están ahí.</p>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <h3>Caso 1: RAG multi-fuente con citación explícita</h3>
-<p>Mostrado arriba. La gracia: paralelizar retrieval + LLM en una sola pasada, capturar fuentes para el cliente (transparencia + menos alucinaciones). Coste esperado: 4 embeddings por query + 1 LLM call de ~500 tokens output.</p>
+<p>Mostrado arriba. La gracia: paralelizar retrieval + LLM en una sola pasada, capturar fuentes para el cliente (transparencia + menos alucinaciones). Coste esperado: el retriever corre en dos ramas del <code>RunnableParallel</code> (2 embeddings de la query si no hay cache de embeddings) + 1 LLM call de ~500 tokens output.</p>
 <h3>Caso 2: Agente con herramientas deterministas</h3>
 <pre><code class="language-python">from langchain_core.tools import tool
 from langchain.agents import create_tool_calling_agent, AgentExecutor
@@ -360,17 +361,17 @@ executor = AgentExecutor(
     agent=agent,
     tools=tools,
     max_iterations=5,        # crítico: corta loops infinitos
-    early_stopping_method="generate",
+    early_stopping_method="force",   # "generate" no lo soportan los agentes tool-calling
     verbose=True,
     return_intermediate_steps=True,  # logueable para auditoría
 )
 
 response = executor.invoke({"input": "¿Cuántas órdenes tiene el usuario 42?"})
 # El LLM decide llamar a get_user_orders(user_id=42), parsea el output, responde al usuario.</code></pre>
-<p>Verificación numérica: el budget de tokens de un agente crece con cada iteración. Con <code>max_iterations=5</code> y un modelo de 128k context, te quedan ~25k tokens por step para tools + razonamiento. Subirlo a 10 dobla el coste por consulta sin garantía de mejor respuesta.</p>
+<p>Verificación numérica: el budget de tokens de un agente crece con cada iteración. Con <code>max_iterations=5</code> y un modelo de 128k context, te quedan ~25k tokens por step para tools + razonamiento. Subirlo a 10 dobla el coste máximo posible por consulta sin garantía de mejor respuesta.</p>
 <h3>Caso 3: Pipeline de summarization con RunnableParallel</h3>
 <p>Tres resúmenes distintos del mismo documento, en paralelo:</p>
-<pre><code class="language-python">from langchain_core.runnables import RunnableLambda
+<pre><code class="language-python">from langchain_core.runnables import RunnableLambda, RunnableParallel
 
 def count_tokens(text: str) -&gt; int:
     return len(text.split())
@@ -379,12 +380,12 @@ summary_chain = RunnableParallel(
     one_liner=one_liner_prompt | llm | StrOutputParser(),
     bullets=bullets_prompt | llm | StrOutputParser(),
     detailed=detailed_prompt | llm | StrOutputParser(),
-    token_count=RunnableLambda(count_tokens),
+    token_count=RunnableLambda(lambda x: count_tokens(x["text"])),  # el input es un dict
 )
 
 result = summary_chain.invoke({"text": "&lt;documento largo&gt;"})
 # {'one_liner': '...', 'bullets': '...', 'detailed': '...', 'token_count': 1024}</code></pre>
-<p>El <code>RunnableLambda</code> envuelve cualquier función Python en un Runnable, manteniendo la composición. Las tres llamadas al LLM corren concurrentemente con <code>ainvoke</code>. Para documentos largos, esto reduce latencia ~3x comparado con llamarlas en serie.</p>
+<p>El <code>RunnableLambda</code> envuelve cualquier función Python en un Runnable, manteniendo la composición. Las tres llamadas al LLM corren concurrentemente (en hilos con <code>invoke</code>, con asyncio en <code>ainvoke</code>). La latencia total se acerca a la de la rama más lenta en lugar de la suma de las tres.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: El agente entra en loop infinito</h3>
 <p>Síntoma: no hay fiesta — tu factura de OpenAI se triplicó en una noche. El log muestra que el agente llama <code>get_user_orders(42)</code> -> <code>check_inventory("1001")</code> -> <code>get_user_orders(42)</code> -> <code>check_inventory("1001")</code> indefinidamente.</p>
@@ -399,13 +400,13 @@ result = summary_chain.invoke({"text": "&lt;documento largo&gt;"})
 # Si len(intermediate_steps) &gt;= max_steps -&gt; flag para revisión.</code></pre>
 <p>Tres soluciones reales:</p>
 <ol>
-  <li>Bajá <code>max_iterations</code> a 5 como mínimo en <code>AgentExecutor</code>.</li>
+  <li>Fijá <code>max_iterations</code> en un valor bajo en <code>AgentExecutor</code> (5 es un buen punto de partida).</li>
   <li>Escribí prompts que exijan respuesta final: "Si ya tienes la información, responde. No llames más tools."</li>
   <li>Implementá deduplicación de tools idénticas en el <code>agent_scratchpad</code> (post-process de los <code>intermediate_steps</code>).</li>
 </ol>
 <h3>Problema 2: La chain no se ejecuta en paralelo cuando pensás que sí</h3>
 <p>Síntoma: definiste un <code>RunnableParallel</code> y tarda lo mismo que una chain secuencial.</p>
-<p>Causa: estás usando <code>invoke</code> (sincrónico) en vez de <code>ainvoke</code> (asincrónico). LCEL paraleliza cuando usás métodos async. Si todos tus Runnables son sync, las "ramas" corren en serie porque el event loop nunca se activa.</p>
+<p>Causa: <code>RunnableParallel.invoke</code> reparte las ramas en un thread pool y <code>ainvoke</code> usa asyncio, pero no hay ganancia si una rama es CPU-bound, si el cliente que usas toma un lock global, si una rama depende de otra, o si dentro de una tarea async llamas código bloqueante (que bloquea el event loop y serializa todo).</p>
 <p>Detección numérica: logueá timestamps por eslabón con un callback custom:</p>
 <pre><code class="language-python">import time
 from langchain_core.callbacks import BaseCallbackHandler
@@ -415,11 +416,11 @@ class TimingCallback(BaseCallbackHandler):
         print(f"[{time.time():.3f}] start: {serialized.get('name')}")
     def on_chain_end(self, outputs, **kwargs):
         print(f"[{time.time():.3f}] end")</code></pre>
-<p>Solución: usá <code>ainvoke</code> / <code>abatch</code> siempre que puedas. Si alguna pieza es inherentemente bloqueante (DB sync legacy), encerrala en <code>asyncio.to_thread</code> para no secuestrar el event loop.</p>
+<p>Solución: usá <code>ainvoke</code> / <code>abatch</code> en servicios async. Si alguna pieza es inherentemente bloqueante (DB sync legacy), encerrala en <code>asyncio.to_thread</code> para no secuestrar el event loop.</p>
 <h3>Problema 3: Los embeddings se cobran dos veces</h3>
 <p>Síntoma: indexaste 10k documentos y el primer mes la factura de OpenAI fue 10x lo esperado.</p>
 <p>Causa: regeneraste el índice por cada deploy, o el cache no estaba persistido correctamente.</p>
-<p>Solución: usá <code>RedisCache</code> o <code>LocalFileStore</code> para embeddings, no <code>InMemoryCache</code>. Y versioná tu índice FAISS con un hash del modelo de embeddings + chunking params — si cambian, regenera; si no, reutiliza. Una línea en tu <code>__main__</code> que compare hashes te ahorra cientos de dólares al mes.</p>
+<p>Solución: usá <code>CacheBackedEmbeddings</code> con un store persistente (<code>LocalFileStore</code> o <code>RedisStore</code>), no uno en memoria. Y versioná tu índice FAISS con un hash del modelo de embeddings + chunking params — si cambian, regenera; si no, reutiliza. Una línea en tu <code>__main__</code> que compare hashes te ahorra cientos de dólares al mes.</p>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>Optimizacion 1: Cache por capas</h3>
 <p>Tres niveles, del más barato al más caro:</p>
@@ -433,18 +434,25 @@ r = redis.Redis(host="localhost")
 set_llm_cache(RedisCache(r))
 
 # Nivel 2: cache semántico para LLM (preguntas similares -&gt; misma respuesta)
+# (set_llm_cache reemplaza al anterior: elegí el nivel 1 O el 2 para el LLM)
 set_llm_cache(
     RedisSemanticCache(
         embedding=OpenAIEmbeddings(),
-        redis_client=r,
-        score_threshold=0.95,  # casi idéntico
+        redis_url="redis://localhost:6379",
+        score_threshold=0.05,  # distancia coseno máxima: menor = más estricto
     )
 )
 
 # Nivel 3: cache para embeddings (crítico si re-indexás seguido)
-from langchain_core.globals import set_embeddings_cache
-set_embeddings_cache(RedisCache(r))</code></pre>
-<p>Trade-off real: el cache exacto es gratis y casi siempre correcto. El cache semántico ahorra más pero introduce riesgo de respuestas obsoletas para preguntas similares pero no idénticas — por ejemplo, "¿Cuál es el CEO de X?" y "¿Quién fundó X?" son preguntas distintas que merecen respuestas distintas, pero con <code>score_threshold=0.95</code> un embedding los va a acercar demasiado. Usalo solo cuando la respuesta correcta es estable frente a re-fraseos del usuario (ej: definiciones, FAQs).</p>
+from langchain.embeddings import CacheBackedEmbeddings
+from langchain.storage import LocalFileStore
+
+base_embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
+cached_embeddings = CacheBackedEmbeddings.from_bytes_store(
+    base_embeddings, LocalFileStore("./cache_embeddings"),
+    namespace=base_embeddings.model,  # el modelo va en el namespace: otro modelo, otro cache
+)</code></pre>
+<p>Trade-off real: el cache exacto es gratis y casi siempre correcto. El cache semántico ahorra más pero introduce riesgo de respuestas obsoletas para preguntas similares pero no idénticas — por ejemplo, "¿Cuál es el CEO de X?" y "¿Quién fundó X?" son preguntas distintas que merecen respuestas distintas, pero con un <code>score_threshold</code> laxo un embedding los va a acercar demasiado. Usalo solo cuando la respuesta correcta es estable frente a re-fraseos del usuario (ej: definiciones, FAQs).</p>
 <h3>Optimizacion 2: Streaming con backpressure</h3>
 <p>Para cadenas con output largo, streaméalo al cliente en vez de esperar a que termine:</p>
 <pre><code class="language-python">async def stream_rag(question: str):
@@ -453,10 +461,10 @@ set_embeddings_cache(RedisCache(r))</code></pre>
 <p>Backpressure se maneja automáticamente porque el iterador async pausa cuando el consumidor no está listo. Lo que NO debés hacer: usar <code>ainvoke</code> y luego <code>.encode("utf-8")</code> sobre un string gigante — eso deflate cualquier ventaja de streaming. Streamá chunks binarios o strings incrementalmente.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
-  <li><strong>Composabilidad real</strong>: LCEL te garantiza que $r_1 \mid r_2 \mid r_3$ es equivalente a $r_3(r_2(r_1(x)))$ con tipos validados en construcción. Si LangChain se cuelga en runtime por tipos, casi siempre es bug tuyo, no del framework.</li>
+  <li><strong>Composabilidad real</strong>: LCEL te garantiza que $r_1 \mid r_2 \mid r_3$ es equivalente a $r_3(r_2(r_1(x)))$. Los desajustes de tipos entre eslabones aparecen al ejecutar, así que testea cada eslabón y corre un smoke test en CI.</li>
   <li><strong>Observabilidad sin acoplamiento</strong>: el <code>RunnableConfig</code> propaga callbacks sin contaminar tu lógica de negocio. Inyectás LangSmith hoy, lo cambias por OpenTelemetry mañana, sin tocar nada del dominio.</li>
   <li><strong>Async-first</strong>: todo Runnable soporta <code>ainvoke</code>, <code>astream</code>, <code>abatch</code>, <code>astream_events</code>. Usá las versiones async o pagá latencia que no necesitás pagar.</li>
-  <li><strong>Paralelismo gratis</strong>: <code>RunnableParallel</code> ejecuta ramas independientes concurrentemente, pero solo si llamás los métodos async. Sync = serie, asumilo.</li>
+  <li><strong>Paralelismo gratis</strong>: <code>RunnableParallel</code> ejecuta ramas independientes concurrentemente (hilos con <code>invoke</code>, asyncio con <code>ainvoke</code>), pero código bloqueante dentro de una tarea async las serializa.</li>
   <li><strong>Debug structured</strong>: callback handlers tipados (<code>on_chain_start</code>, <code>on_llm_error</code>, etc.) te dan tracing granular sin tener que monkey-patch nada.</li>
 </ul>
 <p><strong>Mini-checklist antes de Producción</strong></p>

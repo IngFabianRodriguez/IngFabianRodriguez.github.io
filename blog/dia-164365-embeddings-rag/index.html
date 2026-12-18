@@ -124,7 +124,7 @@ nav {
   <article class="article-body">
 <h2>Introduccion: Tu RAG devuelve basura a las 3am y todos los embeddings viven en 0.87</h2>
 <p>Mira, a las tres de la manana del viernes tu pipeline RAG llevaba dos semanas en staging. Los embeddings ya estaban indexados en Qdrant, el LLM respondía con citas precisas... pero las citas eran de documentos equivocados. Abriste el dashboard, miraste las top-k similitudes: todas entre 0.83 y 0.91, una distribución sospechosamente plana. Cuando le mostraste los chunks a un humano, dos de tres eran irrelevantes. ¿Dónde se cayó esto?</p>
-<p>El 80% de las veces, el problema no está ni en el LLM ni en el vector DB. Está en cómo calculaste los embeddings, en que usaste un modelo para indexar y otro para query, o en que tu tamaño de chunk confunde tópicos. Este artículo es sobre esa capa. La capa que convierte texto en vectores, y la matemática que decide si dos vectores son "similares" o no.</p>
+<p>Muchas veces el problema no está ni en el LLM ni en el vector DB. Está en cómo calculaste los embeddings, en que usaste un modelo para indexar y otro para query, o en que tu tamaño de chunk confunde tópicos. Este artículo es sobre esa capa. La capa que convierte texto en vectores, y la matemática que decide si dos vectores son "similares" o no.</p>
 <p>Te voy a mostrar qué es un embedding de verdad (con la matemática, símbolo por símbolo), cómo <code>text-embedding-3</code> de OpenAI y los modelos de <code>sentence-transformers</code> resuelven esto internamente, y cómo armar un sistema production-ready que sobreviva el lunes a las 9am cuando llega el CFO preguntando por qué el bot inventó una póliza inexistente.</p>
 <h2>1. Que son los Embeddings RAG? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana: la tabla periodica de Mendeleiev</h3>
@@ -197,7 +197,7 @@ print(f"{computed:.4f}")  # 0.9746</code></pre>
 </tr>
 </tbody>
 </table>
-<p>Estos modelos soportan <strong>Matryoshka embeddings</strong> nativamente: puedes pedir un vector truncado a 256, 512 o 1024 dimensiones y el modelo ya está entrenado para que el prefijo sea un embedding válido por sí mismo. Esto es almacenamiento 6x menor con drop de ~2-4% en MTEB.</p>
+<p>Estos modelos soportan <strong>Matryoshka embeddings</strong> nativamente: puedes pedir un vector truncado a 256, 512 o 1024 dimensiones y el modelo ya está entrenado para que el prefijo sea un embedding válido por sí mismo. Esto es almacenamiento 6x menor (1536 a 256) con un drop de pocos puntos porcentuales en MTEB que depende del modelo y de la dimensión: mídelo.</p>
 <p><strong>sentence-transformers</strong> (modelos locales, HuggingFace):</p>
 <table>
 <thead>
@@ -214,14 +214,14 @@ print(f"{computed:.4f}")  # 0.9746</code></pre>
   <td><code>all-MiniLM-L6-v2</code></td>
   <td>384</td>
   <td>~80 MB</td>
-  <td>~58.8</td>
+  <td>~56.3</td>
   <td>Rápido en CPU</td>
 </tr>
 <tr>
   <td><code>all-mpnet-base-v2</code></td>
   <td>768</td>
   <td>~420 MB</td>
-  <td>~63.3</td>
+  <td>~57.8</td>
   <td>Mejor calidad genérica</td>
 </tr>
 <tr>
@@ -233,7 +233,7 @@ print(f"{computed:.4f}")  # 0.9746</code></pre>
 </tr>
 </tbody>
 </table>
-<p>La decisión operativa no es técnica, es económica: OpenAI cobra por token (~200 USD para indexar 10M documentos con small) vs un A100 corriendo 24h con sentence-transformers. Si tu tráfico es alto y la latencia crítica, hosted. Si tienes volumen masivo y presupuesto de infra, local.</p>
+<p>La decisión operativa no es técnica, es económica: OpenAI cobra por token (~200 USD para indexar 10M documentos de ~1,000 tokens con small: 10B tokens a 0.02 USD por 1M) vs un A100 corriendo 24h con sentence-transformers. Si tu tráfico es alto y la latencia crítica, hosted. Si tienes volumen masivo y presupuesto de infra, local.</p>
 <h2>3. openai-python y sentence-transformers: Uso Directo y Casos de Control Fino</h2>
 <pre><code class="language-python"># OpenAI directo con control fino de dimensiones (Matryoshka)
 from openai import OpenAI
@@ -267,7 +267,7 @@ vectors = model.encode(
     show_progress_bar=True,
 )
 # vectors.shape == (3, 384)</code></pre>
-<p>El parámetro <code>normalize_embeddings=True</code> es la decisión operativa más importante que puedes tomar: si los vectores están normalizados a longitud 1, la similitud coseno se reduce a un producto punto puro ($\|\mathbf{u}\|_2 = \|\mathbf{v}\|_2 = 1 \Rightarrow \cos(\theta) = \mathbf{u} \cdot \mathbf{v}$). Esto te ahorra el cálculo de la raíz cuadrada en cada query del vector DB, lo cual en producción significa 15-25% menos latencia en HNSW.</p>
+<p>El parámetro <code>normalize_embeddings=True</code> es la decisión operativa más importante que puedes tomar: si los vectores están normalizados a longitud 1, la similitud coseno se reduce a un producto punto puro ($\|\mathbf{u}\|_2 = \|\mathbf{v}\|_2 = 1 \Rightarrow \cos(\theta) = \mathbf{u} \cdot \mathbf{v}$). Esto te ahorra el cálculo de la raíz cuadrada en cada query del vector DB, lo cual en producción se traduce en menos cómputo por comparación en HNSW (mide cuánta latencia ahorras en tu stack).</p>
 <h2>4. Implementacion Production-Ready: ProductionEmbedder</h2>
 <h3>4.1 Tipos y protocolos</h3>
 <pre><code class="language-python">from dataclasses import dataclass, field
@@ -464,21 +464,22 @@ stats = diagnose_embedding_distribution(all_doc_vectors)
   <li><strong>Subir de modelo</strong>: de <code>text-embedding-3-small</code> a <code>text-embedding-3-large</code>, o de <code>all-MiniLM-L6-v2</code> a <code>bge-large-en-v1.5</code>. Costo: 6x más en API, 16x más en disco local.</li>
   <li><strong>Verificar normalización</strong>: si los vectores NO están normalizados, la similitud coseno se distorsiona. Mide <code>np.linalg.norm(vectors, axis=1)</code> — debería estar cerca de 1.0 para todo vector.</li>
   <li><strong>Revisar el input</strong>: si todos tus chunks son variaciones de la misma plantilla ("Item: X, Price: Y, Stock: Z"), ningún embedding va a diferenciar.</li>
-  <li><strong>Fine-tuning de dominio</strong>: si el dominio es muy especializado (legal, médico), un modelo base no va a capturar la semántica. Considera <code>text-embedding-3</code> con fine-tuning supervisado o un modelo especializado.</li>
+  <li><strong>Fine-tuning de dominio</strong>: si el dominio es muy especializado (legal, médico), un modelo base no va a capturar la semántica. Considera hacer fine-tuning de un modelo abierto (<code>sentence-transformers</code>) o usar un modelo especializado.</li>
 </ol>
 <h3>Problema 2: Chunk size mata la coherencia semantica</h3>
 <p>Síntoma: los chunks recuperados son del documento correcto pero del párrafo equivocado.</p>
 <p>Causa raíz: chunks de 4000+ tokens que confunden múltiples tópicos en un solo vector. El embedding promedia (pooling) sobre demasiados tokens y pierde señal.</p>
 <p>Reproducción:</p>
-<pre><code class="language-python"># Texto de 8K tokens con 4 topicos distintos
-long_text = ("Seccion A sobre Kafka. " * 500 +
-             "Seccion B sobre Postgres. " * 500 +
-             "Seccion C sobre Redis. " * 500 +
-             "Seccion D sobre MongoDB. " * 500)
+<pre><code class="language-python"># Texto de ~6K tokens (estimado; el limite de entrada del modelo es 8191)
+# con 4 topicos distintos
+long_text = ("Seccion A sobre Kafka. " * 200 +
+             "Seccion B sobre Postgres. " * 200 +
+             "Seccion C sobre Redis. " * 200 +
+             "Seccion D sobre MongoDB. " * 200)
 vec_full = embedder.embed([long_text])[0]
 
 # Cuando queries "Como escalar Redis", el embedding del chunk largo
-# promedia Redis con Kafka/Postgres/MongoDB y la similitud cae ~40%
+# promedia Redis con Kafka/Postgres/MongoDB y la similitud con Redis cae frente a un chunk solo de Redis
 vec_query_redis = embedder.embed(["Como escalar Redis"])[0]
 vec_query_kafka = embedder.embed(["Como escalar Kafka"])[0]
 
@@ -486,7 +487,7 @@ sim_redis = float(np.dot(vec_full, vec_query_redis) /
                   (np.linalg.norm(vec_full) * np.linalg.norm(vec_query_redis)))
 sim_kafka = float(np.dot(vec_full, vec_query_kafka) /
                   (np.linalg.norm(vec_full) * np.linalg.norm(vec_query_kafka)))
-# Ambas similitudes quedan en el mismo rango (~0.65-0.75) porque
+# Ambas similitudes quedan en un rango parecido (no discriminan) porque
 # el vector del chunk largo confunde topicos
 print(f"sim_redis={sim_redis:.3f}, sim_kafka={sim_kafka:.3f}")</code></pre>
 <p>Solución: chunks de 200-500 tokens con overlap del 10-15%. Para documentos con estructura clara (headers, secciones), usa chunking semántico que respeta límites de párrafo.</p>
@@ -496,12 +497,13 @@ print(f"sim_redis={sim_redis:.3f}, sim_kafka={sim_kafka:.3f}")</code></pre>
 <pre><code class="language-python">index_model = "text-embedding-3-small"   # modelo con el que indexaste
 query_model = "text-embedding-3-large"  # modelo que usas para queries (ERROR)
 
-# Vectores en espacios diferentes -&gt; dot product ≈ ruido</code></pre>
+# Vectores en espacios diferentes (1536 vs 3072 dims: ni siquiera se pueden comparar;
+# si fuerzas la misma dimension con dimensions=, el dot product ≈ ruido)</code></pre>
 <p>Diagnóstico: corre <code>diagnose_embedding_distribution</code> sobre una muestra de queries contra el índice. Si <code>mean_similarity < 0.3</code>, hay mismatch de modelos.</p>
-<p>Solución: pinning de versión. Define <code>EMBEDDING_MODEL = "text-embedding-3-small@2024-01"</code> como constante global, y úsala en TODOS los lugares donde calculas embeddings. Si cambias de modelo, re-indexa todo el corpus. Sin excepciones.</p>
+<p>Solución: pinning de versión. Define <code>EMBEDDING_MODEL = "text-embedding-3-small"</code> y <code>EMBEDDING_DIMS = 1536</code> como constantes globales (y guárdalas en la metadata del índice), y úsalas en TODOS los lugares donde calculas embeddings. Si cambias de modelo, re-indexa todo el corpus. Sin excepciones.</p>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>Optimizacion 1: Matryoshka truncation con evaluation local</h3>
-<p>Si tu corpus tiene >1M documentos, el costo de storage y RAM en el vector DB domina. Truncar de 1536 a 512 dims te da 3x reducción con ~2-4% drop en MTEB promedio, pero el drop varía por dominio. Mide antes de comprometer.</p>
+<p>Si tu corpus tiene >1M documentos, el costo de storage y RAM en el vector DB domina. Truncar de 1536 a 512 dims te da 3x reducción de storage con un drop de pocos puntos porcentuales en MTEB promedio, pero el drop varía por dominio. Mide antes de comprometer.</p>
 <pre><code class="language-python"># Evaluar Matryoshka contra tu gold set antes de migrar
 def evaluate_dimensions(
     embedder_factory, dims_to_test: list[int], queries: list[str],
@@ -538,7 +540,7 @@ def hybrid_score(
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong>Un embedding NO es una caja negra magica</strong>: es una función $\mathbb{R}^d$ entrenada para que proximidad geométrica = similitud semántica. Entender esto te dice exactamente cuándo falla y por qué.</li>
-  <li><strong>Matryoshka embeddings</strong> (<code>dimensions=N</code> en text-embedding-3) son el trade-off storage/recall más subestimado que existe. Si tu corpus es >1M docs, ahorra 50-70% del costo del vector DB sin perder recall relevante.</li>
+  <li><strong>Matryoshka embeddings</strong> (<code>dimensions=N</code> en text-embedding-3) son el trade-off storage/recall más subestimado que existe. Si tu corpus es >1M docs, pasar de 1536 a 512 dims recorta ~67% del storage del vector DB, y si lo mides contra tu gold set no pierdes recall relevante.</li>
   <li><strong>Cosine sim asume distribución razonable de vectores</strong>: si todas tus similitudes viven en $[0.85, 0.92]$, algo está mal antes de tocar el LLM. Usa <code>diagnose_embedding_distribution</code> como primer paso de cualquier incidente RAG.</li>
   <li><strong>El modelo de indexación y query DEBEN ser el mismo, con versión pinneada</strong>. Cambiar de modelo sin re-indexar destruye silenciosamente la calidad de retrieval. Es la causa #1 de regresiones en producción.</li>
   <li><strong>El chunk size es la variable oculta que más impacta recall</strong>: entre 200 y 500 tokens con 10-15% de overlap. Chunks más grandes promedian demasiados tópicos. Más pequeños pierden contexto.</li>

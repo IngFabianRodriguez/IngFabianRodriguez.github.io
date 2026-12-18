@@ -138,7 +138,7 @@ nav {
   <li>Escribir un servidor o usar uno de terceros (llama-cpp-python server, text-generation-inference, etc.)</li>
   <li>Manejar manualmente la carga/descarga de modelos desde disco a VRAM</li>
 </ul>
-<p>Con Ollama todo eso es un solo comando: <code>ollama run llama3</code>. El actua como un daemon que administra los modelos, los descarga, los cuantiza on-the-fly si hace falta, negocia con tu GPU/CPU, y te expone una API REST unica. Es el hub que traduce entre vos y el caos.</p>
+<p>Con Ollama todo eso es un solo comando: <code>ollama run llama3</code>. El actua como un daemon que administra los modelos, los descarga, los cuantiza al crearlos si se lo pides (<code>ollama create --quantize</code>), negocia con tu GPU/CPU, y te expone una API REST unica. Es el hub que traduce entre vos y el caos.</p>
 <h3>1.2 La matematica formal: muestreo de tokens, softmax y temperatura</h3>
 <p>Cuando Ollama genera texto, internamente delega a llama.cpp, que corre el modelo y produce logits (valores reales sin normalizar) para cada token del vocabulario en cada paso. La magia esta en como esos logits se convierten en el siguiente token. La formula central es el <strong>softmax con temperatura</strong>:</p>
 $$P(t_i \mid t_{&lt;i}) = \frac{\exp(z_i / T)}{\sum_{j=1}^{V} \exp(z_j / T)}$$
@@ -160,7 +160,7 @@ $$\sum_{i \in S_p} P(t_i \mid t_{&lt;i}) \geq p, \quad \text{donde } S_p \text{ 
   <li><strong>Un administrador de modelos</strong> que descarga desde un registry propio (<code>registry.ollama.ai</code>), almacena en <code>~/.ollama/models/</code> con un formato estandar (blobs + manifests, inspirado en OCI/Docker).</li>
   <li><strong>Un sistema de plantillas</strong> (Modelfile) que empaqueta: pesos base + prompt del sistema + parametros por defecto (temperature, top_p, top_k, stop sequences, etc.).</li>
   <li><strong>Gestion automatica de GPU/CPU</strong>: detecta tu hardware, decide cuantos layers poner en GPU, hace offloading a CPU cuando la VRAM no alcanza, balancea entre multiples GPUs si las tienes.</li>
-  <li><strong>Quantizacion bajo demanda</strong>: si descargas un modelo en Q4_0 pero tienes RAM de sobra, podes pedirle que lo recargue en Q8_0 sin re-descargar nada.</li>
+  <li><strong>Cuantizacion al crear</strong>: con <code>ollama create --quantize q4_K_M</code> cuantizas un modelo FP16/FP32 que importaste. Ojo: no se puede "subir" la precision de un Q4_0 ya descargado; si quieres Q8_0, descargas el tag Q8_0.</li>
 </ol>
 <p>Arquitectura simplificada:</p>
 <pre><code class="language-text">[Tu app Python] --&gt; HTTP REST --&gt; [Ollama daemon (Go)] --&gt; [llama.cpp (C++/CUDA)] --&gt; [Tu GPU/CPU]
@@ -169,7 +169,7 @@ $$\sum_{i \in S_p} P(t_i \mid t_{&lt;i}) \geq p, \quad \text{donde } S_p \text{ 
                           |
                           +--&gt; [Cache local en ~/.ollama/models/]</code></pre>
 <p>El truco clave es el formato <strong>GGUF</strong> (GPT-Generated Unified Format), que es el estandar de facto para modelos cuantizados. GGUF es self-contained: incluye los pesos, los hiperparametros del modelo (arquitectura, numero de capas, dimension de attention heads), el tokenizer, y metadata. Esto es lo que permite que un mismo binario sirva para Llama, Mistral, Phi, Qwen, Gemma, etc., sin que vos recompiles nada.</p>
-<p>Para cargar un modelo a VRAM, Ollama usa <code>mmap()</code> (memory-mapped files), lo cual significa que el tiempo de carga es proporcional al tamano del <strong>slice en GPU</strong>, no al tamano total del modelo. Tu modelo de 40 GB se "carga" en milisegundos, y solo los layers que van a GPU se copian realmente a VRAM.</p>
+<p>Para leer el modelo, <code>llama.cpp</code> usa <code>mmap()</code> (memory-mapped files): el sistema operativo mapea el archivo GGUF y carga las paginas bajo demanda. Eso no hace la carga gratis: la primera request tras cargar el modelo paga leer los pesos de disco, las capas que van a GPU se copian a VRAM y las que quedan en CPU se sirven desde RAM (page cache). Por eso la primera request es lenta y las siguientes no.</p>
 <h2>3. Ollama: Uso Directo y Casos de Control Fino</h2>
 <p>La CLI basica es directa:</p>
 <pre><code class="language-bash"># Descargar un modelo (cuantizado por defecto)
@@ -347,7 +347,7 @@ class OllamaClient:
                     usage=usage,
                     duration_ns=duration_ns,
                 )
-            except ollama.ResponseError as exc:
+            except (ollama.ResponseError, ConnectionError) as exc:  # daemon caido tambien
                 last_exc = exc
                 logger.warning(
                     'chat fallo (intento %d/%d): %s', attempt, self._max_retries, exc
@@ -519,17 +519,17 @@ except ollama.ResponseError as e:
     print(f'Error capturado: {e.error}')</code></pre>
 <p>Soluciones reales:</p>
 <ol>
-  <li>Bajar cuantizacion: <code>llama3.1:70b-q4_0</code> (40 GB) -> <code>llama3.1:70b-q3_K_M</code> (~30 GB).</li>
+  <li>Bajar cuantizacion: <code>llama3.1:70b-q4_0</code> (40 GB) -> <code>llama3.1:70b-q3_K_M</code> (~34 GB).</li>
   <li>Limitar el context window: <code>GenerationParams(num_ctx=2048)</code> en vez de 8192 (el KV cache escala lineal con <code>num_ctx</code>).</li>
   <li>Forzar offload parcial a CPU: en el Modelfile, <code>PARAMETER num_gpu 20</code> pone solo 20 layers en GPU y el resto en RAM.</li>
-  <li>Si no hay nada que hacer: usar un modelo mas chico. Llama 3.1 8B en Q4_K_M entra en 6 GB de VRAM y sirve para el 80% de los casos.</li>
+  <li>Si no hay nada que hacer: usar un modelo mas chico. Llama 3.1 8B en Q4_K_M ocupa unos 5 GB de pesos y sirve para muchos casos.</li>
 </ol>
 <p><strong>Problema 2: Latencia brutal en el primer token</strong> El modelo se descarga de disco a VRAM cada vez. Ollama tiene un parametro <code>keep_alive</code> que mantiene el modelo en memoria:</p>
 <pre><code class="language-python"># Mantener el modelo cargado 10 minutos tras la ultima request
 resp = client._client.chat(
     model='llama3.2:3b',
     messages=[{'role': 'user', 'content': 'hola'}],
-    keep_alive='10m',  # '5s', '10m', '-1' para indefinido, '0' para descargar de una
+    keep_alive='10m',  # '5s', '10m'; -1 (numero) para indefinido, 0 para descargar de una
 )</code></pre>
 <p><strong>Problema 3: El modelo alucina o repite tokens</strong> Suele ser <code>temperature</code> muy alta + <code>top_p</code> muy alto. <strong>No hay fiesta</strong> si no validas estos parametros. Para code review o RAG usa <code>temperature <= 0.3</code>. Para escritura creativa <code>0.7-0.9</code>. Y siempre <code>repeat_penalty=1.1</code> para evitar loops.</p>
 <h2>7. Optimizaciones de Produccion</h2>
@@ -541,7 +541,7 @@ $$M_{\text{KV}} = 2 \cdot L \cdot H_{\text{kv}} \cdot d_h \cdot S \cdot B \quad 
   <li>Con $S=8192$: $M_{\text{KV}} \approx 1.07$ GB.</li>
 </ul>
 <p>Trade-off: si tu use case es Q&A sobre docs cortos, no necesitas 128k de context. Bajalo a 4096 y liberas VRAM para el modelo o para atender mas requests concurrentes.</p>
-<p><strong>Optimizacion 2: <code>keep_alive</code> estrategico</strong> Si tu servicio recibe trafico en rafagas (ej. un chatbot que tiene picos a las 9 AM y a las 3 PM), configura <code>keep_alive='30m'</code> en cada request. Si lo dejas en default (5 minutos), entre rafagas el modelo se descarga y la siguiente request paga el costo de recargarlo a VRAM, que en una RTX 4090 con un 70B Q4 puede ser 8-12 segundos. Ese costo multiplicado por 100 requests/min en una ventana corta te mata el SLA.</p>
+<p><strong>Optimizacion 2: <code>keep_alive</code> estrategico</strong> Si tu servicio recibe trafico en rafagas (ej. un chatbot que tiene picos a las 9 AM y a las 3 PM), configura <code>keep_alive='30m'</code> en cada request. Si lo dejas en default (5 minutos), entre rafagas el modelo se descarga y la siguiente request paga el costo de recargarlo a VRAM, que con un modelo grande (parcialmente en CPU) pueden ser varios segundos o mas. Ese costo multiplicado por 100 requests/min en una ventana corta te mata el SLA.</p>
 <h2>Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Resumen ejecutivo:</p>
 <ul>

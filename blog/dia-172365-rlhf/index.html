@@ -156,7 +156,7 @@ $$J(\theta) = \mathbb{E}_{x \sim D,\, y \sim \pi_\theta(y|x)}\big[r_\phi(x, y)\b
   <li>$\pi_\theta$ es la politica actual, el modelo que estamos entrenando</li>
   <li>$\pi_{\text{ref}}$ es la politica de referencia, usualmente el modelo SFT congelado</li>
   <li>$\text{KL}$ es la divergencia Kullback-Leibler, $\text{KL}(p \| q) = \mathbb{E}_p[\log(p/q)]$, que mide cuanto se ha alejado $\pi_\theta$ de $\pi_{\text{ref}}$ en escala de nats</li>
-  <li>$\beta$ controla el trade-off entre追求 reward y preservar la distribucion original (tipicamente 0.1 a 0.2)</li>
+  <li>$\beta$ controla el trade-off entre perseguir reward y preservar la distribucion original (tipicamente 0.1 a 0.2)</li>
 </ul>
 <p>Sin el KL term, el modelo aprende a generar tokens raros que el reward model puntua alto pero que son incoherentes. Eso es <strong>reward hacking</strong>, y es la falla numero uno que te va a morder.</p>
 <p>PPO aproxima este objetivo con un surrogate clipped que evita actualizaciones demasiado agresivas:</p>
@@ -201,9 +201,9 @@ $$\hat{A}_t = \sum_{l=0}^{T-t} (\gamma \lambda)^l \delta_{t+l}, \quad \delta_t =
 </table>
 <p><code>trl</code> se integra nativamente con <code>transformers</code>, <code>accelerate</code>, <code>peft</code> y <code>datasets</code>. Internamente, cada trainer implementa el loop de entrenamiento como un bucle anidado: el outer loop es el bucle de PPO (generar respuestas, calcular rewards, actualizar politica), el inner loop es el bucle de minibatches con el surrogate clipped.</p>
 <p>La pieza clave que <code>trl</code> te resuelve: <strong>el value head</strong>. Para PPO necesitas una value function $V(s)$ ademas del reward model. <code>trl</code> lo monta automaticamente sobre tu modelo base, anadiendolo como una cabeza extra en el ultimo hidden state. Tu modelo pasa de ser "lenguaje puro" a ser "actor-critic" sin que escribas una linea de plumbing.</p>
-<p>Otra pieza clave: <strong>el adaptive KL controller</strong>. Un $\beta$ fijo no funciona porque el KL crece monoticamente durante el entrenamiento. <code>trl</code> implementa el controlador de Schulman (https://arxiv.org/abs/2009.01325):</p>
-$$\beta_{t+1} = \beta_t \cdot \big(1 + K_p \cdot (d_t - d^*) + K_i \cdot \textstyle\sum_{s=0}^{t}(d_s - d^*)\big)$$
-<p>Donde $d_t$ es el KL actual, $d^*$ el target (tipicamente 6.0 nats), $K_p$ y $K_i$ son las ganancias proporcional e integral. Esto mantiene el KL cerca del target sin que toques $\beta$ manualmente cada hora.</p>
+<p>Otra pieza clave: <strong>el adaptive KL controller</strong>. Un $\beta$ fijo no funciona porque el KL crece monoticamente durante el entrenamiento. <code>trl</code> implementa el controlador proporcional de Ziegler et al. (https://arxiv.org/abs/1909.08593):</p>
+$$\beta \leftarrow \beta \cdot \left(1 + e_t \cdot \frac{n}{H}\right), \qquad e_t = \text{clip}\left(\frac{d_t}{d^*} - 1,\ -0.2,\ 0.2\right)$$
+<p>Donde $d_t$ es el KL actual, $d^*$ el target (tipicamente 6.0 nats), $n$ el numero de muestras del batch y $H$ el <code>horizon</code> (10000 por defecto). Si el KL esta por encima del target, $\beta$ sube; si esta por debajo, baja. Esto mantiene el KL cerca del target sin que toques $\beta$ manualmente cada hora.</p>
 <h2>3. TRL: Uso Directo y Casos de Control Fino</h2>
 <p><code>trl</code> te deja decidir cuan fino quieres el control. Tres niveles:</p>
 <p><strong>Nivel 1 — "lo quiero rapido"</strong>: usas los trainers con configs por defecto y un dataset del Hub. Tres lineas por fase.</p>
@@ -229,9 +229,11 @@ class PreferenceExample(TypedDict):
 
 
 def to_sft_dataset(rows: list[dict]) -&gt; Dataset:
-    """Convierte filas crudas a dataset SFT con la columna 'text'."""
-    texts = [f"{r['prompt']}\n{r['completion']}" for r in rows]
-    return Dataset.from_dict({"text": texts})
+    """Convierte filas crudas a dataset SFT en formato prompt/completion."""
+    return Dataset.from_dict({
+        "prompt":     [r["prompt"]     for r in rows],
+        "completion": [r["completion"] for r in rows],
+    })
 
 
 def to_preference_dataset(rows: list[dict]) -&gt; Dataset:
@@ -241,7 +243,7 @@ def to_preference_dataset(rows: list[dict]) -&gt; Dataset:
         "chosen":   [r["chosen"]   for r in rows],
         "rejected": [r["rejected"] for r in rows],
     })</code></pre>
-<p>El campo <code>text</code> para SFT se concatena con el separador que prefieras (tipicamente <code>\n</code> o el EOS token). <code>trl</code> se encarga del tokenizado y del masking: la loss solo se calcula sobre la completion, no sobre el prompt. Esto es importante porque si calculas loss sobre todo, el modelo aprende a "completar el prompt" en vez de generar desde el prompt.</p>
+<p>Con el formato <code>prompt</code>/<code>completion</code>, <code>trl</code> se encarga del tokenizado y del masking: en las versiones recientes la loss se calcula solo sobre la completion (<code>completion_only_loss</code>), no sobre el prompt. Esto es importante porque si calculas loss sobre todo, el modelo aprende a "completar el prompt" en vez de generar desde el prompt. Si en cambio concatenas todo en una columna <code>text</code>, la loss cubre todos los tokens a menos que uses un collator que enmascare el prompt.</p>
 <h3>4.2 El motor principal</h3>
 <p>Aqui va el pipeline completo en una sola clase. Asume que ya tienes <code>base_model_name</code> (un id de HuggingFace Hub o ruta local), el dataset SFT y el dataset de preferencias. Todo es production-grade y copiable:</p>
 <pre><code class="language-python">import torch
@@ -343,28 +345,31 @@ class RLHFPipeline:
 
         policy = AutoModelForCausalLMWithValueHead.from_pretrained(sft_path)
         ref_policy = AutoModelForCausalLMWithValueHead.from_pretrained(sft_path)
-        reward_model = AutoModelForCausalLM.from_pretrained(reward_path)
+        reward_model = AutoModelForSequenceClassification.from_pretrained(
+            reward_path, num_labels=1
+        ).eval()
 
+        # API clasica de PPOTrainer (trl &lt;= 0.11, con .step()). En versiones nuevas
+        # el PPOTrainer cambio: usa value_model/reward_model y se lanza con .train().
         cfg = PPOConfig(
-            output_dir=f"{self.output_dir}/ppo",
-            num_ppo_epochs=4,
-            per_device_train_batch_size=2,
+            ppo_epochs=4,
+            batch_size=2, mini_batch_size=2,
             gradient_accumulation_steps=4,
-            learning_rate=1e-5, bf16=True,
+            learning_rate=1e-5,
             init_kl_coef=0.2, adap_kl_ctrl=True,
             target=6.0, horizon=10000,
             gamma=1.0, lam=0.95, cliprange=0.2,
-            vf_coef=0.1, logging_steps=10,
+            vf_coef=0.1,
         )
         trainer = PPOTrainer(
             config=cfg, model=policy, ref_model=ref_policy,
-            reward_model=reward_model, processing_class=self.tokenizer,
+            tokenizer=self.tokenizer,
         )
 
         prompts = self.preference_dataset["prompt"][:1000]
         gen_kwargs = dict(top_k=50, top_p=0.95, do_sample=True,
                           temperature=0.9, max_new_tokens=256)
-        bs = cfg.per_device_train_batch_size
+        bs = cfg.batch_size
 
         for step in range(0, len(prompts), bs):
             batch = prompts[step:step + bs]
@@ -374,9 +379,9 @@ class RLHFPipeline:
             texts = [self.tokenizer.decode(r) for r in responses]
             with torch.no_grad():
                 inp = self.tokenizer(texts, return_tensors="pt", padding=True,
-                                     truncation=True, max_length=1024).to(policy.device)
+                                     truncation=True, max_length=1024).to(reward_model.device)
                 scores = reward_model(**inp).logits.squeeze(-1)
-            rewards = [float(s) for s in scores]
+            rewards = list(scores.float().cpu())  # lista de tensores escalares
             stats = trainer.step(queries, responses, rewards)
             if step % (bs * 20) == 0:
                 print(f"[PPO {step//bs}] "
@@ -396,7 +401,7 @@ class RLHFPipeline:
 <ul>
   <li><code>AutoModelForCausalLMWithValueHead</code> monta la value head sobre el hidden state final del transformer, necesaria para $\hat{A}_t$.</li>
   <li><code>init_kl_coef=0.2</code> + <code>adap_kl_ctrl=True</code> ajusta $\beta$ automaticamente hacia <code>target=6.0</code> nats. Si tu SFT base es muy distinto, sube a <code>0.5</code>.</li>
-  <li><code>gradient_checkpointing=True</code> salva ~30% de memoria a costa de ~20% mas tiempo. En 8B+ es obligatorio.</li>
+  <li><code>gradient_checkpointing=True</code> reduce la memoria de activaciones a costa de computo extra (mas tiempo por step). En 8B+ suele ser obligatorio.</li>
 </ul>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
 <p>Dos utilidades que necesitas en produccion antes de gastar en PPO:</p>
@@ -438,13 +443,13 @@ def preference_accuracy(
     reward_model.eval()
     with torch.no_grad():
         for ex in dataset:
+            scores = {}
             for key in ("chosen", "rejected"):
                 inp = tokenizer(ex["prompt"] + ex[key], return_tensors="pt",
                                 truncation=True, max_length=1024).to(reward_model.device)
-                score = float(reward_model(**inp).logits.squeeze().item())
-                total += 1
-                correct += int((key == "chosen" and score &gt; 0)
-                               or (key == "rejected" and score &lt; 0))
+                scores[key] = float(reward_model(**inp).logits.squeeze().item())
+            total += 1
+            correct += int(scores["chosen"] &gt; scores["rejected"])
     return correct / max(total, 1)</code></pre>
 <p>Interpretacion: <code>preference_accuracy > 0.72</code> antes de pasar a PPO. Si te da menos de 0.65, tu dataset de preferencias es ambiguo o tu reward model no esta capturando la senal, y PPO va a converger a cualquier parte.</p>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
@@ -465,9 +470,9 @@ pipeline = RLHFPipeline(
     output_dir="./rlhf_output", sft_epochs=3, reward_epochs=2,
 )
 paths = pipeline.run()</code></pre>
-<p>Validacion esperada: factual accuracy sobre 500 preguntas gold sube de ~0.78 (post-SFT) a ~0.84 (post-PPO con KL target=6.0). Si <code>compute_reward_stats</code> muestra <code>std</code> entre 0.8 y 1.5 y factual accuracy baja en PPO, sube <code>target</code> a 8-10.</p>
+<p>Validacion esperada: factual accuracy sobre 500 preguntas gold deberia subir frente al post-SFT (por ejemplo de ~0.78 a ~0.84, cifras ilustrativas) con KL target=6.0. Si <code>compute_reward_stats</code> muestra <code>std</code> entre 0.8 y 1.5 y factual accuracy baja en PPO, sube <code>target</code> a 8-10.</p>
 <p><strong>Caso 2 — DPO como sustituto de PPO</strong>:</p>
-<p>Si tu presupuesto de GPU es limitado, <code>DPOTrainer</code> te da ~80% del beneficio con ~20% del costo:</p>
+<p>Si tu presupuesto de GPU es limitado, <code>DPOTrainer</code> suele darte buena parte del beneficio con bastante menos costo (sin reward model, sin value head y sin generacion online):</p>
 <pre><code class="language-python">from trl import DPOTrainer, DPOConfig
 
 dpo_cfg = DPOConfig(
@@ -491,9 +496,9 @@ dpo_trainer = DPOTrainer(
     processing_class=tokenizer,
 )
 dpo_trainer.train()</code></pre>
-<p>DPO maximiza:</p>
+<p>DPO minimiza:</p>
 $$L_{\text{DPO}}(\pi_\theta; \pi_{\text{ref}}) = -\mathbb{E}_{(x, y_w, y_l)}\!\left[\log \sigma\!\left(\beta \log \frac{\pi_\theta(y_w|x)}{\pi_{\text{ref}}(y_w|x)} - \beta \log \frac{\pi_\theta(y_l|x)}{\pi_{\text{ref}}(y_l|x)}\right)\right]$$
-<p>Es la version "closed-form" de PPO: en vez de aprender un reward model explicito, usa el ratio entre politica nueva y de referencia como senal implicita. Trade-off claro: pierdes la capacidad de condicionar el reward en multiples criterios simultaneos (no puedes combinar reward de calidad + safety + factualidad facilmente). Si necesitas recompuestas compuestas, PPO sigue siendo el camino.</p>
+<p>Es la version "closed-form" de PPO: en vez de aprender un reward model explicito, usa el ratio entre politica nueva y de referencia como senal implicita. Trade-off claro: pierdes la capacidad de condicionar el reward en multiples criterios simultaneos (no puedes combinar reward de calidad + safety + factualidad facilmente). Si necesitas recompensas compuestas, PPO sigue siendo el camino.</p>
 <p><strong>Caso 3 — Validacion antes de gastar en PPO</strong>:</p>
 <pre><code class="language-python">reward_model = AutoModelForSequenceClassification.from_pretrained(
     "rlhf_output/reward_final", torch_dtype=torch.bfloat16, device_map="auto"
@@ -549,10 +554,10 @@ for step, batch in enumerate(prompts_dataloader):
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>Opt 1 — LoRA en politica + reward model ensemble</strong></p>
-<p>Dos optimizaciones combinadas que en mis runs dan ~20% menos reward hacking y ~25% menos memoria:</p>
+<p>Dos optimizaciones combinadas que reducen memoria (LoRA) y el riesgo de reward hacking (ensemble); mide cuanto en tu caso:</p>
 <pre><code class="language-python">from peft import LoraConfig
 
-# Policy con LoRA (memoria ~25% del modelo full FT)
+# Policy con LoRA (entrenas una fraccion minima de los parametros)
 policy_lora = LoraConfig(
     r=16, lora_alpha=32, lora_dropout=0.05,
     bias="none", task_type="CAUSAL_LM",
@@ -581,13 +586,13 @@ class EnsembleReward:
                 per.append(w * float(m(**inp).logits.squeeze().item()))
             out.append(sum(per))
         return out</code></pre>
-<p>Trade-off explicito: LoRA limita la capacidad del modelo de "moverse" durante PPO (en mis pruebas captas ~85% del beneficio de full FT). El ensemble cuesta 2-3x memoria y latency en scoring pero baja ~20% el reward hacking. Si te importa la robustez, vale la pena; si estas prototipo, no.</p>
+<p>Trade-off explicito: LoRA limita la capacidad del modelo de "moverse" durante PPO (puedes quedarte con parte del beneficio de full FT: mide cuanto). El ensemble multiplica memoria y latency en scoring por el numero de modelos, pero reduce el riesgo de reward hacking. Si te importa la robustez, vale la pena; si estas prototipo, no.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong>RLHF no es "dar feedback"</strong>, es resolver dos problemas acoplados: estimar una senal escalar de calidad y optimizar contra ella sin destruir capacidades. Si solo haces el primero (SFT con datos "buenos"), no funciona en produccion.</li>
-  <li><strong>El KL term no es opcional.</strong> Es el cinturon de seguridad entre tu modelo y el colapso. Sin el bien calibrado, el reward hacking te va a comer vivo en menos de 500 steps de PPO.</li>
+  <li><strong>El KL term no es opcional.</strong> Es el cinturon de seguridad entre tu modelo y el colapso. Sin el bien calibrado, el reward hacking puede comerte vivo en pocos cientos de steps de PPO.</li>
   <li><strong>El reward model es el cuello de botella.</strong> Invierte tiempo en validar su accuracy sobre preferencias humanas antes de gastar GPU en PPO. Si accuracy < 0.65, ni te molestes en lanzar PPO.</li>
-  <li><strong>DPO > PPO para el 80% de los casos.</strong> Salva ~70% del compute con ~80% del beneficio. Solo usa PPO si necesitas recompuestas compuestas o control fino sobre el KL schedule.</li>
+  <li><strong>DPO suele bastar en muchos casos.</strong> Ahorra gran parte del compute (sin reward model ni generacion online) con buena parte del beneficio. Solo usa PPO si necesitas recompensas compuestas o control fino sobre el KL schedule.</li>
 </ul>
 <p>Mini-checklist antes de mandar a produccion:</p>
 <ol>

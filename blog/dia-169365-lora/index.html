@@ -147,9 +147,9 @@ $$W' = W + \frac{\alpha}{r} BA$$
   <li>$W \in \mathbb{R}^{d \times k}$ es la matriz de pesos original del módulo preentrenado (atención o feed-forward). Está <strong>congelada</strong>, no recibe gradiente, no se mueve durante el entrenamiento.</li>
   <li>$\Delta W = \frac{\alpha}{r} BA$ es la actualización de bajo rango que introduce LoRA, <strong>única entrenable</strong>.</li>
   <li>$B \in \mathbb{R}^{d \times r}$ es la matriz de proyección ascendente (de $r$ a $d$ dimensiones). Se inicializa en <strong>ceros</strong> para que al inicio la actualización sea idéntica a cero y el modelo no sufra un shock de activación en el primer paso.</li>
-  <li>$A \in \mathbb{R}^{r \times k}$ es la matriz de proyección descendente (de $k$ a $r$ dimensiones). Se inicializa con distribución gaussiana, típicamente $\mathcal{N}(0, \sigma^2)$ con $\sigma^2 = 1/r$ (la convención de Kaiming-uniforme escalada).</li>
+  <li>$A \in \mathbb{R}^{r \times k}$ es la matriz de proyección descendente (de $k$ a $r$ dimensiones). Se inicializa con una distribución aleatoria pequeña: por defecto <code>peft</code> usa Kaiming-uniforme, y con <code>init_lora_weights="gaussian"</code> usa $\mathcal{N}(0, \sigma^2)$ con $\sigma = 1/r$.</li>
   <li>$r$ es el <strong>rango</strong>, el parámetro más importante. Controla cuántas dimensiones intermedias usas. Típicamente $r \in \{4, 8, 16, 32, 64\}$, siempre con $r \ll \min(d, k)$.</li>
-  <li>$\alpha$ es el <strong>factor de escala</strong>. La convención $\alpha = r$ (LoRA original) produce que $\alpha / r = 1$, escala constante. La convención $\alpha = 2r$ (rsLoRA) usa raíz cuadrada en el escalado interno y mantiene el impacto del adaptador <strong>constante al variar $r$</strong>, lo que es mejor cuando comparas experimentos con distintos rangos.</li>
+  <li>$\alpha$ es el <strong>factor de escala</strong>. En LoRA clásico se fija $\alpha$ (por ejemplo 16 o 32) y el delta se escala por $\alpha / r$; con $\alpha = r$ la escala es 1. rsLoRA (<code>use_rslora=True</code>) escala por $\alpha / \sqrt{r}$, lo que mantiene el impacto del adaptador más <strong>estable al variar $r$</strong> y es mejor cuando comparas experimentos con distintos rangos.</li>
 </ul>
 <p>El forward pass efectivo de la capa queda:</p>
 $$h = Wx + \frac{\alpha}{r} B (A x)$$
@@ -185,7 +185,7 @@ $$h = Wx + \frac{\alpha}{r} B (A x)$$
 </tr>
 </tbody>
 </table>
-<p>Si además aplicas LoRA a las cuatro matrices de atención ($q, k, v, o$), entrenas $4 \cdot 65.536 = 262.144$ parámetros. El modelo completo tiene ~6.7 mil millones, así que el ratio es del $0.0039\%$. Eso es lo que pesa un adapter real en disco cuando lo guardas.</p>
+<p>Si además aplicas LoRA a las cuatro matrices de atención ($q, k, v, o$), entrenas $4 \cdot 65.536 = 262.144$ parámetros por capa. En las 32 capas de Llama-2-7B son $8.388.608$, y el modelo completo tiene ~6.7 mil millones, así que el ratio es del $0.125\%$. En bf16 eso son ~17 MB, que es lo que pesa un adapter real en disco cuando lo guardas.</p>
 <hr>
 <h2>2. Como peft.LoraConfig resuelve esto por vos</h2>
 <p>PEFT (Parameter-Efficient Fine-Tuning) es la librería de Hugging Face que implementa LoRA y varias variantes más (DoRA, rsLoRA, AdaLoRA, LoftQ, etc.). <code>LoraConfig</code> es la dataclass que describe <strong>qué</strong> se adapta, <strong>cómo</strong> se inicializa, y <strong>a qué módulos</strong> apunta. Luego <code>get_peft_model</code> toma ese config, recorre el modelo base buscando los <code>target_modules</code> por nombre, y los reemplaza por <code>LoraLayer</code> que envuelven la capa original sin tocarla.</p>
@@ -217,7 +217,7 @@ $$h = Wx + \frac{\alpha}{r} B (A x)$$
 
 config = LoraConfig(
     r=8,                          # rango: 4, 8, 16, 32 son los valores utiles
-    lora_alpha=16,                # por convencion alpha = 2*r con rsLoRA
+    lora_alpha=16,                # escalado clasico alpha/r (con rsLoRA: alpha/sqrt(r))
     lora_dropout=0.05,            # dropout SOLO sobre el delta, no sobre W
     target_modules=["q_proj", "v_proj"],  # modulos donde aplicar LoRA
     bias="none",                  # 'none' | 'all' | 'lora_only'
@@ -230,7 +230,7 @@ config = LoraConfig(
 model = get_peft_model(base, config)</code></pre>
 <p>Puntos finos que la documentación no escupe clara:</p>
 <ol>
-  <li><code>init_lora_weights="gaussian"</code> inicializa $A$ con $\mathcal{N}(0, 1/r)$ y $B$ con ceros. Por eso el primer forward del modelo post-LoRA debe ser <strong>bit-idéntico</strong> al modelo base: el delta es cero.</li>
+  <li><code>init_lora_weights="gaussian"</code> inicializa $A$ con $\mathcal{N}(0, \sigma^2)$ con $\sigma = 1/r$ y $B$ con ceros. Por eso el primer forward del modelo post-LoRA debe ser <strong>bit-idéntico</strong> al modelo base: el delta es cero.</li>
 </ol>
 <ol>
   <li><code>target_modules</code> se matchea por <strong>nombre</strong> (substring match). Si pones <code>"q_proj"</code>, cualquier módulo cuyo nombre contenga <code>q_proj</code> recibirá LoRA. En Llama aplican <code>q_proj</code>, <code>k_proj</code>, <code>v_proj</code>, <code>o_proj</code>; en Mistral idéntico; en GPT-2 son <code>c_attn</code> y <code>c_proj</code>. Siempre verifica con <code>print(model)</code> después de aplicar el config.</li>
@@ -265,22 +265,26 @@ config = LoraConfig(
 
 model = get_peft_model(base, config)
 model.print_trainable_parameters()
-# Esperado: trainable params: ~16,777,216 || all params: ~6,738,415,616 || trainable%: 0.2489</code></pre>
+# Esperado: trainable params: 16,777,216 || all params: 6,755,192,832 || trainable%: 0.2484</code></pre>
 <p><code>print_trainable_parameters()</code> es la primera verificación que debes correr. Si te sale 100% o 0%, mal: el wrapping no se aplicó.</p>
 <h3>3.2 rsLoRA y DoRA</h3>
 <pre><code class="language-python"># rsLoRA: cambia el escalado a alpha/sqrt(r), estabiliza cuando barres r
-config_rslora = LoraConfig(r=8, lora_alpha=16, use_rslora=True, ...)
+config_rslora = LoraConfig(r=8, lora_alpha=16, use_rslora=True,
+                           target_modules=["q_proj", "v_proj"])
 
 # DoRA: descompone W' = m * (W + BA) / ||W + BA||
 # El parametro m (magnitud) es aprendible, BA (direccion) es bajo rango
-config_dora = LoraConfig(r=8, lora_alpha=16, use_dora=True, ...)</code></pre>
-<p>rsLoRA es <strong>gratis</strong> en términos de costo computacional y mejora el tuneo del learning rate cuando experimentas con múltiples rangos. DoRA cuesta entre 10–15% de overhead en memoria pero consistentemente gana ~0.5–1 punto en benchmarks tipo MMLU. Si tienes presupuesto de GPU, DoRA + rsLoRA es la combinación razonable para producción.</p>
+config_dora = LoraConfig(r=8, lora_alpha=16, use_dora=True,
+                         target_modules=["q_proj", "v_proj"])</code></pre>
+<p>rsLoRA es <strong>gratis</strong> en términos de costo computacional y mejora el tuneo del learning rate cuando experimentas con múltiples rangos. DoRA cuesta algo de overhead en memoria y tiempo, y en varios benchmarks reporta mejoras sobre LoRA plano (la magnitud depende del modelo y la tarea: mídela). Si tienes presupuesto de GPU, DoRA + rsLoRA es la combinación razonable para producción.</p>
 <h3>3.3 LoftQ: inicializacion para outliers</h3>
-<pre><code class="language-python">config_loftq = LoraConfig(
+<pre><code class="language-python">from peft import LoraConfig, LoftQConfig
+
+config_loftq = LoraConfig(
     r=16,
     lora_alpha=32,
     init_lora_weights="loftq",
-    loftq_config={"loftq_bits": 4, "loftq_iter": 5},
+    loftq_config=LoftQConfig(loftq_bits=4, loftq_iter=5),
 )</code></pre>
 <p>LoftQ está pensado para cuando cuantizas $W$ a 4 bits y necesitas que los LoRA adapters compensen el error de cuantización <strong>desde el step 0</strong>, no después de miles de pasos. Sin LoftQ, los primeros epochs del adapter absorben error de cuantización en vez de aprender el dominio.</p>
 <h3>3.4 LoRA con modulos custom</h3>
@@ -298,9 +302,9 @@ config_dora = LoraConfig(r=8, lora_alpha=16, use_dora=True, ...)</code></pre>
 config_regex = LoraConfig(
     r=16,
     lora_alpha=32,
-    target_modules=re.compile(r".*_proj$", re.IGNORECASE),
+    target_modules=r".*_proj$",  # un string se interpreta como regex
 )</code></pre>
-<p>Pares - regex es frágil cuando el modelo cambia de nombre. Mejor lista explícita.</p>
+<p>Pero el regex es frágil cuando el modelo cambia de nombre. Mejor lista explícita.</p>
 <hr>
 <h2>4. Implementacion Production-Ready: LoRA Multi-Adapter Factory</h2>
 <h3>4.1 Tipos y protocolos</h3>
@@ -334,8 +338,6 @@ class AdapterSpec:
             raise ValueError(f"alpha debe ser &gt;= 1, recibio {self.alpha}")
         if self.dropout &lt; 0 or self.dropout &gt;= 1:
             raise ValueError(f"dropout fuera de [0,1): {self.dropout}")
-        if self.use_dora and self.init_strategy != "gaussian":
-            raise ValueError("DoRA solo se inicializa con 'gaussian'")
 
 @dataclass(frozen=True)
 class TrainingSpec:
@@ -416,13 +418,13 @@ class LoRAFactory:
                 trainable += p.numel()
         return {"trainable": trainable, "total": total}
 
-    @staticmethod
-    def _expected_count(spec: AdapterSpec, task: TaskKind) -&gt; int:
-        # Asumimos d=k=4096 (Llama-2-7B). Para otros, leer hidden_size del config.
-        hidden = 4096
+    def _expected_count(self, spec: AdapterSpec, task: TaskKind) -&gt; int:
+        # Asumimos d=k=hidden_size (Llama-2-7B: 4096), sin GQA, en cada capa.
+        hidden = self.base.config.hidden_size
+        n_layers = self.base.config.num_hidden_layers
         per_module = (hidden * spec.rank) + (spec.rank * hidden)
         n_modules = len(spec.target_modules)
-        return per_module * n_modules
+        return per_module * n_modules * n_layers
 
     def save(self, model, output_dir: str) -&gt; None:
         """Guarda SOLO los pesos del adapter (no el modelo base)."""
@@ -464,18 +466,20 @@ class LoRAVerifier:
         return (len(bad) == 0, bad)
 
     @staticmethod
-    def identity_passthrough(base_model, peft_model, sample_input: torch.Tensor) -&gt; float:
+    def identity_passthrough(peft_model, sample_input: torch.Tensor) -&gt; float:
         """Output en paso 0 (antes de entrenar) debe ser ~igual al base solo."""
         with torch.no_grad():
-            y_base = base_model(sample_input).logits
             y_peft = peft_model(sample_input).logits
+            # El base ya fue envuelto en el sitio: se apaga el adapter para compararlo
+            with peft_model.disable_adapter():
+                y_base = peft_model(sample_input).logits
             diff = (y_base - y_peft).abs().max().item()
         # B=0 -&gt; diff exactamente 0 (salvo precision). Toleramos 1e-3 en bf16.
         return diff
 
     @staticmethod
     def a_init_stats(model) -&gt; dict:
-        """A debe arrancar con std ~ sqrt(1/r) (Kaiming-like)."""
+        """A debe arrancar con una std pequena y acorde a la init elegida (gaussian: std = 1/r)."""
         stats = {}
         for name, p in model.named_parameters():
             if "lora_A" in name:
@@ -508,22 +512,27 @@ model = factory.build(adapter)
 # ... bucle de entrenamiento con SFTTrainer (omitido) ...
 
 factory.save(model, "./adapters/col_juridico/v1")</code></pre>
-<p>Ratio esperado: trainable ~33.5M / total ~6.7B = 0.498%. Tamaño en disco del adapter solo: ~134 MB en bf16, ~67 MB con <code>safe_serialization=True</code>. (Verificación numérica: $33.554.432 \cdot 2 \text{ bytes} = 67.108.864$ bytes para fp16 / bf16 safetensors.)</p>
+<p>Ratio esperado: trainable 16.777.216 / total ~6.7B = 0.249%. Tamaño en disco del adapter solo: ~34 MB en bf16/fp16 y ~67 MB si los pesos del adapter están en fp32. (Verificación numérica: $16.777.216 \cdot 2 \text{ bytes} = 33.554.432$ bytes en bf16 / fp16.)</p>
 <h3>5.2 Caso 2: Inferencia con hot-swap multi-adapter</h3>
 <pre><code class="language-python">import torch
 from peft import PeftModel
 
+# En serving usa una LoRAFactory nueva: build() ya inyecto LoRA en el base de la otra.
+factory = LoRAFactory("meta-llama/Llama-2-7b-hf")
 base = factory.base
-loaded = {}
+peft_model = None
 
 def get_adapter(name: str):
-    if name not in loaded:
-        # Carga del adapter en GPU en ~100ms para 17MB.
-        loaded[name] = PeftModel.from_pretrained(
-            base, f"./adapters/{name}", torch_dtype=torch.bfloat16
-        )
-        loaded[name].eval()
-    return loaded[name]
+    global peft_model
+    path = f"./adapters/{name}"
+    if peft_model is None:
+        # El primer adapter crea el PeftModel; los demas se cargan sobre el mismo.
+        peft_model = PeftModel.from_pretrained(base, path, adapter_name=name)
+        peft_model.eval()
+    elif name not in peft_model.peft_config:
+        peft_model.load_adapter(path, adapter_name=name)
+    peft_model.set_adapter(name)  # hot-swap: no recarga el modelo base
+    return peft_model
 
 def generate(use_case: str, prompt: str, max_tokens: int = 256) -&gt; str:
     adapter = get_adapter(use_case)
@@ -539,14 +548,14 @@ def generate(use_case: str, prompt: str, max_tokens: int = 256) -&gt; str:
 print(generate("col_juridico", "Que dice el articulo 666 del Codigo Civil colombiano?"))
 print(generate("medico",      "Dosis de amoxicilina pediatrica para neumonia?"))
 print(generate("col_juridico", "Explica la prescripcion extintiva en Colombia."))</code></pre>
-<p>Swap real time de adaptador: 80–120 ms para un adapter de 17 MB. El modelo base sigue en memoria GPU en bf16 (~14 GB para 7B). El adapter vive en CPU pinned memory y se mueve a GPU en demanda.</p>
+<p>El swap de adaptador (<code>set_adapter</code>) es una operación en memoria que no recarga el modelo base: mide la latencia de la primera carga de cada adapter en tu hardware. El modelo base sigue en memoria GPU en bf16 (~14 GB para 7B) y cada adapter de ~17 MB se suma encima.</p>
 <h3>5.3 Caso 3: Merge para despliegue sin overhead</h3>
 <pre><code class="language-python"># Si no quieres PEFT en el path de inferencia, fusiona los pesos:
 merged = model.merge_and_unload()
 # W' = W + alpha/r * BA, materializado en un solo nn.Linear.
 merged.save_pretrained("./deploy/col_juridico_merged")</code></pre>
 <p>El merge produce un modelo estándar de Hugging Face sin <code>PeftModel</code>. Sirve una sola pasada de inferencia, sin la dependencia de PEFT. Es la ruta que quieres para serving con vLLM, TGI o Triton.</p>
-<p><strong>Tradeoff</strong>: pierdes la capacidad de hot-swap. Ganas ~3% de throughput. La elección depende de cuántos casos de uso sirves en el mismo nodo.</p>
+<p><strong>Tradeoff</strong>: pierdes la capacidad de hot-swap. Ganas algo de throughput (mide cuánto en tu stack). La elección depende de cuántos casos de uso sirves en el mismo nodo.</p>
 <hr>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>6.1 Problema 1: La loss arranca alta y no baja</h3>
@@ -555,15 +564,15 @@ merged.save_pretrained("./deploy/col_juridico_merged")</code></pre>
 <pre><code class="language-python">from lora_factory.verification import LoRAVerifier
 
 diff = LoRAVerifier.identity_passthrough(
-    factory.base, model,
+    model,
     sample_input=torch.randint(0, 32000, (1, 64)),
 )
 print(f"diff base vs peft (paso 0): {diff:.6f}")
 # Esperado: &lt; 1e-3. Si &gt; 1e-2, hay un problema de inicializacion.</code></pre>
 <p><strong>Soluciones</strong> (en orden):</p>
 <ol>
-  <li>Confirmar <code>init_lora_weights="gaussian"</code> y <code>use_dora=False</code> simultáneamente (DoRA no soporta otras inicializaciones).</li>
-  <li>Verificar que <code>lora_dropout</code> no es 0 cuando debería ser 0.05. Con dropout 0 la loss puede oscilar.</li>
+  <li>Confirmar que la inicialización es la esperada (<code>init_lora_weights</code>) y que no activaste <code>use_dora</code> sin querer.</li>
+  <li>Verificar que <code>lora_dropout</code> no es excesivo (0.05 es un buen punto de partida): un dropout alto sobre un delta pequeño frena el aprendizaje.</li>
   <li>Bajar el learning rate de 2e-4 a 5e-5. A veces <code>lr=2e-4</code> es demasiado agresivo para el primer epoch.</li>
 </ol>
 <h3>6.2 Problema 2: "trainable params: 0" o "100%"</h3>
@@ -573,14 +582,14 @@ print(f"diff base vs peft (paso 0): {diff:.6f}")
 n_modules = sum(1 for n, _ in model.named_modules() if "lora_A" in n)
 print(f"Modulos LoRA encontrados: {n_modules}")  # &gt; 0 esperado</code></pre>
 <p>Si <code>n_modules == 0</code>, los <code>target_modules</code> no matchearon ningún nombre en tu modelo. Llama es <code>q_proj, k_proj, v_proj, o_proj</code>. Mistral idéntico. Falcon usa <code>query_key_value</code> (un solo tensor fusionado). Gemma usa los mismos nombres que Llama. Siempre imprime <code>model.config.architectures</code> y <code>print(model)</code> antes de asumir.</p>
-<p><strong>Caso 100%</strong>: alguien está pasando el modelo base <strong>después</strong> de un <code>.train()</code> que descongela, o <code>target_modules=[]</code> (no aplica LoRA). Verifica con <code>model.peft_config["default"]</code>.</p>
+<p><strong>Caso 100%</strong>: alguien llamó a <code>requires_grad_(True)</code> sobre todo el modelo después de envolverlo, o se está entrenando el modelo base sin <code>get_peft_model</code>. Verifica con <code>model.peft_config["default"]</code>.</p>
 <h3>6.3 Problema 3: OOM a pesar de LoRA</h3>
 <p><strong>Síntoma</strong>: "Out of memory" en A100 80 GB entrenando un adaptador de 7B. Si deberías caber.</p>
 <p><strong>Causas probables</strong>:</p>
 <ol>
   <li>Estás pasando gradientes al base sin querer (corre <code>LoRAVerifier.base_is_frozen</code>).</li>
-  <li><code>gradient_checkpointing</code> no está activado. Sin checkpointing, las activations ocupan ~5× más.</li>
-  <li>Batch efectivo demasiado grande. Con LoRA en 7B + bf16 + checkpointing, batch=1 seq=2048 ya come ~30 GB.</li>
+  <li><code>gradient_checkpointing</code> no está activado. Sin checkpointing, las activations ocupan bastante más.</li>
+  <li>Batch efectivo demasiado grande. Con LoRA en 7B + bf16, los pesos del base ya ocupan ~14 GB y las activaciones crecen con batch y longitud de secuencia: mide el pico con <code>torch.cuda.max_memory_allocated()</code>.</li>
 </ol>
 <p><strong>Solución</strong>:</p>
 <pre><code class="language-python">model.gradient_checkpointing_enable()
@@ -601,7 +610,7 @@ base_4bit = AutoModelForCausalLM.from_pretrained(
     quantization_config=bnb_config,
     device_map="auto",
 )</code></pre>
-<p>QLoRA te lleva el consumo de GPU del base de 14 GB a ~4 GB. Multiplica tu capacidad de batch size por 3–4.</p>
+<p>QLoRA te lleva el consumo de GPU del base de 14 GB a ~4 GB. Eso libera memoria para subir el batch size (mide cuánto en tu caso).</p>
 <h3>6.4 Problema 4: Catastrophic forgetting con LoRA (raro pero pasa)</h3>
 <p><strong>Síntoma</strong>: el adapter mejora la tarea nueva pero degrada benchmarks base (MMLU, HellaSwag) por más de 5 puntos.</p>
 <p><strong>Causa común</strong>: learning rate muy alto combinado con $r$ y $\alpha$ mal balanceados, más de 5 epochs sobre datos estrechos.</p>
@@ -647,8 +656,8 @@ model = get_peft_model(model, config)</code></pre>
 <p><strong>Trade-offs</strong>:</p>
 <ul>
   <li><strong>Ganas</strong>: 4× menos memoria en el base (14 GB → 4 GB para 7B).</li>
-  <li><strong>Pierdes</strong>: ~3–5% de tiempo de entrenamiento por el overhead de dequantization. En inferencia el delta es despreciable.</li>
-  <li><strong>Cuidado</strong>: <code>prepare_model_for_kbit_training</code> desactiva <code>use_cache</code> y activa <code>gradient_checkpointing</code>. Si no lo llamas, los gradientes del adapter no fluyen y entrenas 0 parámetros.</li>
+  <li><strong>Pierdes</strong>: tiempo de entrenamiento por el overhead de dequantization (mide cuánto) y algo de precisión del base.</li>
+  <li><strong>Cuidado</strong>: <code>prepare_model_for_kbit_training</code> castea las normas a fp32, activa <code>gradient_checkpointing</code> y hace que las entradas requieran gradiente. Si no lo llamas, con checkpointing los gradientes del adapter pueden no fluir y la loss no baja.</li>
 </ul>
 <h3>7.2 DoRA sobre LoRA clasico</h3>
 <p>DoRA descompone cada peso como $W' = m \cdot \frac{W + BA}{\|W + BA\|_2}$, donde $m$ es un vector de magnitudes aprendible por fila y $BA$ aporta la dirección. La intuición: LoRA aprende la rotación del vector de pesos; DoRA aprende rotación <strong>más escala</strong>, lo que captura mejor cambios pequeños en magnitud.</p>
@@ -658,18 +667,18 @@ model = get_peft_model(model, config)</code></pre>
     use_dora=True,
     use_rslora=False,
 )</code></pre>
-<p><strong>Costo</strong>: DoRA mantiene $W$ en fp32 mientras LoRA lo puede mantener en bf16. ~10–15% más memoria. En throughput apenas se nota.</p>
-<p><strong>Ganancia</strong>: mejora consistente de 0.5–1 punto en benchmarks (MMLU, ARC) sin cambiar nada más.</p>
+<p><strong>Costo</strong>: DoRA agrega el vector de magnitudes y cálculo extra por capa, así que consume algo más de memoria y tiempo que LoRA plano (mide cuánto).</p>
+<p><strong>Ganancia</strong>: el paper reporta mejoras sobre LoRA plano en varios benchmarks; la magnitud depende del modelo y la tarea, así que valídala con tu propia evaluación.</p>
 <hr>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
-<p>LoRA no es magia, es aritmética. Congelas $W$ y aprendes $\Delta W = \frac{\alpha}{r} BA$ con $r \ll \min(d, k)$. Eso convierte un problema de optimización sobre miles de millones de parámetros en uno sobre unos pocos millones, con capacidad expresiva equivalente al fine-tune completo para adaptación a dominio.</p>
+<p>LoRA no es magia, es aritmética. Congelas $W$ y aprendes $\Delta W = \frac{\alpha}{r} BA$ con $r \ll \min(d, k)$. Eso convierte un problema de optimización sobre miles de millones de parámetros en uno sobre unos pocos millones, con capacidad suficiente para la mayoría de las adaptaciones a dominio.</p>
 <p>Lo que te llevas puesto:</p>
 <ul>
   <li><strong>Memoria</strong>: optimizador Adam sobre un 7B pasa de ~56 GB a menos de 1 GB con LoRA; con QLoRA el modelo base baja de 14 GB a 4 GB.</li>
   <li><strong>Almacenamiento</strong>: cada adapter pesa entre 17 MB y 200 MB. En vez de 5 checkpoints de 13 GB, tienes 5 adapters que caben en un repo de Git LFS.</li>
   <li><strong>Velocidad</strong>: 11 minutos vs 24 horas por ciclo de entrenamiento. Itera 20 veces al día en vez de una.</li>
   <li><strong>Catastrophic forgetting</strong>: mitigado por construcción. El modelo base no se toca.</li>
-  <li><strong>Multi-tenancy</strong>: N adapters sobre una sola instancia de inferencia. Swap en menos de 100 ms.</li>
+  <li><strong>Multi-tenancy</strong>: N adapters sobre una sola instancia de inferencia, con swap sin recargar el modelo base.</li>
 </ul>
 <p>El snippet de producción que vas a usar el lunes:</p>
 <pre><code class="language-python">from peft import LoraConfig, get_peft_model, PeftModel
@@ -690,7 +699,7 @@ model = get_peft_model(
 # ... training loop ...
 model.save_pretrained("./adapter_v1")
 
-# Servir
+# Servir (en otro proceso, con un base limpio: get_peft_model ya modifico este)
 adapter = PeftModel.from_pretrained(base, "./adapter_v1")
 inputs = tokenizer("Prompt de negocio aqui", return_tensors="pt").to(base.device)
 print(tokenizer.decode(adapter.generate(**inputs, max_new_tokens=200)[0]))</code></pre>

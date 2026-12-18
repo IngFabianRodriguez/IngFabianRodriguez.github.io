@@ -123,7 +123,7 @@ nav {
 
   <article class="article-body">
 <h2>Introducción: afinando un piano de cola con una llave de templar</h2>
-<p>Tengo una cicatriz fresca con QLoRA. Hace seis meses intenté hacer LoRA sobre un Llama-2 70B en una A6000 de 48 GB y me reventó con OOM apenas en el primer forward pass del optimizer. Tuve que degradar el batch size a cero, configurar DeepSpeed ZeRO-3 con offload a CPU, y aun así el nodo se quedaba colgado cada 20 pasos. Se me fue la noche ahí, mi parcero. Esa misma semana leí el paper de Dettmers, Pagnoni, Holtzman y Zettlemoyer (2023) sobre QLoRA, reescribí el pipeline con <code>bitsandbytes</code> 4-bit y <code>peft</code>, y el mismo modelo de 70B finetuneó limpiamente en una sola RTX 4090 de 24 GB. No estoy exagerando: mismo dataset, misma receta de LoRA, mismo hardware idéntico salvo el cambio de quantization. La diferencia entre "tu equipo de infra te odia" y "tu Slack está en silencio" fue cuantizar el modelo base a NF4 y dejar el adapter en bf16.</p>
+<p>Tengo una cicatriz fresca con QLoRA. Hace seis meses intenté hacer LoRA sobre un Llama-2 70B en una A6000 de 48 GB y me reventó con OOM apenas en el primer forward pass del optimizer. Tuve que degradar el batch size a cero, configurar DeepSpeed ZeRO-3 con offload a CPU, y aun así el nodo se quedaba colgado cada 20 pasos. Se me fue la noche ahí, mi parcero. Esa misma semana leí el paper de Dettmers, Pagnoni, Holtzman y Zettlemoyer (2023) sobre QLoRA, reescribí el pipeline con <code>bitsandbytes</code> 4-bit y <code>peft</code>, y el mismo modelo de 70B finetuneó limpiamente en esa misma A6000 de 48 GB (los pesos en NF4 ocupan ~35 GB). No estoy exagerando: mismo dataset, misma receta de LoRA, mismo hardware salvo el cambio de quantization. La diferencia entre "tu equipo de infra te odia" y "tu Slack está en silencio" fue cuantizar el modelo base a NF4 y dejar el adapter en bf16.</p>
 <p>Y aquí está el punto que muerde: QLoRA no es "ponerle LoRA a un modelo cuantizado". Esa es la confusión más cara que veo en consultoría. Cuando cuantizas el base con NF4 (4-bit NormalFloat), aplicas double quantization para comprimir las constantes de cuantización, y dejas los adapters de LoRA en precisión completa o bf16 con paged optimizers, <strong>el flujo de gradientes durante el backward NO es equivalente a un LoRA sobre fp16</strong>. Los quantization constants introducen una discretización del espacio de pesos que cambia la dinámica de optimización, y eso importa cuando tu modelo es sensible (Llama-3 8B base, por ejemplo, hace casi cualquier cosa si lo perturbas mal). Hay que entender la matemática o vas a perder dos semanas debuggeando NaNs.</p>
 <p>Lo que sigue es la versión sin relleno: la matemática concreta de QLoRA, cómo <code>bitsandbytes</code> y <code>peft</code> lo implementan, código production-grade que podés copiar y correr hoy, y los tres gotchas que más he visto reventar pipelines en producción.</p>
 <h2>1. Que es QLoRA? (Y por que deberia importarte)</h2>
@@ -144,8 +144,8 @@ $$Y = X \cdot W_{\text{NF4}} + X \cdot \Delta W$$
 $$\Delta W = \frac{\alpha}{r} \cdot B \cdot A$$
 <p>donde:</p>
 <ul>
-  <li>$A \in \mathbb{R}^{r \times k}$ es la matriz "up-projection", inicializada con Kaiming uniforme</li>
-  <li>$B \in \mathbb{R}^{d \times r}$ es la matriz "down-projection", inicializada en ceros (clave para que $\Delta W = 0$ al inicio del entrenamiento)</li>
+  <li>$A \in \mathbb{R}^{r \times k}$ es la matriz "down-projection" (baja a $r$ dimensiones), inicializada con Kaiming uniforme</li>
+  <li>$B \in \mathbb{R}^{d \times r}$ es la matriz "up-projection" (sube de $r$ a $d$), inicializada en ceros (clave para que $\Delta W = 0$ al inicio del entrenamiento)</li>
   <li>$r$ es el rango, típicamente $r = 8, 16, 32, 64$</li>
   <li>$\alpha$ es el scaling factor, con $\alpha / r$ manteniendo el ratio de aprendizaje efectivo independiente del rango</li>
 </ul>
@@ -153,7 +153,7 @@ $$\Delta W = \frac{\alpha}{r} \cdot B \cdot A$$
 $$\frac{4096 \cdot 4096}{r \cdot (4096 + 4096)} = \frac{16.7\text{M}}{r \cdot 8192}$$
 <p>Para $r = 16$: <strong>128x menos parámetros</strong> que la matriz completa, $16.7\text{M}$ reducidos a $\approx 131\text{K}$ por capa lineal atendible.</p>
 <p>NormalFloat de 4 bits (NF4) no es cuantización uniforme. Se construye para que cada uno de los 16 niveles code un cuantil de la distribución normal estándar $\mathcal{N}(0, 1)$, asumiendo que los pesos del modelo son aproximadamente gaussianos (lo cual es verificable empíricamente sobre cualquier LLM decente). Bajo ese prior, NF4 es información-teóricamente óptimo.</p>
-<p>Double quantization cuantiza dos veces: los pesos a NF4 (16 niveles, 4 bits) y luego las <strong>constantes de cuantización</strong> por bloque ($32$ valores fp32 por cada $64$ pesos normalmente) se cuantizan a su vez a fp8. El ahorro promedio de memoria es:</p>
+<p>Double quantization cuantiza dos veces: los pesos a NF4 (16 niveles, 4 bits) y luego las <strong>constantes de cuantización</strong> por bloque (una constante fp32 por cada bloque de $64$ pesos) se cuantizan a su vez a 8 bits. El ahorro promedio de memoria es:</p>
 $$\Delta M \approx 0.37 \text{ bits por parametro}$$
 <p>Suena modesto, pero en un modelo 65B son $\approx 3$ GB que vuelven disponibles para el optimizer state.</p>
 <p>Paged optimizers resuelven el pico de memoria de Adam. El estado de Adam por parámetro entrenable son 4 bytes de momentum + 4 bytes de variance = 8 bytes por parámetro. Cuando un gradiente raro genera picos de asignación, el page optimizer mueve ese estado a CPU RAM paginada y lo devuelve cuando se necesita. Es transparente al training loop si usás <code>bitsandbytes.optim.PagedAdamW</code>.</p>
@@ -172,8 +172,8 @@ $$\Delta M \approx 0.37 \text{ bits por parametro}$$
   | Linear4bit:           |         | LoRA Adapter (bf16):   |
   |   W -&gt; dequant(NF4)   |         |   X @ A.T -&gt; r-dim     |
   |   X @ Wq_dq           |  +      |   -&gt; dropout -&gt; @ B.T  |
-  |   (frozen, grad       |         |   -&gt; scaling alpha/r   |
-  |    via STE)           |         |   (TRAINABLE)          |
+  |   (frozen; el grad    |         |   -&gt; scaling alpha/r   |
+  |    fluye hacia X)     |         |   (TRAINABLE)          |
   +----------+------------+         +-----------+------------+
              |                                 |
              +------------+--------------------+
@@ -248,7 +248,7 @@ lora_cfg = LoraConfig(
 model = get_peft_model(model, lora_cfg)
 model.print_trainable_parameters()
 # Para Llama-3 8B con attention-only y r=16 ~13.6M (0.17%).
-# Para all-linear y r=32 ~52M (0.65%).</code></pre>
+# Para all-linear y r=32 ~83.9M (~1.0%).</code></pre>
 <p>Casos de control fino donde esto se rompe y necesitás tocarle:</p>
 <p><strong>Caso A — Adaptar todas las lineales, no solo attention</strong>. Este es el patrón "QLoRA-full" del paper original (Dettmers et al., 2023) que logra parity con full fine-tuning en Guanaco:</p>
 <pre><code class="language-python">lora_cfg_full = LoraConfig(
@@ -269,7 +269,7 @@ model.print_trainable_parameters()
     target_modules="all-linear",
     use_rslora=True,    # &lt;-- clave
 )</code></pre>
-<p>Con esa config el scaling efectivo es $32 / \sqrt{64} = 4$ frente a $32 / 64 = 0.5$ del LoRA clásico. Cuatro veces más rápido de converger al rango alto.</p>
+<p>Con esa config el scaling efectivo es $32 / \sqrt{64} = 4$ frente a $32 / 64 = 0.5$ del LoRA clásico: 8 veces más escala con el mismo $r$, así que el adapter aprende con más fuerza (y conviene revisar el learning rate).</p>
 <p><strong>Caso C — Inferencia sin merging, multi-adapter</strong>. Cargás múltiples adapters entrenados sobre el mismo base y swapeás en caliente:</p>
 <pre><code class="language-python">from peft import PeftModel
 
@@ -409,9 +409,12 @@ class QLoRAEngine:
             is_trainable=False,
         )
 
-    def merge_and_save(self, peft_model: PeftModel, output_dir: str | Path):
-        """Hace merge del adapter al base y guarda el modelo denso en bf16."""
-        merged = peft_model.merge_and_unload()
+    def merge_and_save(self, adapter_path: str | Path, output_dir: str | Path):
+        """Recarga el base en bf16 (sin cuantizar), aplica el adapter y guarda el modelo denso."""
+        dense_base = AutoModelForCausalLM.from_pretrained(
+            self.base_model_id, torch_dtype=torch.bfloat16, device_map="cpu"
+        )
+        merged = PeftModel.from_pretrained(dense_base, str(adapter_path)).merge_and_unload()
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
         merged.save_pretrained(out, safe_serialization=True)
@@ -434,7 +437,9 @@ def memory_breakdown(model) -&gt; dict[str, float]:
         n_bytes = p.numel() * p.element_size()
         if "lora_" in name:
             breakdown["trainable_adapter"] += n_bytes
-        elif p.requires_grad is False and p.dtype == torch.uint8:
+        elif p.requires_grad is False and (
+            p.dtype == torch.uint8 or p.__class__.__name__ == "Params4bit"
+        ):
             breakdown["frozen_4bit"] += n_bytes
         else:
             breakdown["other"] += n_bytes
@@ -461,7 +466,7 @@ from trl import SFTTrainer, SFTConfig
 from qlora_engine import QLoRAEngine
 from qlora_types import QuantSpec, AdapterSpec
 
-ds = load_dataset("MedRAG/medical_qa_es", split="train")
+ds = load_dataset("tu-org/medical_qa_es", split="train")  # tu dataset ya formateado
 
 engine = QLoRAEngine("meta-llama/Meta-Llama-3-8B", QuantSpec())
 model = engine.attach_trainable_adapter(
@@ -490,7 +495,7 @@ trainer = SFTTrainer(
 )
 
 trainer.train()</code></pre>
-<p>Verificación numérica manual al final: la loss debería caer de $\approx 2.7$ a $\approx 1.2$ en 3 épocas sobre 50K ejemplos bien formateados. Si no cae, lo más probable es problema de <code>target_modules</code> o de <code>use_reentrant=False</code> ausente. Mirá la sección 6.</p>
+<p>Verificación numérica manual al final: la loss debería bajar de forma sostenida en 3 épocas sobre 50K ejemplos bien formateados (por ejemplo de $\approx 2.7$ a $\approx 1.2$, valores ilustrativos que dependen del dataset). Si no cae, lo más probable es problema de <code>target_modules</code> o de <code>use_reentrant=False</code> ausente. Mirá la sección 6.</p>
 <p><strong>Caso 2 — Inferencia multi-tenant con adapters swapables en producción</strong>:</p>
 <pre><code class="language-python">from fastapi import FastAPI
 from pydantic import BaseModel
@@ -521,12 +526,14 @@ def generate(req: InferRequest) -&gt; dict:
         **inputs, max_new_tokens=req.max_new_tokens, do_sample=False
     )
     return {"text": engine.tokenizer.decode(out[0], skip_special_tokens=True)}</code></pre>
-<p>El truco: el base cuantizado a 4-bit ocupa $\approx 4.5$ GB. Cada adapter ocupa $\approx 30$ MB. Tres adapters caben en la misma VRAM con margen para KV cache.</p>
+<p>El truco: el base cuantizado a 4-bit ocupa $\approx 5.5$ GB (embeddings y <code>lm_head</code> no se cuantizan). Cada adapter ocupa de decenas a cientos de MB según el rango y los <code>target_modules</code>. Tres adapters caben en la misma VRAM con margen para KV cache. Ojo: <code>set_adapter</code> muta el modelo compartido, así que serializa las requests (lock) o usa un worker por adapter.</p>
 <p><strong>Caso 3 — Exportación a GGUF para despliegue edge</strong>:</p>
-<pre><code class="language-python">engine.merge_and_save(peft_model=model, output_dir="./merged-bf16")
-# CLI externa:
-# llama.cpp/convert.py ./merged-bf16 --outtype q5_k_m --outfile model-q5.gguf</code></pre>
-<p>Aquí <code>merge_and_unload()</code> promueve el adapter bf16 al base cuantizado y devuelve el modelo denso en bf16. Después lo recuantizás con <code>llama.cpp</code> a Q5_K_M, que es el sweet spot calidad-memoria para inferencia CPU/edge.</p>
+<pre><code class="language-python">model.save_pretrained("./adapters/medical-es")
+engine.merge_and_save("./adapters/medical-es", "./merged-bf16")
+# CLI externa (llama.cpp):
+# python convert_hf_to_gguf.py ./merged-bf16 --outtype bf16 --outfile model-bf16.gguf
+# llama-quantize model-bf16.gguf model-q5_k_m.gguf Q5_K_M</code></pre>
+<p>Aquí se recarga el base en bf16 (sin cuantizar), se aplica el adapter y <code>merge_and_unload()</code> devuelve un modelo denso en bf16; fusionar sobre pesos ya cuantizados a 4 bits introduce error de redondeo, por eso no se hace así. Después lo recuantizás con <code>llama.cpp</code> a Q5_K_M, que es el sweet spot calidad-memoria para inferencia CPU/edge.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <p><strong>Problema 1 — Loss sale en NaN entre el step 100 y 300 sin razón aparente</strong>.</p>
 <p>Síntoma: la loss está bajando bien, llega a $\approx 1.8$, y de golpe devuelve <code>nan</code> o <code>inf</code>. El training loop entero se cae.</p>
@@ -551,12 +558,12 @@ m = prepare_model_for_kbit_training(m)
 m = get_peft_model(
     m, LoraConfig(r=16, lora_alpha=32, target_modules=["q_proj"], task_type="CAUSAL_LM")
 )
-# Forward + backward en fp16 -&gt; NaN garantizado en capas profundas.</code></pre>
+# Forward + backward en fp16 -&gt; NaN probable en capas profundas.</code></pre>
 <p>Detección numérica: agregá <code>torch.autograd.set_detect_anomaly(True)</code> antes del training loop. Te va a decir exactamente qué op revienta (típicamente <code>matmul + LayerNorm</code> en fp16 cerca del output).</p>
 <p>Pilas con esto: soluciones ordenadas por intento:</p>
 <ol>
   <li><strong>Cambiá <code>bnb_4bit_compute_dtype</code> a <code>torch.bfloat16</code></strong>. fp16 tiene rango dinámico limitado ($\pm 6.5 \times 10^{4}$) y se desborda en logits intermedios.</li>
-  <li>Si ya estás en bf16, bajá el learning rate de 2e-4 a 5e-5 y desactivá <code>bf16</code> en <code>TrainingArguments</code> (dejá solo <code>optim="paged_adamw_8bit"</code>).</li>
+  <li>Si ya estás en bf16, bajá el learning rate de 2e-4 a 5e-5 y activá gradient clipping (<code>max_grad_norm=1.0</code>).</li>
   <li>Agregá <code>loss = torch.nan_to_num(loss, nan=0.0, posinf=10.0, neginf=-10.0)</code> con un contador de skips; si supera el 1% de steps, abortar.</li>
 </ol>
 <p><strong>Problema 2 — El adapter no converge. Loss se queda en el valor inicial</strong>.</p>
@@ -570,7 +577,7 @@ for name, mod in model.named_modules():
 <ol>
   <li>Si la lista de <code>target_modules</code> no aparece en el output anterior, el modelo tiene nombres distintos. Llama-3 usa <code>q_proj</code>, <code>k_proj</code>, <code>v_proj</code>, <code>o_proj</code>. Si usás un modelo que renombró (ej. Qwen: <code>c_attn</code>), pasale <code>target_modules="all-linear"</code> y dejá que peft descubra.</li>
   <li>Llamá <code>model.print_trainable_parameters()</code> después de <code>get_peft_model()</code>. Si dice <code>trainable params: 0</code>, no se inyectó nada.</li>
-  <li>Verificá <code>bias="none"</code> vs <code>bias="all"</code>. <code>"none"</code> es lo correcto para QLoRA; <code>"all"</code> duplica parámetros y rara vez ayuda.</li>
+  <li>Verificá <code>bias="none"</code> vs <code>bias="all"</code>. <code>"none"</code> es lo correcto para QLoRA; <code>"all"</code> agrega parámetros y rara vez ayuda.</li>
 </ol>
 <p><strong>Problema 3 — OOM aun con QLoRA en una 4090 (24 GB) tratando de fine-tunear 13B</strong>.</p>
 <p>Causa real: gradient checkpointing no está activado o activado con <code>use_reentrant=True</code>.</p>
@@ -610,23 +617,23 @@ peft_model = PeftModel.from_pretrained(
     subfolder="loftq_init",   # &lt;-- clave
     is_trainable=True,
 )
-# Listo para entrenar sin la fase fria de los primeros ~500 steps.</code></pre>
-<p>Trade-off: LoftQ añade $\approx 10$ minutos de pre-procesamiento por capa antes del training, pero converge en menos pasos y termina con mejor perplexity en benchmarks como MMLU. Si estás haciendo cientos de corridas, vale; si es una sola corrida, el costo no se amortiza.</p>
-<p><strong>Optimizacion 2 — Flash Attention + paged optimizers</strong>. La combinación reduce 30-50% el tiempo por step en secuencias largas.</p>
+# Listo para entrenar con el adapter ya inicializado cerca del base cuantizado.</code></pre>
+<p>Trade-off: LoftQ añade un paso de pre-procesamiento antes del training (mide cuánto tarda en tu modelo), y a cambio puede converger en menos pasos y terminar con mejor calidad según el reporte del paper. Si estás haciendo cientos de corridas, vale; si es una sola corrida, el costo puede no amortizarse.</p>
+<p><strong>Optimizacion 2 — Flash Attention + paged optimizers</strong>. La combinación reduce el tiempo por step en secuencias largas (cuánto, depende de tu GPU y de la longitud: mídelo).</p>
 <pre><code class="language-python"># Asegurate de tener estas dos cosas:
 # (a) attn_implementation="flash_attention_2" en from_pretrained
 # (b) optim="paged_adamw_8bit" en TrainingArguments
 # Si aun asi queres mas velocidad: usa packing=True en SFTConfig para concatenar
 # secuencias cortas hasta llenar max_seq_length sin padding.</code></pre>
-<p>La métrica honesta: con estas dos optimizaciones, un fine-tuning de Llama-3 8B sobre 50K ejemplos médicos corre en $\approx 4$ horas en una 4090. Sin ellas, eran 7-8 horas. El dinero que te ahorrás en GPU time se paga solo el primer mes.</p>
+<p>La métrica honesta es la tuya: mide el tiempo por step con y sin estas dos optimizaciones en tu GPU y tu dataset antes de comprometer presupuesto de GPU time.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Resumen en bullets verificables:</p>
 <ul>
-  <li><strong>QLoRA = NF4 base + LoRA adapter + paged optimizers</strong>. Las tres cosas juntas, no una sola. Si te saltás el PagedAdamW, el OOM vuelve.</li>
-  <li><strong>Memory budget real sobre Llama-3 8B</strong>: base cuantizado $\approx 4.5$ GB + adapter $\approx 30$ MB + activations (seq=2048, gc=on, batch=4) $\approx 6$ GB + optimizer state paged $\approx 3$ GB. Total: $\approx 13$ GB. Cabe en una 4090 con 11 GB de margen.</li>
+  <li><strong>QLoRA = NF4 base + LoRA adapter + paged optimizers</strong>. Las tres cosas juntas, no una sola. Si te saltás el PagedAdamW, el OOM puede volver.</li>
+  <li><strong>Memory budget real sobre Llama-3 8B</strong>: base cuantizado $\approx 5.5$ GB + adapter $\approx 0.17$ GB (r=32, all-linear, bf16) + activations (seq=2048, gc=on, batch=4) $\approx 6$ GB (estimado) + optimizer state $\approx 0.7$ GB (84M parámetros entrenables, Adam en 32 bits). Total: $\approx 12$-$13$ GB. Cabe en una 4090 con ~11 GB de margen (confírmalo con <code>torch.cuda.max_memory_allocated()</code>).</li>
   <li><strong>El adapter arranca con $B = 0$</strong>. Eso lo hace reversible: si el fine-tune sale mal, simplemente no lo merges y el modelo base sigue intacto.</li>
   <li><strong>Double quantization ahorra $\approx 0.37$ bits/param, $\approx 3$ GB en un 65B</strong>. No es decorativo.</li>
-  <li><strong>Usá <code>bfloat16</code> como compute dtype, no <code>float16</code></strong>. Esta es la diferencia entre converger y explotar en NaN.</li>
+  <li><strong>Usá <code>bfloat16</code> como compute dtype, no <code>float16</code></strong>. Suele ser la diferencia entre converger y explotar en NaN.</li>
 </ul>
 <p>Mini-checklist antes de subir un pipeline a producción:</p>
 <ol>
@@ -635,9 +642,9 @@ peft_model = PeftModel.from_pretrained(
   <li><code>prepare_model_for_kbit_training</code> con <code>gradient_checkpointing_kwargs={"use_reentrant": False}</code>.</li>
   <li><code>optim="paged_adamw_8bit"</code> en <code>TrainingArguments</code>.</li>
   <li><code>target_modules</code> verificado con <code>model.print_trainable_parameters()</code> retornando > 0.</li>
-  <li><code>torch.autograd.set_detect_anomaly(True)</code> solo en la primera corrida, no en producción (es 10x más lento).</li>
+  <li><code>torch.autograd.set_detect_anomaly(True)</code> solo en la primera corrida, no en producción (es mucho más lento).</li>
 </ol>
-<p>Código de cierre, el que tengo corriendo en producción al toque sin变动 de ultima hora:</p>
+<p>Código de cierre, el que tengo corriendo en producción al toque sin cambios de ultima hora:</p>
 <pre><code class="language-python">from qlora_engine import QLoRAEngine
 from qlora_types import QuantSpec, AdapterSpec
 from transformers import TrainingArguments

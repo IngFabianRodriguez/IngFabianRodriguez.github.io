@@ -173,10 +173,10 @@ $$\text{score}_{\text{final}}(q, d) = \alpha \cdot \text{sim}_{\text{bi}}(q, d) 
 <h2>3. llama_index: Uso Directo y Casos de Control Fino</h2>
 <p>El caso directo: cargue documentos, indexelos, consulte. Eso funciona para prototipos. Cuando lo pones en produccion y los datos crecen, el "caso directo" se queda corto. Ahi entran los controles finos:</p>
 <ul>
-  <li><strong>Custom node parser</strong>: en lugar de <code>SentenceSplitter</code> por defecto (1024 tokens, 200 overlap), usas <code>SemanticSplitterNodeParser</code> que parte por similitud semantica, no por numero de tokens. Cuesta mas pero mejora recall en docs tecnicos.</li>
+  <li><strong>Custom node parser</strong>: en lugar de <code>SentenceSplitter</code> por defecto (1024 tokens, 20 de overlap), usas <code>SemanticSplitterNodeParser</code> que parte por similitud semantica, no por numero de tokens. Cuesta mas pero mejora recall en docs tecnicos.</li>
   <li><strong>Custom retriever</strong>: combinas BM25 (keyword) + vector (semantica) con un <code>QueryFusionRetriever</code> y pesos. Eso es <strong>hybrid search</strong> y es el estandar de produccion.</li>
   <li><strong>Postprocessors</strong>: filtros por metadata (<code>source == "contratos_2024"</code>), por score minimo (<code>SimilarityPostprocessor</code> con <code>similarity_cutoff=0.7</code>), o re-rankers externos (<code>CohereRerank</code>, <code>SentenceTransformerRerank</code>).</li>
-  <li><strong>Response synthesizers</strong>: no siempre quieres "responder con todos los chunks concatenados". A veces quieres "resume los top-3 chunks" (<code>CompactAndRefine</code>) o "extrae solo la frase que responde" (<code>Refine</code>).</li>
+  <li><strong>Response synthesizers</strong>: no siempre quieres "responder con todos los chunks concatenados". A veces quieres "empaqueta los chunks en el menor numero de llamadas al LLM" (<code>CompactAndRefine</code>, el modo <code>compact</code>) o "refina la respuesta chunk por chunk" (<code>Refine</code>).</li>
 </ul>
 <p><code>llama_index</code> te deja <strong>ensamblar</strong> estas piezas como bloques. Esa es la diferencia con un wrapper magico que solo hace <code>vector_store.similarity_search()</code> y le pasa todo al LLM.</p>
 <h2>4. Implementacion Production-Ready: <code>ComplianceRAG</code></h2>
@@ -228,7 +228,7 @@ class Generator(Protocol):
     def generate(self, query: str, contexts: list[DocumentChunk]) -&gt; str:
         ...</code></pre>
 <h3>4.2 El motor principal</h3>
-<p>El motor conecta ingestion + retrieval + generacion. La pieza critica es el <strong>filtro de score</strong>: chunks con score bajo se descartan <strong>antes</strong> de mandarlos al LLM. Por que? Porque enviar contexto ruidoso al LLM <strong>empeora</strong> la respuesta — el paper "Lost in the Middle" (Liu et al., 2023) lo demostro empiricamente: el LLM performa peor con contexto largo si parte es irrelevante.</p>
+<p>El motor conecta ingestion + retrieval + generacion. La pieza critica es el <strong>filtro de score</strong>: chunks con score bajo se descartan <strong>antes</strong> de mandarlos al LLM. Por que? Porque enviar contexto ruidoso al LLM <strong>empeora</strong> la respuesta — el paper "Lost in the Middle" (Liu et al., 2023) lo demostro empiricamente: el LLM rinde peor cuando la informacion relevante queda enterrada en medio de un contexto largo y ruidoso.</p>
 <pre><code class="language-python">from llama_index.core import (
     Settings,
     SimpleDirectoryReader,
@@ -297,10 +297,10 @@ class ComplianceRAG:
         postprocessor = SimilarityPostprocessor(
             similarity_cutoff=self.SIMILARITY_CUTOFF
         )
-        engine = RetrieverQueryEngine(
+        engine = RetrieverQueryEngine.from_args(
             retriever=retriever,
             node_postprocessors=[postprocessor],
-            response_mode="compact",  # resume chunks en lugar de concatenar
+            response_mode="compact",  # empaqueta chunks en menos llamadas al LLM
         )
 
         response = engine.query(question)
@@ -432,7 +432,7 @@ for q in preguntas_smoke:
 metricas = evaluate_retrieval_recall(rag, gold, k=5)
 print(metricas)
 # Ejemplo esperado: {"recall_at_k": 1.0, "mrr": 0.833, "n_cases": 2}
-# Verificacion: recall@5 &gt;= 0.8 es el umbral minimo en sistemas en produccion.</code></pre>
+# Verificacion: recall@5 &gt;= 0.85 es el umbral minimo antes de promover a produccion.</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1 — El sistema responde sin fuentes (alucinacion silenciosa)</h3>
 <p><strong>Sintoma</strong>: <code>result["n_sources"] == 0</code> pero <code>result["answer"]</code> tiene 3 parrafos coherentes.</p>
@@ -450,7 +450,7 @@ for q in preguntas_smoke:
 <ol>
   <li><strong>Bajar el <code>similarity_cutoff</code></strong> de <code>0.75</code> a <code>0.65</code> temporalmente. Riesgo: entra ruido.</li>
   <li><strong>Aumentar <code>top_k</code></strong> de <code>5</code> a <code>10</code> o <code>20</code> y dejar que el LLM filtre. Costo: mas tokens, mas latencia.</li>
-  <li><strong>Re-rankear con cross-encoder</strong> (<code>CohereRerank</code> o <code>BGE-reranker</code>). Mejora precision ~15-20% en promedio, agrega ~200ms de latencia.</li>
+  <li><strong>Re-rankear con cross-encoder</strong> (<code>CohereRerank</code> o <code>BGE-reranker</code>). Suele mejorar la precision (orden de magnitud esperado: 15-20%, depende del corpus) y agrega del orden de 200ms de latencia.</li>
   <li><strong>Anadir una respuesta fallback</strong> explicita: si <code>n_sources == 0</code>, devolver "No tengo informacion suficiente en mi corpus" en lugar de dejar al LLM improvisar. Esa sola linea te salva auditorias.</li>
 </ol>
 <h3>Problema 2 — Recall@5 muy bajo en el gold set</h3>
@@ -476,7 +476,7 @@ print(f"Chunk size stdev: {stdev(len(n.text) for n in nodos):.0f} chars")
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>Optimizacion 1 — Hybrid search (BM25 + vector) con pesos ajustables.</strong></p>
-<p>La similaridad coseno falla sistematicamente en queries con terminos tecnicos raros: codigos de error, numeros de circular, UUIDs. BM25 (Robertson & Zaragoza, 2009) es un ranking lexical basado en TF-IDF que <strong>si</strong> matchea exacto. Combinar ambos mejora recall ~10-20%:</p>
+<p>La similaridad coseno falla sistematicamente en queries con terminos tecnicos raros: codigos de error, numeros de circular, UUIDs. BM25 (Robertson & Zaragoza, 2009) es un ranking lexical basado en TF-IDF que <strong>si</strong> matchea exacto. Combinar ambos suele mejorar el recall (orden de magnitud esperado: 10-20%, depende del corpus):</p>
 <pre><code class="language-python">from llama_index.core.retrievers import QueryFusionRetriever
 from llama_index.retrievers.bm25 import BM25Retriever
 
@@ -499,14 +499,14 @@ fusion = QueryFusionRetriever(
 <p>El re-ranker ve query + documento <strong>juntos</strong> (cross-encoder) en lugar de tener embeddings pre-computados por separado (bi-encoder). Eso le da mas senal, pero es ~10x mas lento. La patron es: retrieval barato con bi-encoder top-50, re-rank costoso con cross-encoder a top-5, pasar al LLM solo el top-5 final.</p>
 <pre><code class="language-python">from llama_index.postprocessor.cohere_rerank import CohereRerank
 
-rerank = CohereRerank(top_n=5, model="rerank-english-v3.0")
+rerank = CohereRerank(top_n=5, model="rerank-multilingual-v3.0")  # corpus en espanol
 # En el query_engine:
-engine = RetrieverQueryEngine(
+engine = RetrieverQueryEngine.from_args(
     retriever=vector_retriever,
     node_postprocessors=[rerank, postprocessor],
     response_mode="compact",
 )</code></pre>
-<p>Trade-off: mejora MRR ~15% en promedio, agrega ~150-300ms de latencia, cuesta USD ~0.001 por query. En sistemas donde la respuesta incorrecta cuesta mas que 0.001 USD por query (medicina, legal, finanzas), el trade-off es obvio. En chatbots de bajo riesgo, no.</p>
+<p>Trade-off: suele mejorar el MRR (orden de magnitud esperado ~15%, depende del corpus), agrega del orden de 150-300ms de latencia y tiene un costo por query en el orden de milesimas de dolar (revisa la tarifa vigente del proveedor). En sistemas donde la respuesta incorrecta cuesta mas que ese costo por query (medicina, legal, finanzas), el trade-off es obvio. En chatbots de bajo riesgo, no.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>RAG <strong>no</strong> es agregar busqueda a un LLM. Es una composicion probabilistica donde retrieval, re-ranking y generacion son tres modulos independientes, cada uno con su propio score y su propio failure mode. <code>llama_index</code> te da el pegamento entre esos tres modulos, pero las decisiones que importan — chunk size, cutoff de similaridad, modelo de embeddings, hybrid vs vector-only — las tomas tu. Y si las tomas mal, no hay fiesta: el sistema "responde" pero alucina y nadie se da cuenta hasta que un usuario lo denuncia o un auditor te lo reclama.</p>
 <p><strong>Checklist de salida a produccion</strong>:</p>
@@ -519,7 +519,7 @@ engine = RetrieverQueryEngine(
   <li>Log JSONL con timestamp, query, fuentes citadas, latencia, score por chunk</li>
   <li>Re-evaluacion mensual del recall — los embeddings se degradan cuando el corpus cambia</li>
 </ul>
-<p>Si cubres esos seis puntos, no te queda embalado cuando escale. Y cuando te toque defender el sistema ante un cliente o un auditor, tenes los numeros, no la impresion. Esa es la diferencia entre un demo de LinkedIn y un sistema que vive en produccion.⚠️</p>
+<p>Si cubres esos siete puntos, no te queda embalado cuando escale. Y cuando te toque defender el sistema ante un cliente o un auditor, tenes los numeros, no la impresion. Esa es la diferencia entre un demo de LinkedIn y un sistema que vive en produccion.⚠️</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-160365-context-window/">Anterior</a>

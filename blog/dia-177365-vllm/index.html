@@ -126,7 +126,7 @@ nav {
 <p>Mira, si alguna vez serviste un LLM con HuggingFace Transformers en producción y sentiste que la GPU "no estaba haciendo nada" mientras el dashboard de Grafana mostraba 80% de utilización, no estás loco: el problema es real, es matemático y se llama <strong>fragmentación del KV cache</strong>.</p>
 <p>El KV cache de un transformer es la memoria que el modelo usa para recordar los tokens anteriores de cada request activo. Sin gestión inteligente, cada slot reserva espacio para la longitud máxima de secuencia desde el primer momento, aunque la request termine generando 50 tokens. Terminas con un parking lot donde cada carro reserva 50 espacios vacíos alrededor por si acaso crece. La utilización efectiva del KV cache en sistemas naive cae a 20-40%, y con ella se cae tu throughput.</p>
 <p>Ahí entra vLLM. Es un motor de inferencia de código abierto de UC Berkeley (Kwon et al., SOSP 2023) que introdujo <strong>PagedAttention</strong>, una idea simple pero devastadoramente efectiva: tratar el KV cache como memoria virtual paginada. En vez de reservar bloques contiguos de longitud máxima, dividís la memoria en páginas de tamaño fijo (16 tokens por bloque) y mantenés una tabla de mapeo lógico-a-físico por secuencia.</p>
-<p>El resultado: throughput 14-24x mayor que HuggingFace Transformers en el mismo hardware, con la misma latencia p50. Eso no es marketing: está medido en el paper original con Llama-7B, OPT y Mixtral-8x7B.</p>
+<p>El resultado: el paper reporta un throughput 14-24x mayor que HuggingFace Transformers en el mismo hardware (y 2.2-2.5x sobre TGI). Eso no es marketing: está medido en el paper original con modelos como OPT y LLaMA, pero el factor depende de tu carga.</p>
 <h2>1. Qué es vLLM? (Y por qué debería importarte)</h2>
 <h3>1.1 La analogía cotidiana</h3>
 <p>Imaginate una bodega de una empresa de mensajería en el centro de Bogotá. Llegan paquetes todo el día, de todos los tamaños: cajas de audífonos, neveras pequeñas, repuestos industriales. En una bodega naive, cada paquete llega y el operario reserva un estante del tamaño del paquete más grande que la empresa ha visto jamás. Audífonos? Reservamos un estante de 3 metros. Resultado: bodega llena al 30% pero rechazando paquetes nuevos porque "no hay espacio contiguo disponible".</p>
@@ -145,14 +145,14 @@ $$M_{naive} = N_{req} \times L_{max} \times 2 \times n_{layers} \times n_{kv\_he
   <li>$d_{head}$ = dimensión por cabeza ($d_{model} / n_{heads}$)</li>
   <li>$p_{bytes}$ = bytes por elemento (2 para FP16, 1 para INT8)</li>
 </ul>
-<p><strong>Para Llama-3-8B con FP16, batch de 32 requests, $L_{max}=2048$:</strong></p>
-$$M_{naive} = 32 \times 2048 \times 2 \times 32 \times 8 \times 128 \times 2 = 68.7 \text{ GB}$$
-<p>Una sola A100 de 80 GB se queda corta para batch=32. Y eso asumiendo que TODAS las requests usen los 2048 tokens, cosa que en la práctica nunca pasa.</p>
+<p><strong>Para Llama-3-8B con FP16, batch de 256 requests, $L_{max}=2048$:</strong></p>
+$$M_{naive} = 256 \times 2048 \times 2 \times 32 \times 8 \times 128 \times 2 = 68.7 \text{ GB}$$
+<p>Y a eso súmale ~16 GB de pesos: una sola A100 de 80 GB se queda corta para batch=256. Y eso asumiendo que TODAS las requests usen los 2048 tokens, cosa que en la práctica nunca pasa.</p>
 <p><strong>Memoria con PagedAttention:</strong></p>
 $$M_{paged} = \sum_{i=1}^{N_{req}} \left\lceil \frac{L_i}{B} \right\rceil \times B \times 2 \times n_{layers} \times n_{kv\_heads} \times d_{head} \times p_{bytes}$$
 <p>Donde $B$ es el tamaño de bloque (típicamente 16) y $L_i$ la longitud real de la request $i$. El término dentro del sumatorio es el siguiente múltiplo de $B$ mayor o igual a $L_i$.</p>
 <p>En el caso optimista donde la longitud promedio real es $L_{avg} = 512$ en vez de 2048, y $B=16$:</p>
-$$M_{paged} \approx 32 \times 512 \times 2 \times 32 \times 8 \times 128 \times 2 = 17.2 \text{ GB}$$
+$$M_{paged} \approx 256 \times 512 \times 2 \times 32 \times 8 \times 128 \times 2 = 17.2 \text{ GB}$$
 <p>4x menos memoria. Y el desperdicio por bloque no asignado es a lo sumo $B - 1 = 15$ tokens por secuencia, ~3% de overhead.</p>
 <p><strong>Función de atención estándar:</strong></p>
 $$\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^T}{\sqrt{d_k}}\right) V$$
@@ -162,7 +162,7 @@ $$T = \frac{N_{tokens\_procesados}}{t_{total}}$$
 <p>Con continuous batching, en cada paso de decodificación se procesan las requests que aún no terminaron, sin esperar a que la más lenta termine. Eso convierte el throughput de:</p>
 $$T_{static} = \frac{N_{batch} \times L_{avg}}{L_{max} \times t_{step}}$$
 $$T_{continuous} = \frac{N_{batch} \times L_{avg}}{L_{avg} \times t_{step}} = \frac{N_{batch}}{t_{step}}$$
-<p>En la práctica, en workloads reales con longitudes heterogéneas, el speedup de continuous batching sobre static batching es 2-3x sin contar PagedAttention.</p>
+<p>En la práctica, en workloads reales con longitudes heterogéneas, el speedup de continuous batching sobre static batching puede ser de varias veces (depende de cuán dispersas sean las longitudes), sin contar PagedAttention.</p>
 <h2>2. Cómo vLLM resuelve esto por vos</h2>
 <p>PagedAttention es el corazón, pero el sistema completo tiene varias piezas que interactúan:</p>
 <p><strong>Diagrama lógico de componentes:</strong></p>
@@ -195,7 +195,7 @@ $$T_{continuous} = \frac{N_{batch} \times L_{avg}}{L_{avg} \times t_{step}} = \f
   <li><strong>PagedAttention CUDA kernels</strong>: implementaciones optimizadas de atención que hacen gather de bloques dispersos antes del softmax. Soporta FlashAttention, FP8 (en H100), y quantization kernels.</li>
 </ol>
 <ol>
-  <li><strong>Prefix Cache</strong>: si dos requests comparten un system prompt idéntico, los bloques de KV cache de ese prefix se reutilizan. Esto se activa con <code>enable_prefix_caching=True</code> y puede ahorrarte 50-90% del prefill en escenarios RAG.</li>
+  <li><strong>Prefix Cache</strong>: si dos requests comparten un system prompt idéntico, los bloques de KV cache de ese prefix se reutilizan. Esto se activa con <code>enable_prefix_caching=True</code> y puede ahorrarte una parte grande del prefill en escenarios RAG (depende de cuánto prefix compartan tus requests).</li>
 </ol>
 <h2>3. vLLM: Uso Directo y Casos de Control Fino</h2>
 <p>Tres formas de usar vLLM según el caso:</p>
@@ -205,9 +205,8 @@ $$T_{continuous} = \frac{N_{batch} \times L_{avg}}{L_{avg} \times t_{step}} = \f
     --tensor-parallel-size 1 \
     --gpu-memory-utilization 0.92 \
     --max-model-len 8192 \
-    --enable-prefix-caching \
-    --quantization awq</code></pre>
-<p>Esto levanta un servidor compatible con la API de OpenAI en <code>/v1/chat/completions</code>. Tu código cliente no cambia, solo apuntás <code>OPENAI_API_BASE</code> a tu servidor.</p>
+    --enable-prefix-caching</code></pre>
+<p>Esto levanta un servidor compatible con la API de OpenAI en <code>/v1/chat/completions</code>. Tu código cliente no cambia, solo apuntás <code>OPENAI_BASE_URL</code> (o el <code>base_url</code> del cliente) a tu servidor. Si cargás un checkpoint ya cuantizado en AWQ, agregá <code>--quantization awq</code>.</p>
 <p><strong>B) Python API para batch offline (eval, generación masiva, RAG indexing):</strong></p>
 <pre><code class="language-python">from vllm import LLM, SamplingParams
 
@@ -257,7 +256,7 @@ print(llm.invoke("Qué es PagedAttention?"))</code></pre>
 <p><strong>Control fino con sampling params:</strong></p>
 <pre><code class="language-python">from vllm import SamplingParams
 
-# Beam search determinista
+# Beam search determinista (API clásica, vLLM &lt; 0.6; en versiones nuevas se usa LLM.beam_search)
 beam_params = SamplingParams(
     n=4,
     best_of=4,
@@ -342,7 +341,7 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from prometheus_client import Counter, Histogram, generate_latest
 from vllm import AsyncLLMEngine, AsyncEngineArgs, SamplingParams
 
@@ -479,8 +478,10 @@ async def chat_completions(
             return JSONResponse(content=response.model_dump())
 
         async def event_stream() -&gt; AsyncIterator[bytes]:
+            sent = 0
             async for output in service.generate(request_id, prompt, sampling_params):
-                chunk = output.outputs[0].text
+                text = output.outputs[0].text          # texto acumulado hasta ahora
+                chunk, sent = text[sent:], len(text)   # enviar solo el delta nuevo
                 yield f"data: {chunk}\n\n".encode()
             yield b"data: [DONE]\n\n"
 
@@ -495,8 +496,8 @@ async def chat_completions(
 
 
 @app.get("/metrics")
-async def metrics() -&gt; bytes:
-    return generate_latest()</code></pre>
+async def metrics() -&gt; Response:
+    return Response(generate_latest(), media_type="text/plain")</code></pre>
 <h3>4.3 Utilidades de análisis y verificación</h3>
 <pre><code class="language-python"># tools/benchmark.py
 """Benchmark throughput real para validar deployments."""
@@ -574,9 +575,11 @@ async def stream_chat() -&gt; None:
 
     print("Streaming tokens:")
     final = None
+    printed = 0
     async for output in engine.generate(prompt, sampling_params, request_id):
-        delta = output.outputs[0].text
-        print(delta, end="", flush=True)
+        text = output.outputs[0].text           # texto acumulado
+        print(text[printed:], end="", flush=True)  # imprime solo el delta
+        printed = len(text)
         final = output
 
     print("\n---")
@@ -586,7 +589,7 @@ async def stream_chat() -&gt; None:
 
 
 asyncio.run(stream_chat())</code></pre>
-<p>Verificación numérica esperada: para Llama-3-8B en A100, deberías ver throughput de ~3000-4000 tokens/s en modo batch, ~150-250 tokens/s por stream individual.</p>
+<p>Verificación numérica: mide tú mismo el throughput en modo batch y por stream individual en tu GPU (los números dependen del hardware, el batch y las longitudes; usa <code>tools/benchmark.py</code> de la sección 4.3).</p>
 <p><strong>Caso 2: Embeddings para retrieval (RAG pipeline).</strong></p>
 <pre><code class="language-python">from vllm import LLM
 
@@ -660,12 +663,12 @@ except torch.cuda.OutOfMemoryError as exc:
     print("Soluciones:")
     print("1. Bajá gpu_memory_utilization a 0.85")
     print("2. Reducí max_model_len")
-    print("3. Aplicá cuantización (--quantization awq)")
+    print("3. Usá un checkpoint cuantizado (por ejemplo AWQ con --quantization awq)")
     print("4. Usá tensor-parallel-size mayor")</code></pre>
 <p>Soluciones reales:</p>
 <ol>
   <li>Bajá <code>gpu_memory_utilization</code> de 0.92 a 0.85 (deja 15% libre para fragmented allocations del runtime CUDA).</li>
-  <li>Usá cuantización AWQ o GPTQ: reduce 4x la memoria del modelo a cambio de <1% de calidad.</li>
+  <li>Usá cuantización AWQ o GPTQ: reduce ~4x la memoria de los pesos a cambio de una pérdida de calidad pequeña (mídela en tu eval).</li>
   <li>Reducí <code>max_model_len</code> si tu workload real no necesita contextos largos.</li>
   <li>Tensor parallelism: con 2 GPUs, cada una tiene la mitad del modelo y la mitad del KV cache.</li>
 </ol>
@@ -706,7 +709,8 @@ warm_time = time.perf_counter() - t0
 print(f"Cold prefix time: {cold_time:.3f}s")
 print(f"Warm prefix time: {warm_time:.3f}s")
 print(f"Speedup: {cold_time / warm_time:.2f}x")
-# Esperado: warm debe ser ~1.3-2x más rápido</code></pre>
+# Esperado: con un prefix largo (cientos de tokens) el prefill warm es notablemente
+# más rápido; con un prefix corto como este la diferencia puede ser mínima.</code></pre>
 <p>Soluciones:</p>
 <ol>
   <li>Verificá que <code>enable_prefix_caching=True</code> esté activo.</li>
@@ -755,7 +759,7 @@ if __name__ == "__main__":
   <li>CUDA graphs: activá <code>enforce_eager=False</code> (default) para que use CUDA graphs y reduzca overhead de lanzamiento de kernels.</li>
 </ol>
 <h2>7. Optimizaciones de Producción</h2>
-<p><strong>Optimización 1: Speculative decoding (2-3x speedup en generación).</strong></p>
+<p><strong>Optimización 1: Speculative decoding (puede acelerar la generación).</strong></p>
 <p>La idea: usás un modelo chico barato (draft model) que propone 5-8 tokens rápido, y el modelo grande los verifica en paralelo. Si el modelo grande acepta K de los 5, ganaste K-1 tokens de tiempo.</p>
 <pre><code class="language-python"># Configuración speculative via código
 from vllm import LLM, SamplingParams
@@ -771,7 +775,7 @@ sampling = SamplingParams(temperature=0.7, max_tokens=512)
 
 outputs = llm.generate(prompts, sampling)
 print(outputs[0].outputs[0].text)</code></pre>
-<p>Trade-off real: ~30-50% speedup en workloads interactivos cortos (<200 tokens generados), pero overhead alto en generación larga. Además necesitás cargar dos modelos en GPU. El draft model debe estar en el mismo dispositivo para evitar transferencias PCIe.</p>
+<p>Trade-off real: puede dar speedup en workloads interactivos con poca concurrencia (mídelo), pero con batches grandes o generación larga el overhead puede anular la ganancia. Además necesitás cargar dos modelos en GPU. El draft model debe estar en el mismo dispositivo para evitar transferencias PCIe.</p>
 <p><strong>Optimización 2: Quantization (AWQ vs GPTQ vs bitsandbytes).</strong></p>
 <table>
 <thead>
@@ -779,8 +783,8 @@ print(outputs[0].outputs[0].text)</code></pre>
   <th>Método</th>
   <th>Bits</th>
   <th>Memoria modelo</th>
-  <th>Quality loss</th>
-  <th>Throughput gain</th>
+  <th>Quality loss (ilustrativo)</th>
+  <th>Throughput gain (ilustrativo)</th>
 </tr>
 </thead>
 <tbody>
@@ -814,7 +818,7 @@ print(outputs[0].outputs[0].text)</code></pre>
 </tr>
 </tbody>
 </table>
-<p>AWQ es mi recomendación default: Activation-aware Weight Quantization preserva los pesos más importantes según las activaciones observadas en calibración. En benchmarks MMLU, AWQ-int4 pierde ~0.5 puntos vs FP16, GPTQ pierde ~1.0, bitsandbytes pierde ~2.0.</p>
+<p>AWQ es mi recomendación default: Activation-aware Weight Quantization preserva los pesos más importantes según las activaciones observadas en calibración. En general AWQ-int4 suele perder poco frente a FP16, GPTQ algo más y bitsandbytes algo más aún, pero la diferencia depende del modelo y la tarea: compruébalo con tu eval.</p>
 <p>Para levantar AWQ:</p>
 <pre><code class="language-bash">vllm serve Modelo-AWQ \
     --quantization awq \
@@ -822,10 +826,10 @@ print(outputs[0].outputs[0].text)</code></pre>
     --max-model-len 8192</code></pre>
 <h2>8. Conclusión: Por Qué Esto te Salva el Pellejo en Producción</h2>
 <ul>
-  <li><strong>PagedAttention te da 4x más memoria efectiva</strong> en el KV cache, lo que se traduce directamente en 4x más requests concurrentes por GPU. Esa es la diferencia entre pagar 8 GPUs vs 32 GPUs en producción.</li>
+  <li><strong>PagedAttention te da más memoria efectiva</strong> en el KV cache: en el ejemplo de la sección 1.2 (longitud promedio 512 frente a máximo 2048) son 4x más requests concurrentes por GPU. El factor real depende de tu distribución de longitudes, y puede ser la diferencia entre pagar 8 GPUs o muchas más.</li>
   <li><strong>Continuous batching te quita el tax de las requests lentas</strong>: ya no esperás a que la request más larga termine para liberar el slot. Cada slot se reutiliza apenas la request termina.</li>
-  <li><strong>Prefix caching te ahorra el prefill repetido</strong>: en RAG con system prompt fijo, podés estar pagando el prefill una sola vez por hora en vez de una vez por request. Con <code>enable_prefix_caching=True</code> es prácticamente gratis.</li>
-  <li><strong>OpenAI-compatible API</strong>: migrar de OpenAI a vLLM self-hosted es cambiar la variable <code>OPENAI_API_BASE</code>. Cero código del lado del cliente.</li>
+  <li><strong>Prefix caching te ahorra el prefill repetido</strong>: en RAG con system prompt fijo, pagás el prefill del prefix una sola vez mientras siga en el cache en vez de una vez por request. Con <code>enable_prefix_caching=True</code> casi no tiene costo adicional.</li>
+  <li><strong>OpenAI-compatible API</strong>: migrar de OpenAI a vLLM self-hosted es cambiar la URL base (<code>OPENAI_BASE_URL</code>) y el nombre del modelo. Casi cero código del lado del cliente.</li>
 </ul>
 <p><strong>Mini-checklist de deployment:</strong></p>
 <ul>

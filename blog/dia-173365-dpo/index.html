@@ -125,7 +125,7 @@ nav {
 <h2>Introduccion: La Cocina del Aprendiz</h2>
 <p>Imaginate el aprendiz nuevo en una cocina ocupada de Bogota. El chef de turno lanza platos por el pasillo toda la noche. Algunos vuelven raspados, hasta el fondo, con el cliente pidiendo la cuenta para volver la proxima semana. Otros vuelven a medio comer, con una nota de queja del mesero y cero propina.</p>
 <p>Tu trabajo como aprendiz es mirar, probar y ajustar el condimento. No te dan una receta: te dan feedback. "Ese caldo quedo salado. Esa salsa no tiene punch." Despues de cien servicios, empezas a internalizar el estilo de la casa sin que nadie te lo escriba en un libro.</p>
-<p>DPO es exactamente eso, llevado a la matematica. En vez de escribir reward functions a mano (RLHF) o pedirle a un humano que label cada respuesta, le mostras al modelo pares de completions: una que los humanos prefirieron (el plato vacio) y otra que no (la cara de queja). El modelo ajusta sus pesos para que la probabilidad de la completion elegida suba respecto a la rechazada, con una penalizacion KL contra un modelo de referencia para que no se vaya a territorio de sinsentido.</p>
+<p>DPO es exactamente eso, llevado a la matematica. En vez de entrenar un reward model aparte (RLHF) o pedirle a un humano que label cada respuesta con un puntaje, le mostras al modelo pares de completions: una que los humanos prefirieron (el plato vacio) y otra que no (la cara de queja). El modelo ajusta sus pesos para que la probabilidad de la completion elegida suba respecto a la rechazada, con una penalizacion KL contra un modelo de referencia para que no se vaya a territorio de sinsentido.</p>
 <p>Por que importa en produccion? Porque RLHF es un dolor de cabeza operacional. Necesitas un reward model, PPO, cuatro modelos en memoria simultanea, y un padrenuestro para que tu coeficiente KL no colapse la politica. DPO colapsa todo ese stack en un solo loop de entrenamiento estilo supervisado. <code>trl.DPOTrainer</code> lo envuelve limpio.</p>
 <p>Pero pilas con esto: DPO tiene perillas que te pueden arruinar el run si no las entendes. Beta muy alto y el modelo no aprende nada. Beta muy bajo y se va a mode collapse, memorizando el estilo elegido sin diversidad. Las variantes de <code>loss_type</code> (<code>sigmoid</code>, <code>IPO</code>, <code>KTO</code>) resuelven problemas distintos. Y el truco del reference model es la parte que mas gente entiende mal.</p>
 <p>Voy a explicarte la matematica, la mecanica interna, y las cicatrices que me dejo correr esto en produccion.</p>
@@ -148,7 +148,7 @@ $$P(y_w \succ y_l \mid x) = \sigma(r(x, y_w) - r(x, y_l))$$
   <li>$r(x, y)$ es la funcion de recompensa latente que queremos aprender</li>
   <li>$\succ$ significa "es preferido a"</li>
 </ul>
-<p>Ahora, la idea clave. Si tenemos una politica de referencia $\pi_{\text{ref}}(y \mid x)$ y restringimos la politica aprendida $\pi_\theta$ a mantenerse cerca via divergencia KL, la recompensa optima es:</p>
+<p>Ahora, la idea clave. Si tenemos una politica de referencia $\pi_{\text{ref}}(y \mid x)$ y restringimos la politica aprendida $\pi_\theta$ a mantenerse cerca via divergencia KL, la recompensa que hace optima a $\pi_\theta$ (la politica optima bajo esa restriccion) es:</p>
 $$r(x, y) = \beta \log \frac{\pi_\theta(y \mid x)}{\pi_{\text{ref}}(y \mid x)} + \beta \log Z(x)$$
 <p>Donde:</p>
 <ul>
@@ -170,7 +170,7 @@ $$\mathcal{L}_{\text{DPO}}(\theta) = -\mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}
 </ol>
 <p>El termino $\beta$ actua como temperatura: $\beta$ chico deja a la politica desviarse lejos, $\beta$ grande la mantiene pegada a la referencia.</p>
 <h2>2. Como <code>trl.DPOTrainer</code> resuelve esto por vos</h2>
-<p>Internamente, <code>DPOTrainer</code> hace cinco cosas en un solo forward pass:</p>
+<p>Internamente, <code>DPOTrainer</code> hace seis cosas en un solo paso de entrenamiento:</p>
 <pre><code class="language-text">1. Tokenizar prompt, chosen, rejected -&gt; ids, mask
 2. Concatenar: chosen_ids = prompt_ids + chosen_response_ids
                 rejected_ids = prompt_ids + rejected_response_ids
@@ -201,7 +201,7 @@ $$\mathcal{L}_{\text{DPO}}(\theta) = -\mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}
                        │
                        ▼
               L_DPO = -log σ(Δ)</code></pre>
-<p>El forward pass de dos modelos es lo que hace a DPO hambriento de memoria. Estas sosteniendo policy y reference en memoria GPU simultaneamente. <code>trl</code> resuelve esto con <code>precompute_ref_log_probs=True</code>: corres el reference una vez sobre el dataset, guardas los log-probs a disco, y solo el policy recibe gradientes durante el entrenamiento.</p>
+<p>El forward pass de dos modelos es lo que hace a DPO hambriento de memoria. Estas sosteniendo policy y reference en memoria GPU simultaneamente. <code>trl</code> resuelve esto con <code>precompute_ref_log_probs=True</code>: corres el reference una vez sobre el dataset, guardas los log-probs y sacas el reference de la GPU, y solo el policy recibe gradientes durante el entrenamiento.</p>
 <p>Tambien esta el modo <code>ref_model=None</code> + <code>peft_config</code>: si estas usando LoRA, el reference model puede ser el modelo base con los adapters desactivados. Este es el truco estandar en produccion y es el que voy a usar en el codigo de abajo.</p>
 <h2>3. <code>trl.DPOTrainer</code>: Uso Directo y Casos de Control Fino</h2>
 <p>El minimo viable:</p>
@@ -250,7 +250,7 @@ trainer.train()</code></pre>
 <h2>4. Implementacion Production-Ready: DPO Training Pipeline</h2>
 <p>Te muestro la estructura real que uso en pipelines de produccion.</p>
 <h3>4.1 Tipos y protocolos</h3>
-<pre><code class="language-python"># types.py
+<pre><code class="language-python"># dpo_types.py  (no lo llames types.py: pisaria al modulo estandar `types`)
 from typing import TypedDict, Literal
 
 
@@ -284,7 +284,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from trl import DPOConfig, DPOTrainer
 from peft import LoraConfig
 
-from types import DPOPair, DPODatasetConfig
+from dpo_types import DPOPair, DPODatasetConfig
 
 
 def build_preference_dataset(
@@ -471,8 +471,8 @@ def verify_loss_correctness(
 <p>Verificacion: <code>kl_divergence</code> entre policy y reference deberia quedarse por debajo de 0.05 por token. Si sube, el modelo se esta desviando demasiado y tus guardrails de safety pueden romperse.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <p><strong>Problema 1: El modelo diverge (KL explosion)</strong></p>
-<p>Sintomas: <code>kl_divergence</code> en los logs de entrenamiento sube por encima de 0.5 por token. La loss se vuelve negativa. El modelo genera gibberish.</p>
-<p>Deteccion numerica: el proxy de KL por token es la diferencia de log-probs:</p>
+<p>Sintomas: <code>kl_divergence</code> en los logs de entrenamiento sube por encima de 0.5 por token. La loss cae a casi cero mientras las rewards implicitas se disparan. El modelo genera gibberish.</p>
+<p>Deteccion numerica: un proxy de KL es la diferencia de log-probs entre policy y reference (a nivel de secuencia; divide por el numero de tokens para tenerlo por token):</p>
 <pre><code class="language-python"># Reproducir el bug
 logits_diff = chosen_logps - ref_chosen_logps
 print(f"KL proxy per token: {logits_diff.item():.3f}")
@@ -480,15 +480,20 @@ print(f"KL proxy per token: {logits_diff.item():.3f}")
 <p>Soluciones (en orden de agresividad):</p>
 <ol>
   <li><strong>Subir beta</strong>: de 0.1 a 0.3 o 0.5</li>
-  <li><strong>Bajar learning rate</strong>: de 1e-5 a 5e-7 (10x menor)</li>
+  <li><strong>Bajar learning rate</strong>: de 1e-5 a 5e-7 (20x menor)</li>
   <li><strong>Apriete de gradient clipping</strong>: <code>max_grad_norm=0.5</code> (mas estricto que el default 1.0)</li>
   <li><strong>Pre-computar ref log probs</strong>: <code>precompute_ref_log_probs=True</code> para que el reference nunca vea minibatches ruidosos</li>
 </ol>
 <p><strong>Problema 2: Mode collapse (el modelo siempre elige el mismo estilo)</strong></p>
 <p>Sintomas: <code>accuracy = 1.0</code> desde el step 50. Todas las completions se ven identicas. El reward margin se satura.</p>
 <p>Deteccion: samplea 50 completions del modelo entrenado. Si >80% son casi identicas, hay mode collapse.</p>
-<pre><code class="language-python">samples = [tokenizer.decode(model.generate(tokenizer.encode(prompt))[:, 0])
-           for prompt in test_prompts[:50]]
+<pre><code class="language-python">samples = []
+for prompt in test_prompts[:50]:
+    enc = tokenizer(prompt, return_tensors="pt").to(model.device)
+    out = model.generate(**enc, max_new_tokens=64, do_sample=False)
+    # Solo la parte generada, sin el prompt
+    samples.append(tokenizer.decode(out[0][enc["input_ids"].shape[1]:],
+                                    skip_special_tokens=True))
 unique_styles = len(set(samples))
 if unique_styles &lt; 10:
     print("Mode collapse detectado")</code></pre>
@@ -496,7 +501,7 @@ if unique_styles &lt; 10:
 <ol>
   <li><strong>Bajar beta</strong> (con cuidado, parce): de 0.1 a 0.05</li>
   <li><strong>Aumentar diversidad del dataset</strong>: mas variedad de prompts en el set de entrenamiento</li>
-  <li><strong>Agregar KL penalty explicita</strong>: <code>rpo_alpha=0.3</code> para mezclar SFT loss</li>
+  <li><strong>Mezclar un termino de SFT</strong>: <code>rpo_alpha=0.3</code> agrega una loss supervisada sobre las respuestas elegidas</li>
   <li><strong>Cambiar a IPO loss</strong>: <code>loss_type="ipo"</code> es menos propenso a collapse que sigmoid</li>
 </ol>
 <p><strong>Problema 3: OOM con reference model</strong></p>
@@ -510,25 +515,25 @@ if unique_styles &lt; 10:
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>Optimizacion 1: Pre-computar log probs del reference</strong></p>
-<p>Si tu dataset es estatico y corre en menos de 2 horas, pre-computa todos los log probs del reference una sola vez y guardalos a disco. El trainer los lee del disco en cada step. Resultado: ~40% menos memoria GPU, ~25% menos tiempo por step.</p>
+<p>Si tu dataset es estatico, pre-computa todos los log probs del reference una sola vez y guardalos. El trainer los reutiliza en cada step en lugar de correr el reference. Resultado: menos memoria GPU (el reference sale de la GPU) y menos computo por step; mide cuanto en tu caso.</p>
 <pre><code class="language-python">config = DPOConfig(
     precompute_ref_log_probs=True,
     # ...
 )</code></pre>
-<p>Trade-off: si cambias el reference model a mitad del entrenamiento (no deberias, pero pasa), tenes que recomputar todo desde cero. Para datasets >1M pares, el almacenamiento en disco puede llegar a 5-10 GB en formato parquet.</p>
+<p>Trade-off: si cambias el reference model a mitad del entrenamiento (no deberias, pero pasa), tenes que recomputar todo desde cero. Para datasets muy grandes, guardar esos log-probs tambien ocupa espacio: tenlo en cuenta.</p>
 <p><strong>Optimizacion 2: Mixed precision con flash attention al toque</strong></p>
 <pre><code class="language-python">model = AutoModelForCausalLM.from_pretrained(
     name,
     torch_dtype=torch.bfloat16,
     attn_implementation="flash_attention_2",
 )</code></pre>
-<p>Reduccion de memoria ~30%, speedup ~2x en H100/A100. Trade-off: requiere GPUs Ampere o mas nuevas (A100, H100, RTX 3090+). No funciona en T4 ni en V100.</p>
+<p>Reduce memoria y suele acelerar en H100/A100 (mide cuanto en tu caso). Trade-off: requiere GPUs Ampere o mas nuevas (A100, H100, RTX 3090+). No funciona en T4 ni en V100.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong>Setup minimo</strong>: <code>trl.DPOTrainer</code> + LoRA en el policy, reference = base model con adapters off. Listo al toque.</li>
   <li><strong>Hiperparametros criticos</strong>: <code>beta=0.1</code> (default razonable), LR = $5 \times 10^{-7}$ para full FT, $1 \times 10^{-5}$ para LoRA.</li>
   <li><strong>Monitoreo obligatorio</strong>: <code>reward_margin</code>, <code>kl_divergence</code>, <code>accuracy</code> en cada step. Si el accuracy pasa de 0.95 antes del step 500, parate y baja el LR.</li>
-  <li><strong>Loss types</strong>: <code>sigmoid</code> por default, <code>ipo</code> si tenes mode collapse, <code>kto</code> si solo tenes etiquetas de thumbs-up/down (sin pares).</li>
+  <li><strong>Loss types</strong>: <code>sigmoid</code> por default, <code>ipo</code> si tenes mode collapse, usa <code>KTOTrainer</code> (en lugar de <code>DPOTrainer</code>) si solo tenes etiquetas de thumbs-up/down (sin pares).</li>
   <li><strong>Verificacion humana</strong>: 50-100 generaciones manuales sobre held-out prompts antes de deploy. Si pasa, deploy. Si no, mas datos o mejor curation del dataset.</li>
 </ul>
 <p>DPO es la diferencia entre tener un alignment rigido que se rompe con un cambio de prompt y tener un sistema que aprende preferencias reales sin tener que mantener un reward model en produccion. No te salva de todo, pero te ahorra el 80% del dolor del RLHF.</p>

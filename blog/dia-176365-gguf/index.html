@@ -125,7 +125,7 @@ nav {
 <h2>Introduccion: El bus biblioteca que no se desarmaba en cada viaje</h2>
 <p>En marzo de 2023 un modelo quantizado que funcionaba con <code>llama.cpp</code> no funcionaba con la versión de junio. Rompimos pipelines dos veces en producción por cambiar de tag. GGML mutaba con cada release: los offsets cambiaban, los tipos de quantización se renombraban, y la "compatibilidad hacia atrás" era un chiste que nos cobraron horas de debugging a las 3am.</p>
 <p>GGUF llegó en agosto de 2023 y resolvió la mayoría de esos problemas con algo aburrido y poderoso a la vez: un formato de archivo versionado, con magic number, header tipado, y un esquema de cuantización explícito. Si hoy bajás un <code>Llama-3.1-8B-Instruct.Q4_K_M.gguf</code> desde HuggingFace, corre en cualquier <code>llama-cpp-python</code> de los últimos 18 meses sin tocar nada.</p>
-<p>Esto te muerde porque si trabajás con inferencia en producción —ya sea on-prem por privacidad, edge por latencia, o省钱 en GPU cloud por costo— GGUF es el pan de cada día. Q4_K_M de Llama-3-70B son 40 GB; el original F16 son 140 GB. Tres punto cinco veces menos VRAM, tres punto cinco veces menos factura, y la diferencia de calidad en la mayoría de tareas prácticas está por debajo del 1% en benchmarks estándar. Si no entendés el formato, estás eligiendo cuantizaciones a ciegas.</p>
+<p>Esto te muerde porque si trabajás con inferencia en producción —ya sea on-prem por privacidad, edge por latencia, o ahorrar en GPU cloud por costo— GGUF es el pan de cada día. Q4_K_M de Llama-3-70B son 40 GB; el original F16 son 140 GB. Tres punto cinco veces menos VRAM, tres punto cinco veces menos factura, y la diferencia de calidad en muchas tareas prácticas es pequeña (mídela en tu tarea, no te fíes de un número genérico). Si no entendés el formato, estás eligiendo cuantizaciones a ciegas.</p>
 <h2>1. ¿Qué es GGUF? (Y por qué debería importarte)</h2>
 <h3>1.1 La analogía cotidiana</h3>
 <p>Pensá en el bus biblioteca que llega a los pueblos apartados en Colombia. Llega un bus cargado de cajas, cada caja con un número y un rótulo: "Matemáticas grado 5", "Cuentos infantiles", "Diccionarios". Arriba del bus va un catálogo general: qué cajas hay, en qué orden, qué tipo de contenido. Cuando el bibliotecario del pueblo necesita un libro específico, no abre caja por caja — consulta el catálogo, ubica la caja por número, y saca lo que necesita.</p>
@@ -155,13 +155,13 @@ $$\text{GGUF} = \langle \text{magic}, v, |T|, |\text{KV}|, \{\text{KV}_i\}_{i=1}
 $$x_i = d \cdot (q_i - 8), \quad i \in \{0, 1, \dots, 31\}$$
 <p>La resta de 8 centra los nibbles en cero: el rango efectivo es $[-8d, 7d]$, asimétrico porque cuantización unsigned con desplazamiento ahorra un bit de signo. Cada bloque cuesta 18 bytes por 32 valores $= 4.5$ bits por peso.</p>
 <p>El error cuadrático medio esperado de cuantización uniforme con paso $\Delta = d$ en el dominio $[0, 15]$ es:</p>
-$$\text{MSE}_{\text{Q4\_0}} = \frac{1}{16} \sum_{k=0}^{15} \left(k - \int_{k}^{k+1} u \, du \cdot \frac{1}{d}\right)^2 \cdot d^2 \approx \frac{d^2}{12}$$
-<p>(La aproximación es exacta para cuantización de punto medio continua; la discreta introduce $\pm d/2$ de error por valor.) En la práctica eso significa que si la escala $d$ está bien calibrada por bloque, el MSE se mantiene bajo y la salida del modelo no se degrada catastróficamente.</p>
+$$\text{MSE}_{\text{Q4\_0}} \approx \frac{d^2}{12}$$
+<p>(Con redondeo al nivel más cercano, el error de cada valor es aproximadamente uniforme en $[-d/2, d/2]$, y esa distribución tiene varianza $d^2/12$; en los extremos recortados el error es mayor.) En la práctica eso significa que si la escala $d$ está bien calibrada por bloque, el MSE se mantiene bajo y la salida del modelo no se degrada catastróficamente.</p>
 <p><strong>Q8_0</strong> es la versión de alta fidelidad: 32 valores int8 con una escala FP16. Reconstrucción $x_i = d \cdot q_i$ con $q_i \in [-127, 127]$, costo de 34 bytes por 32 valores $= 8.5$ bits por peso.</p>
 <p>Los ratios de compresión contra F32 (32 bits/valor):</p>
 $$\text{F32} \xrightarrow{} \text{Q4\_0}: \quad \frac{32}{4.5} \approx 7.11\times$$
 $$\text{F32} \xrightarrow{} \text{Q8\_0}: \quad \frac{32}{8.5} \approx 3.76\times$$
-<p>Las variantes <code>_K</code> (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K) usan <strong>super-bloques de 256 valores</strong> con escalas por sub-bloque y cuantización tipo K-means. Son más complejas pero ofrecen un punto dulce calidad/tamaño; Q4_K_M y Q5_K_M son los defaults recomendados por la comunidad.</p>
+<p>Las variantes <code>_K</code> (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K) usan <strong>super-bloques de 256 valores</strong> con escalas (y mínimos) cuantizados por sub-bloque; la "K" no viene de K-means. Son más complejas pero ofrecen un punto dulce calidad/tamaño; Q4_K_M y Q5_K_M son los defaults recomendados por la comunidad.</p>
 <h2>2. Cómo llama-cpp-python resuelve esto por vos</h2>
 <p><code>llama-cpp-python</code> es un wrapper de Python sobre <code>llama.cpp</code>, escrito con <code>pybind11</code>. El flujo interno es así:</p>
 <pre><code class="language-text">[archivo .gguf]
@@ -179,9 +179,9 @@ $$\text{F32} \xrightarrow{} \text{Q8\_0}: \quad \frac{32}{8.5} \approx 3.76\time
   - cada tensor queda como puntero al slice del mmap
   - cero copia, cero RAM upfront
      │
-     ▼  Dequantization kernels (CUDA/Metal/CPU)
-  - al primer uso, el kernel materializa la matriz W en FP16
-  - las llamadas siguientes leen el buffer ya dequantizado
+     ▼  Kernels de matmul (CUDA/Metal/CPU)
+  - leen los bloques cuantizados y dequantizan al vuelo
+    dentro de la multiplicación (no se guarda W completa en FP16)
      │
      ▼  llama_context
   - KV cache preasignado según n_ctx
@@ -259,15 +259,22 @@ class TensorReader(Protocol):
     def read_block(self, dtype: GGMLQuantizationType, offset: int, size: int) -&gt; bytes: ...
 
 
-QUANTIZATION_BYTES_PER_ELEMENT: dict[GGMLQuantizationType, float] = {
-    GGMLQuantizationType.F32:  4.00,
-    GGMLQuantizationType.F16:  2.00,
-    GGMLQuantizationType.Q4_0: 4.50,
-    GGMLQuantizationType.Q8_0: 8.50,
-    GGMLQuantizationType.Q4_K: 4.85,
-    GGMLQuantizationType.Q5_K: 5.69,
-    GGMLQuantizationType.Q6_K: 6.56,
-    GGMLQuantizationType.Q8_K: 8.50,
+# Bits por peso de cada tipo (bloque completo, incluyendo escalas):
+# p. ej. Q4_0 = 18 bytes * 8 / 32 pesos = 4.5 bits por peso
+QUANTIZATION_BITS_PER_ELEMENT: dict[GGMLQuantizationType, float] = {
+    GGMLQuantizationType.F32:  32.0,
+    GGMLQuantizationType.F16:  16.0,
+    GGMLQuantizationType.Q4_0: 4.5,
+    GGMLQuantizationType.Q4_1: 5.0,
+    GGMLQuantizationType.Q5_0: 5.5,
+    GGMLQuantizationType.Q5_1: 6.0,
+    GGMLQuantizationType.Q8_0: 8.5,
+    GGMLQuantizationType.Q2_K: 2.625,
+    GGMLQuantizationType.Q3_K: 3.4375,
+    GGMLQuantizationType.Q4_K: 4.5,
+    GGMLQuantizationType.Q5_K: 5.5,
+    GGMLQuantizationType.Q6_K: 6.5625,
+    GGMLQuantizationType.Q8_K: 9.125,  # formato interno de activaciones
 }</code></pre>
 <h3>4.2 El motor principal: lectura de header GGUF</h3>
 <pre><code class="language-python">import struct
@@ -294,6 +301,8 @@ def _skip_value(f, value_type: int) -&gt; None:
         f.read(2)
     elif value_type in (4, 5, 6):           # uint32 / int32 / float32
         f.read(4)
+    elif value_type in (10, 11, 12):        # uint64 / int64 / float64
+        f.read(8)
     else:
         raise NotImplementedError(f"GGUF value type {value_type} no soportado")
 
@@ -348,11 +357,11 @@ import numpy as np
 
 
 def estimate_uncompressed_size_gb(infos: list[TensorInfo]) -&gt; float:
-    """Estima el tamaño en RAM/VRAM que ocuparía el modelo dequantizado."""
+    """Estima el tamaño en RAM/VRAM de los pesos tal como están cuantizados (en GiB)."""
     total_bits = 0
     for t in infos:
         n_elements = math.prod(t.shape)
-        bits_per = QUANTIZATION_BYTES_PER_ELEMENT[t.dtype] * 8.0
+        bits_per = QUANTIZATION_BITS_PER_ELEMENT[t.dtype]
         total_bits += n_elements * bits_per
     return total_bits / 8.0 / (1024 ** 3)
 
@@ -364,14 +373,16 @@ def dequantize_q4_0_block(block: bytes) -&gt; np.ndarray:
     d = np.frombuffer(block[:2], dtype=np.float16)[0].astype(np.float32)
     qs = np.frombuffer(block[2:18], dtype=np.uint8)
     nibbles = np.empty(32, dtype=np.uint8)
-    nibbles[0::2] = qs &amp; 0x0F
-    nibbles[1::2] = (qs &gt;&gt; 4) &amp; 0x0F
+    nibbles[:16] = qs &amp; 0x0F           # nibble bajo -&gt; pesos 0..15
+    nibbles[16:] = (qs &gt;&gt; 4) &amp; 0x0F    # nibble alto -&gt; pesos 16..31
     return d * (nibbles.astype(np.float32) - 8.0)
-    # Verificación: con d=1.0 y qs=[8,...,15] obtenemos x=[0, 7]
-    # Verificación: MSE esperado ≈ d² / 12 cuando los pesos son uniformes en [-d, d]</code></pre>
+    # Verificación: con d=1.0 y todos los nibbles en 8 obtenemos x = 0 en los 32 pesos
+    # Verificación: MSE esperado ≈ d² / 12 cuando el error de redondeo es uniforme</code></pre>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <h3>Caso 1: Servidor de inferencia con FastAPI</h3>
-<pre><code class="language-python">from fastapi import FastAPI, HTTPException
+<pre><code class="language-python">import time
+
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 from llama_cpp import Llama
 
@@ -403,15 +414,17 @@ class GenerateResponse(BaseModel):
 
 @app.post("/v1/generate", response_model=GenerateResponse)
 def generate(req: GenerateRequest) -&gt; GenerateResponse:
+    t0 = time.perf_counter()
     out = LLM(
         prompt=req.prompt,
         max_tokens=req.max_tokens,
         temperature=req.temperature,
         top_p=req.top_p,
     )
+    elapsed_s = time.perf_counter() - t0   # usage no trae tiempos: se miden afuera
     choice = out["choices"][0]
     usage  = out["usage"]
-    tps = usage["completion_tokens"] / max(usage["total_time"] / 1e9, 1e-6)
+    tps = usage["completion_tokens"] / max(elapsed_s, 1e-6)
     return GenerateResponse(
         text=choice["text"],
         tokens_generated=usage["completion_tokens"],
@@ -441,11 +454,11 @@ def cosine(a: np.ndarray, b: np.ndarray) -&gt; float:
 
 q = embed_query("¿Qué es GGUF?")
 d = embed_query("GGUF es el formato de archivo que usa llama.cpp para modelos cuantizados")
-print(f"cosine(q, d) = {cosine(q, d):.4f}")  # esperado ~0.85 para queries semánticamente cercanas
-print(f"|q| = {np.linalg.norm(q):.4f}")        # embeddings normalizados → |q| ≈ 1.0</code></pre>
+print(f"cosine(q, d) = {cosine(q, d):.4f}")  # alto para queries semánticamente cercanas (compara con pares no relacionados)
+print(f"|q| = {np.linalg.norm(q):.4f}")        # la norma depende del modelo y el pooling: no asumas |q| = 1</code></pre>
 <h3>Caso 3: JSON mode forzado con grammar</h3>
 <pre><code class="language-python">import json
-from llama_cpp import Llama
+from llama_cpp import Llama, LlamaGrammar
 
 llm = Llama(model_path="/models/llama-3.1-8b.Q4_K_M.gguf", n_ctx=4096)
 
@@ -462,13 +475,14 @@ array  ::= "[" value ("," value)* "]"
 out = llm(
     prompt='Devuelve un JSON con "nombre" (string) y "edad" (int):\nJuan tiene 30 años',
     max_tokens=128,
-    grammar=json_grammar,
+    grammar=LlamaGrammar.from_string(json_grammar),
 )
 
 parsed = json.loads(out["choices"][0]["text"])
-assert parsed == {"nombre": "Juan", "edad": 30}, f"output inesperado: {parsed}"
-# Verificación: la grammar garantiza que el primer token es '{' y el último es '}'
-# json.loads nunca debería lanzar excepción; si la lanza, hay drift de grammar vs vocab.</code></pre>
+assert isinstance(parsed, dict), f"output inesperado: {parsed}"
+# Esperado (la grammar fija la forma, no los valores): {"nombre": "Juan", "edad": 30}
+# Verificación: la grammar garantiza un objeto JSON bien formado, así que json.loads
+# no debería lanzar excepción, salvo que max_tokens corte la salida a la mitad.</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>Problema 1: OOM al cargar el modelo</h3>
 <p><strong>Síntoma</strong>: <code>RuntimeError: failed to allocate memory</code> o el proceso muere con <code>SIGKILL</code> (OOM killer de Linux).</p>
@@ -493,13 +507,21 @@ def will_it_fit(model_path: Path, overhead_gb: float = 1.5) -&gt; bool:
 <h3>Problema 2: tokens_per_second < 5 con GPU al 100%</h3>
 <p><strong>Síntoma</strong>: GPU al 100% de uso pero la inferencia es lenta. Casi siempre es KV cache sobredimensionada o prompt processing dominando.</p>
 <p><strong>Detección</strong>:</p>
-<pre><code class="language-python"># Pedí estadísticas de timing
-out = llm(prompt="x" * 2000, max_tokens=64)
-timings = out["timings"]
-print(f"prompt eval:    {timings['prompt_ms']:.0f} ms ({timings['prompt_n']} tokens)")
-print(f"token gen:      {timings['predicted_ms']:.0f} ms ({timings['predicted_n']} tokens)")
-# Si prompt_ms &gt;&gt; predicted_ms / predicted_n, el cuello es prompt processing
-# Si predicted_ms / predicted_n &gt; 50ms con GPU, sospechá KV cache</code></pre>
+<pre><code class="language-python"># Mide tú mismo el tiempo hasta el primer token y el tiempo por token
+import time
+
+t0 = time.perf_counter()
+n, t_first = 0, None
+for _chunk in llm(prompt="x" * 2000, max_tokens=64, stream=True):
+    if t_first is None:
+        t_first = time.perf_counter() - t0
+    n += 1
+total = time.perf_counter() - t0
+ms_per_token = (total - t_first) / max(n - 1, 1) * 1000
+print(f"prompt eval + primer token: {t_first * 1000:.0f} ms")
+print(f"generación:                 {ms_per_token:.1f} ms/token ({n} tokens)")
+# Si t_first &gt;&gt; ms/token, el cuello es prompt processing
+# Si ms/token &gt; 50 con GPU, sospechá offload parcial a CPU o KV cache sobredimensionada</code></pre>
 <p><strong>Soluciones</strong>:</p>
 <ul>
   <li>Bajá <code>n_ctx</code> al mínimo real (cada token de contexto cuesta memoria KV).</li>
@@ -514,13 +536,13 @@ print(f"token gen:      {timings['predicted_ms']:.0f} ms ({timings['predicted_n'
 # Sospechá: chat template mal aplicado, prompt mal formateado, o repeat_penalty muy bajo</code></pre>
 <p><strong>Soluciones</strong>:</p>
 <ol>
-  <li>Subí <code>repeat_penalty</code> de 1.1 (default) a 1.15-1.2.</li>
+  <li>Subí <code>repeat_penalty</code> (por ejemplo de 1.1 a 1.15-1.2).</li>
   <li>Agregá <code>frequency_penalty=0.1</code> y <code>presence_penalty=0.1</code>.</li>
-  <li>Verificá que aplicás el chat template correcto (<code>llm.apply_chat_template(...)</code>).</li>
-  <li>Bajá <code>top_k</code> a 40 si está en 0 (greedy degenerado).</li>
+  <li>Verificá que aplicás el chat template correcto (usá <code>llm.create_chat_completion(messages=...)</code>, que aplica el template del GGUF).</li>
+  <li>Poné <code>top_k=40</code> si está en 0 (0 desactiva el recorte de la cola de la distribución).</li>
 </ol>
 <h3>Problema 4: Primer token lentísimo (cold start)</h3>
-<p><strong>Síntoma</strong>: el primer request tarda 5-10s, los siguientes 50ms. Es page fault del mmap trayendo páginas.</p>
+<p><strong>Síntoma</strong>: el primer request tarda varios segundos y los siguientes bastante menos. Es page fault del mmap trayendo páginas.</p>
 <p><strong>Solución</strong>: warmup explícito al arrancar el servidor.</p>
 <pre><code class="language-python">def warmup(llm: Llama, n_tokens: int = 8) -&gt; None:
     """Fuerza la materialización de tensores críticos y el graph compilation."""
@@ -530,7 +552,7 @@ print(f"token gen:      {timings['predicted_ms']:.0f} ms ({timings['predicted_n'
 <pre><code class="language-python">llm = Llama(
     model_path="/models/llama-3.1-70b.Q4_K_M.gguf",  # ~40 GB
     n_ctx=4096,
-    n_gpu_layers=40,    # 70B Q4: ~30 GB GPU + ~10 GB RAM
+    n_gpu_layers=40,    # 70B tiene 80 capas: ~20 GB en GPU + ~20 GB en RAM
     use_mmap=True,       # mapea archivo, ahorra RAM upfront
     use_mlock=False,    # permite paginación bajo presión de memoria
     n_threads=8,        # cores para layers que quedan en CPU
@@ -541,7 +563,7 @@ print(f"token gen:      {timings['predicted_ms']:.0f} ms ({timings['predicted_n'
   <li><code>use_mmap=True</code> → ahorra RAM en Linux (no en Windows con la misma magnitud), primer acceso a cada tensor paga page fault.</li>
   <li><code>use_mlock=True</code> → bloquea en RAM, latencia consistente, mata el proceso con OOM si falta RAM.</li>
 </ul>
-<h3>Optimización 2: Continuous batching con thread pool</h3>
+<h3>Optimización 2: Concurrencia con thread pool (sin batching real)</h3>
 <pre><code class="language-python">from concurrent.futures import ThreadPoolExecutor
 
 def infer(prompt: str) -&gt; str:
@@ -550,11 +572,11 @@ def infer(prompt: str) -&gt; str:
 with ThreadPoolExecutor(max_workers=4) as ex:
     results = list(ex.map(infer, ["pregunta 1", "pregunta 2", "pregunta 3", "pregunta 4"]))</code></pre>
 <p><strong>Trade-off</strong>: <code>llama-cpp-python</code> no hace batching real de inferences; cada llamada toma el lock del context. El threading ayuda cuando la inferencia es CPU-bound (prompt processing en CPU); cuando es GPU-bound, serializá con una cola.</p>
-<p>Para batching real de alto throughput, mirá <code>vllm</code> o <code>TGI</code>. Pero para 5-20 RPS, esta solución con <code>llama-cpp-python</code> te lleva lejos sin agregar dependencias.</p>
+<p>Para batching real de alto throughput, mirá <code>vllm</code> o <code>TGI</code>. Pero para tráfico bajo (unas pocas requests concurrentes), esta solución con <code>llama-cpp-python</code> te lleva lejos sin agregar dependencias.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong>Compatibilidad</strong>: GGUF v3 es estable desde agosto 2023. Cualquier modelo que bajes hoy corre en cualquier <code>llama.cpp</code> de los últimos 18 meses. Cero migraciones forzadas.</li>
-  <li><strong>Costo</strong>: Q4_K_M de Llama-3-70B son ~40 GB; el original F16 son ~140 GB. Tu factura de GPU cloud baja ~3.5× y la diferencia de calidad en la mayoría de tareas prácticas está por debajo del 1% en benchmarks como MMLU.</li>
+  <li><strong>Costo</strong>: Q4_K_M de Llama-3-70B son ~40 GB; el original F16 son ~140 GB. Tu factura de GPU cloud baja ~3.5× y la diferencia de calidad en muchas tareas prácticas es pequeña (mídela con tu eval).</li>
   <li><strong>Edge</strong>: modelos de 1-7B en Q4 caben en laptops (incluso Macs M1/M2 unificados), Raspberry Pi 5 con 8 GB, y celulares Android vía <code>llama.cpp</code> nativo. La inferencia on-device ya no requiere hardware exótico.</li>
   <li><strong>Transparencia</strong>: el formato es abierto y bien documentado. Podés inspeccionar cada tensor, verificar el magic number, y auditar que el cuantizador no metió la pata. Esa auditabilidad es valiosa en sectores regulados.</li>
   <li><strong>Control</strong>: grammar sampling, logits processors, infill, embeddings — todo accesible desde Python sin reescribir nada en C++. Para tool calling estructurado, la combinación GGUF + grammar es imbatible en simplicidad.</li>

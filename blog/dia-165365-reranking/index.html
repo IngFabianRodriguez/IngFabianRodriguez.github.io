@@ -124,7 +124,7 @@ nav {
   <article class="article-body">
 <h2>Introduccion: cuando tu busqueda encuentra, pero no encuentra lo que importa</h2>
 <p>Si alguna vez metiste un sistema RAG en produccion y el usuario se quejo de que "no encuentra lo que necesito aunque esta ahi", ya sabes de que hablo. Tu pipeline vectorial con embeddings bi-encoder esta devolviendo resultados que <em>coinciden</em> semantica, pero que no <em>responden</em>. El clasico: el usuario pregunta por la politica de devoluciones de un ecommerce y tu sistema le devuelve primero la pagina del carrito, despues el footer con terminos legales, y la respuesta real esta en el quinto lugar.</p>
-<p>Eso pasa porque los retrievers bi-encoder — ya sean BM25, FAISS sobre embeddings densos o un hibrido — tienen una limitacion estructural: comprimen query y documento a vectores independientes antes de compararlos. No hay interaccion fina entre los terminos. El reranking entra ahi como una segunda etapa donde un modelo mas caro mira (query, documento) como un par conjunto y emite una puntuacion de relevancia real.</p>
+<p>Eso pasa porque los retrievers de primera etapa — ya sean BM25, un bi-encoder con FAISS sobre embeddings densos o un hibrido — tienen una limitacion estructural: puntuan query y documento por separado (como terminos o como vectores independientes) antes de compararlos. No hay interaccion fina entre los terminos. El reranking entra ahi como una segunda etapa donde un modelo mas caro mira (query, documento) como un par conjunto y emite una puntuacion de relevancia real.</p>
 <p>No es magia, es arquitectura. Y si no lo metes, te vas a quedar embalado peleando con thresholds de cosine similarity que no resuelven el problema de fondo. Hagale pues, vamos a desmontarlo.</p>
 <h2>1. Que es Reranking? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
@@ -151,17 +151,17 @@ $$s_{cross}(q, d) = \mathbf{w}^\top \mathbf{h}_{[CLS]} + b$$
   <li>$\mathbf{h}_{[CLS]} \in \mathbb{R}^h$ es el estado oculto del token especial $[CLS]$ que BERT usa como agregador</li>
   <li>$\mathbf{w} \in \mathbb{R}^h$ es una cabeza lineal aprendida sobre el encoder</li>
   <li>$b \in \mathbb{R}$ es el sesgo escalar</li>
-  <li>$s_{cross}$ es un logit crudo que Cohere normaliza con sigmoide para devolverlo como probabilidad</li>
+  <li>$s_{cross}$ es un logit crudo; los servicios como Cohere lo normalizan (por ejemplo con una sigmoide) para devolver un score entre 0 y 1</li>
 </ul>
 <p>La diferencia clave: la <em>atencion cruzada</em> entre los tokens de $q$ y los tokens de $d$ fluye desde la capa 0. El modelo puede aprender que "devoluciones" en la query se alinea con "reembolsos" en el documento, que "Colombia" activa patrones sensibles a la jurisdiccion, etc. Eso no es posible con un bi-encoder porque los contextos nunca se mezclan.</p>
-<p>El costo: un cross-encoder hace $N$ pases forward (uno por par query-doc) o $N$ pases si usas inferencia conjunta con attention masking. Cohere lo hace en su infra optimizada con TPU/GPU; FlashRank lo hace localmente con ONNX Runtime sobre CPU o CUDA. Ninguno de los dos escala a millones de documentos — por eso reranking siempre va en la segunda etapa, sobre un top-K pequeno (tipicamente 20 a 100).</p>
+<p>El costo: un cross-encoder hace $N$ pases forward (uno por par query-doc), que puedes agrupar en batches pero no precomputar. Cohere lo hace en su infra optimizada con TPU/GPU; FlashRank lo hace localmente con ONNX Runtime sobre CPU o CUDA. Ninguno de los dos escala a millones de documentos — por eso reranking siempre va en la segunda etapa, sobre un top-K pequeno (tipicamente 20 a 100).</p>
 <h2>2. Como Cohere y FlashRank resuelven esto por vos</h2>
 <p><strong>Cohere</strong> expone <code>client.v2.rerank()</code> como un endpoint REST. Por debajo corre un cross-encoder propietario entrenado con datos de relevancia humana y sintentica. Acepta hasta ~1000 documentos por llamada (mas alla recomienda batching manual) y devuelve scores normalizados entre 0 y 1. Lo que te llega por red:</p>
 <pre><code class="language-text">HTTP POST /v2/rerank
 Body: { query, documents: [...], model: "rerank-v3.5", top_n: N }
 Response: { results: [{index, relevance_score, document}, ...] }</code></pre>
-<p>El modelo es opaco (no es open weights), corre en sus servidores, y pagas por documento procesado. La ventaja: accuracy de estado del arte en benchmarks como BEIR, multilingual por defecto, latencia mediana (~150 a 400 ms para 50 docs).</p>
-<p><strong>FlashRank</strong> empaqueta cross-encoders abiertos de la familia MiniLM y T5 en formato ONNX y los corre localmente. No hay red, no hay factura por documento, pero la accuracy cae entre 5 y 15 puntos NDCG@10 vs Cohere segun el modelo que elijas. Los modelos disponibles van desde <code>ms-marco-TinyBERT-L-2-v2</code> (4 MB, ~1000 docs/seg en CPU moderna) hasta <code>rank-T5-flan</code> (110 MB, mejor zero-shot) o <code>rank_zephyr_7b_v1_full</code> (4 GB, listwise LLM-based).</p>
+<p>El modelo es opaco (no es open weights), corre en sus servidores, y pagas por documento procesado. La ventaja: accuracy de estado del arte en benchmarks como BEIR, multilingual por defecto, latencia del orden de cientos de ms para 50 docs (orden de magnitud esperado, mídela en tu región).</p>
+<p><strong>FlashRank</strong> empaqueta cross-encoders abiertos de la familia MiniLM y T5 en formato ONNX y los corre localmente. No hay red, no hay factura por documento, pero la accuracy suele ser menor que la de Cohere (la brecha en NDCG@10 depende del modelo y del dominio: medila con tu golden set). Los modelos disponibles van desde <code>ms-marco-TinyBERT-L-2-v2</code> (4 MB, del orden de cientos a miles de docs/seg segun la CPU) hasta <code>rank-T5-flan</code> (110 MB, mejor zero-shot) o <code>rank_zephyr_7b_v1_full</code> (4 GB, listwise LLM-based).</p>
 <pre><code class="language-text">┌─────────────────┐     top-K       ┌──────────────────┐
 │   Retriever     │ ───────────────▶│   Reranker       │
 │ (BM25/FAISS/    │   candidatos    │ (Cohere/         │
@@ -178,26 +178,29 @@ import cohere
 
 co = cohere.ClientV2(api_key=os.environ["COHERE_API_KEY"])
 
+documents = [
+    "Carrito de compras y metodos de pago disponibles.",
+    "Terminos y condiciones generales del servicio.",
+    "Nuestra politica de reembolsos cumple con la ley 1480 de 2011.",
+    "Envios a todo el pais en 24 a 48 horas habiles.",
+    "Procedimiento para solicitar devolucion: paso 1, contactanos...",
+]
+
 response = co.rerank(
     query="politica de devoluciones en Colombia",
-    documents=[
-        "Carrito de compras y metodos de pago disponibles.",
-        "Terminos y condiciones generales del servicio.",
-        "Nuestra politica de reembolsos cumple con la ley 1480 de 2011.",
-        "Envios a todo el pais en 24 a 48 horas habiles.",
-        "Procedimiento para solicitar devolucion: paso 1, contactanos...",
-    ],
+    documents=documents,
     model="rerank-v3.5",
     top_n=3,
 )
 
+# En v2 cada resultado trae solo index y relevance_score (no el texto)
 for r in response.results:
-    print(f"{r.relevance_score:.4f}  {r.document.text[:70]}")
-# Salida esperada: 0.97..., 0.91..., 0.43...</code></pre>
+    print(f"{r.relevance_score:.4f}  {documents[r.index][:70]}")
+# Salida esperada (ilustrativa): los dos documentos de devoluciones/reembolsos arriba, con scores altos</code></pre>
 <p>Dos controles finos que valen oro en produccion:</p>
 <ul>
-  <li><code>max_tokens_per_doc</code>: trunca cada documento a N tokens. Si tus chunks vienen de PDFs largos, no mandes 4000 tokens — Cohere los trunca igual pero te cobran por lo enviado. Ponelo en 512 si tu generador final solo usa esa ventana.</li>
-  <li><code>priority</code>: entero que va de -1 a 1. Bajo carga, Cohere dropea primero las requests con <code>priority=1</code> y procesa las <code>priority=-1</code> con prelacion. Sirve para distinguir trafico de usuario final (priority=-1) de jobs batch de reindexacion (priority=1).</li>
+  <li><code>max_tokens_per_doc</code>: trunca cada documento a N tokens (por defecto 4096). Si tus chunks vienen de PDFs largos, no mandes 4000 tokens: pagas por lo enviado. Ponelo en 512 si tu generador final solo usa esa ventana.</li>
+  <li><code>priority</code>: entero opcional, por defecto <code>0</code>; un numero menor significa mayor prioridad. Bajo carga, Cohere procesa primero (y dropea al final) las requests de menor numero. Sirve para distinguir trafico de usuario final (<code>priority=0</code>) de jobs batch de reindexacion (un numero mayor, por ejemplo <code>priority=10</code>).</li>
 </ul>
 <h2>4. Implementacion Production-Ready: RerankerRouter</h2>
 <p>Monta un unico punto de entrada que decide entre Cohere (cuando hay API key y se necesita accuracy) y FlashRank (cuando corres on-prem o el presupuesto es ajustado).</p>
@@ -303,7 +306,7 @@ class CohereReranker:
                 last_err = e
                 time.sleep(0.3 * (attempt + 1))
 
-        raise RuntimeError(f"Cohere rerank fallo tras {self._max_retries} intentos: {last_err}")
+        raise RuntimeError(f"Cohere rerank fallo tras {self._max_retries + 1} intentos: {last_err}")
 
 
 class FlashRankReranker:
@@ -432,9 +435,9 @@ for r in results:
     ],
     top_n=3,
 )
-# Esperado: p4 primero (todos los atributos coinciden),
-# p2 segundo (rojo + dama, pero no es zapatilla),
-# p1 tercero (unisex, talla, pero no rojo).</code></pre>
+# Esperado: p2 primero (rojo + dama + la talla 38 cae en 35 a 40),
+# p4 segundo (rojo + mujer, pero sin talla indicada),
+# p1 tercero (unisex y talla 38 incluida, pero no es rojo).</code></pre>
 <h3>Caso 3: Validacion de cobertura de topicos</h3>
 <pre><code class="language-python"># Para evitar que el LLM genere respuestas monotematicas,
 # penaliza candidatos que repiten el mismo chunk que ya esta en top-K.
@@ -478,7 +481,7 @@ elapsed_ms = (time.perf_counter() - t0) * 1000
 print(f"latency_ms={elapsed_ms:.1f}  n_candidates={len(candidates)}")</code></pre>
 <p>Soluciones:</p>
 <ol>
-  <li>Batching: si haces reranking en multiples queries simultaneas, manda todas en una sola llamada a Cohere (su API no lo soporta nativamente, pero puedes paralelizar con <code>asyncio</code> + semaphore).</li>
+  <li>Batching: si haces reranking en multiples queries simultaneas, ojo: la API rerankea una sola query por llamada, asi que no puedes mezclar queries en un request; paraleliza las llamadas con <code>asyncio</code> + semaphore.</li>
   <li>Cache local: si tu top-K viene del mismo documento indexado, hashea <code>(query_normalized, doc_id)</code> y guarda el score por 24 h. Coherencia la pierdes, latencia la ganas.</li>
   <li>Fallback graceful: si Cohere tarda mas de 1.5x tu P50, devuelve el orden del retriever. El usuario prefiere una respuesta "buena" a una respuesta "perfecta" 5 segundos despues.</li>
 </ol>
@@ -507,7 +510,7 @@ TOP_FINAL = 5         # final: lo mejor al prompt</code></pre>
 from flashrank import Ranker
 _RANKER = Ranker(model_name="ms-marco-MiniLM-L-12-v2", cache_dir="/opt/flashrank")
 # Esto descarga el modelo una vez (~34 MB) y lo deja en memoria.
-# Sin preload, la primera request tarda 3 segundos extra por la descarga.</code></pre>
+# Sin preload, la primera request paga la descarga y la carga (varios segundos).</code></pre>
 <p><strong>Trade-off</strong>: en serverless (Lambda, Cloud Run) el cold start pesa. Si tu presupuesto es tight, deja FlashRank apagado y solo prendelo para >10 candidatos — Cohere escala mejor en cold path.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Resumen rapido para que te lo lleves:</p>

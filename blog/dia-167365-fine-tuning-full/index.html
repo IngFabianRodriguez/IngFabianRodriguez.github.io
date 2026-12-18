@@ -208,9 +208,9 @@ $$\theta_t = \theta_{t-1} - \eta \left( \frac{m_t / (1 - \beta_1^t)}{\sqrt{v_t /
 <p>Para Llama-2-7B con $P = 7 \times 10^{9}$:</p>
 $$\text{Memoria fija} = 16 \times 7 \times 10^{9} = 112 \ \text{GB}$$
 <p>Anadele activaciones. Con sequence length $S = 2048$, batch size $B = 1$, hidden dim $H = 4096$ y $L = 32$ capas, las activaciones consumen aproximadamente:</p>
-$$A \approx B \times S \times H \times L \times 2 \ \text{bytes} \approx 1 \ \text{GB}$$
-<p>(sin gradient checkpointing; con checkpointing se reduce a $\mathcal{O}(\sqrt{L})$, pero el costo lo paga CPU en tiempo de entrenamiento).</p>
-<p><strong>Regla practica</strong> que voy a repetir hasta que se te grabe: si queres hacer full fine-tuning de un modelo de 7B, necesitas minimo 2x A100-80GB en ZeRO-3 / FSDP, idealmente 4. Con un solo A100-80GB, BF16 + gradient checkpointing + DeepSpeed ZeRO-3 con offload a CPU <strong>se puede</strong>, pero te quedan $\sim 1.5$ it/s en una secuencia de 2048 tokens. Eso es "production-possible", no "production-comfortable" — y la factura de la nube duele.</p>
+$$A \approx B \times S \times H \times L \times 2 \ \text{bytes} \approx 0.5 \ \text{GB}$$
+<p>(cota inferior: solo cuenta una salida por capa; las activaciones intermedias reales sin gradient checkpointing son varias veces mayores. Con checkpointing se guardan $\mathcal{O}(\sqrt{L})$ capas, pero lo pagas en computo: recalculas el forward durante el backward).</p>
+<p><strong>Regla practica</strong> que voy a repetir hasta que se te grabe: si queres hacer full fine-tuning de un modelo de 7B, necesitas minimo 2x A100-80GB en ZeRO-3 / FSDP, idealmente 4. Con un solo A100-80GB, BF16 + gradient checkpointing + DeepSpeed ZeRO-3 con offload a CPU <strong>se puede</strong>, pero el throughput queda muy bajo (mide el tuyo). Eso es "production-possible", no "production-comfortable" — y la factura de la nube duele.</p>
 <h2>2. Como torch.optim resuelve esto por vos</h2>
 <p><code>torch.optim</code> es la caja de herramientas canonica de PyTorch para update rules. La interfaz es uniforme: cualquier subclase de <code>torch.optim.Optimizer</code> recibe los <code>model.parameters()</code> en el constructor y aplica su <code>step()</code> cuando los gradientes ya estan en <code>.grad</code>.</p>
 <p>Para fine-tuning completo el flow interno es:</p>
@@ -239,9 +239,9 @@ $$A \approx B \times S \times H \times L \times 2 \ \text{bytes} \approx 1 \ \te
   <li>Para cada parametro $\theta_i$, calcula $m_t$ y $v_t$ en un tensor "state" paralelo a los parametros.</li>
   <li>Aplica el <em>decoupled weight decay</em>: $\theta_i \leftarrow \theta_i (1 - \eta \lambda)$.</li>
   <li>Aplica la update rule de Adam normalizada por $\sqrt{v_t} + \epsilon$.</li>
-  <li>Si <code>foreach=True</code> (default desde PyTorch 2.0), todos los updates se ejecutan en una sola llamada CUDA fusionada — un speedup real de 15-25% vs la version per-parameter.</li>
+  <li>Si <code>foreach=True</code> (default desde PyTorch 2.0), los updates se agrupan en pocas llamadas CUDA multi-tensor — un speedup real (que depende del modelo y la GPU) vs la version per-parameter.</li>
 </ol>
-<p><strong>Detalle que muerde y que yo aprendi a los golpes</strong>: el "state" de Adam (los tensores $m$ y $v$) <strong>se inicializa la primera vez que llamas a <code>step()</code></strong>, no en el constructor del optimizador. Esto significa que si haces <code>state_dict()</code> del optimizador antes del primer step, te devuelve un diccionario vacio. Si guardas el checkpoint antes del primer step y reanudas ahi, PyTorch va a recrear $m$ y $v$ con ceros — lo cual rompe el <em>bias correction</em> en los primeros $\sim 1000$ steps y degrada la convergencia de manera silenciosa.</p>
+<p><strong>Detalle que muerde y que yo aprendi a los golpes</strong>: el "state" de Adam (los tensores $m$ y $v$) <strong>se inicializa la primera vez que llamas a <code>step()</code></strong>, no en el constructor del optimizador. Esto significa que si haces <code>state_dict()</code> del optimizador antes del primer step, te devuelve un diccionario vacio. Si guardas el checkpoint sin el state del optimizador (o lo guardas antes del primer step) y reanudas a mitad del entrenamiento, PyTorch recrea $m$ y $v$ en ceros: los primeros steps despues de reanudar pierden la inercia acumulada y la loss suele dar un salto.</p>
 <h2>3. torch.optim: Uso Directo y Casos de Control Fino</h2>
 <p>El caso de uso mas comun es el del diagrama anterior. Pero hay tres variantes que vale la pena tener en el arsenal y que mucha gente nunca aprende hasta que las necesita.</p>
 <p><strong>Variante 1 — Distintos learning rates por capa</strong> (discriminative fine-tuning). Para full fine-tuning de un encoder-decoder como T5, queres learning rates mas bajos en el encoder (los pesos ya estan bien entrenados) y mas altos en el decoder head. <code>torch.optim</code> lo soporta nativamente con <em>param groups</em>:</p>
@@ -266,7 +266,7 @@ optimizer = AdamW([
     {"params": params_with_decay,    "weight_decay": 0.1},
     {"params": params_without_decay, "weight_decay": 0.0},
 ], lr=2e-5)</code></pre>
-<p>Este patron solo, sin tocar nada mas, te sube entre 0.3 y 0.7 puntos de accuracy en benchmarks tipo GLUE. Es free lunch.</p>
+<p>Este patron solo, sin tocar nada mas, suele dar una mejora pequena pero gratis (mide en tu tarea).</p>
 <p><strong>Variante 3 — Gradient accumulation para simular batches grandes</strong>. Cuando tenes un A100-80GB y una secuencia de 8K, tu batch size es 1. Para simular un batch efectivo de 64:</p>
 <pre><code class="language-python">gradient_accumulation_steps = 64
 optimizer.zero_grad()
@@ -290,8 +290,8 @@ Memory budget for Llama-2-7B in BF16 with FSDP-ZeRO-3 (4 ranks):
     - Adam states (m, v) fp32 per rank:   ~14 GB
     Effective per-GPU shard ~= ~28 GB on 4x A100-80GB.
 
-Verified empirically: 4x A100-80GB trains Llama-2-7B at ~3.2 it/s
-                       with bs=1, accum=16, seq=4096, flash_attention_2.
+Throughput: depende del hardware, la longitud de secuencia y flash_attention_2;
+           mide el tuyo antes de planear tiempos.
 """
 from __future__ import annotations
 
@@ -346,7 +346,7 @@ def build_optimizer(model: nn.Module, cfg: FullFTConfig) -&gt; AdamW:
         lr=cfg.learning_rate,
         betas=(cfg.beta1, cfg.beta2),
         eps=cfg.eps,
-        foreach=True,                     # CUDA kernels fused (PyTorch &gt;=2.0)
+        foreach=True,                     # kernels multi-tensor (PyTorch &gt;=2.0)
     )
 
 
@@ -386,7 +386,7 @@ def verify_full_ft(model: nn.Module) -&gt; None:
 
 
 def estimate_peak_memory_gb(
-    num_params: int, dtype_bytes: int = 2, optimizer_factor: int = 4
+    num_params: int, dtype_bytes: int = 2, optimizer_factor: float = 2
 ) -&gt; float:
     """Cota inferior de VRAM para full FT.
 
@@ -395,9 +395,9 @@ def estimate_peak_memory_gb(
     Gradients:    num_params * dtype_bytes          (bf16)
     Optimizer:    num_params * optimizer_factor * 4 (m + v en fp32)
 
-    optimizer_factor=4 es el estandar con 2 estados (momentum + variance).
-    Para AdamW 8-bit cambia a 1, pero la precision fp32 del master copy
-    sigue pesando igual.
+    optimizer_factor=2 es el estandar con 2 estados (momentum + variance).
+    Para AdamW 8-bit cada estado pesa ~1 byte (equivale a optimizer_factor=0.5),
+    pero la copia maestra fp32 sigue pesando igual.
     """
     model_gb = num_params * dtype_bytes / 1e9
     master_gb = num_params * 4 / 1e9
@@ -406,7 +406,8 @@ def estimate_peak_memory_gb(
     return model_gb + master_gb + grad_gb + opt_gb</code></pre>
 <h2>5. Ejemplos de Uso en Casos Reales</h2>
 <p><strong>Caso 1 — Llama-2-7B en 4xA100-80GB, dataset de 50K instrucciones en espanol</strong>:</p>
-<pre><code class="language-python">from transformers import AutoModelForCausalLM, AutoTokenizer
+<pre><code class="language-python">import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
 from datasets import load_dataset
 from accelerate import Accelerator
 from full_ft_trainer import (
@@ -460,15 +461,16 @@ model, optimizer, train_loader, scheduler = accelerator.prepare(
 
 for epoch in range(cfg.num_epochs):
     for batch in train_loader:
-        with accelerator.autocast():
-            outputs = model(**batch)
-            loss = outputs.loss
-        accelerator.backward(loss)
-        if accelerator.sync_gradients:
-            accelerator.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-        optimizer.step()
-        scheduler.step()
-        optimizer.zero_grad()</code></pre>
+        with accelerator.accumulate(model):  # sin esto no hay acumulacion
+            with accelerator.autocast():
+                outputs = model(**batch)
+                loss = outputs.loss
+            accelerator.backward(loss)
+            if accelerator.sync_gradients:
+                accelerator.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+            optimizer.step()
+            scheduler.step()
+            optimizer.zero_grad()</code></pre>
 <p><strong>Caso 2 — Validacion numerica del budget de VRAM contra la formula analitica</strong>:</p>
 <pre><code class="language-python">from full_ft_trainer import estimate_peak_memory_gb
 
@@ -484,24 +486,34 @@ for params, name in [(7e9, "Llama-2-7B"), (13e9, "Llama-2-13B"), (70e9, "Llama-2
 # Llama-2-70B: 1120.00 GB   &lt;-- sin sharding no entra ni en 8xH100</code></pre>
 <p>Esto ultimo es la respuesta de una sola linea a cualquier CTO que te pregunte "y por que no hacemos full FT del 70B en lugar de LoRA?".</p>
 <p><strong>Caso 3 — Discriminative learning rates para T5 encoder-decoder</strong> (variante 1 de la seccion 3 aplicada de verdad):</p>
-<pre><code class="language-python">from torch.optim import AdamW
+<pre><code class="language-python">import torch
+from torch.optim import AdamW
+from transformers import AutoModelForSeq2SeqLM
 from full_ft_trainer import verify_full_ft
 
 t5 = AutoModelForSeq2SeqLM.from_pretrained("t5-base", torch_dtype=torch.bfloat16)
 verify_full_ft(t5)  # Sanity check
 
+# t5-base comparte los embeddings entre encoder, decoder y lm_head, y un mismo
+# parametro no puede estar en dos grupos: deduplica por identidad.
+seen: set[int] = set()
+def uniq(params):
+    out = [p for p in params if id(p) not in seen]
+    seen.update(id(p) for p in out)
+    return out
+
 # Encoder ya esta bien pre-entrenado; decoder necesita mas senal.
 encoder_lr, decoder_lr = 1e-5, 5e-5
 
 optimizer = AdamW([
-    {"params": [p for _, p in t5.encoder.named_parameters()],
+    {"params": uniq(t5.encoder.parameters()),
      "lr": encoder_lr, "weight_decay": 0.1},
-    {"params": [p for _, p in t5.decoder.named_parameters()],
+    {"params": uniq(t5.decoder.parameters()),
      "lr": decoder_lr, "weight_decay": 0.1},
-    {"params": [p for _, p in t5.lm_head.named_parameters()],
+    {"params": uniq(t5.lm_head.parameters()),
      "lr": decoder_lr * 3, "weight_decay": 0.0},   # head no decae
 ])
-# Convergencia ~2x mas rapida que mismo LR (5e-5) en todo, en mi experiencia.</code></pre>
+# Si converge mas rapido que un LR unico (5e-5) depende de la tarea: mide.</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <p><strong>Bug 1 — NaN a la tercera iteracion (y lo se porque me ha pasado mas de una vez)</strong>.</p>
 <p>Sintoma: la loss empieza en 4.2, baja a 3.1 en el step 100, y de repente aparece <code>loss=nan</code> o <code>loss=inf</code>. El gradiente exploto en alguna dimension.</p>
@@ -521,10 +533,10 @@ optimizer = AdamW([
     return {**stats, "anomaly": anomaly}</code></pre>
 <p><strong>Soluciones</strong> (en orden de agresividad, las aplico de una en una hasta que se arregla):</p>
 <ol>
-  <li><strong>Bajar el learning rate</strong> de $2 \times 10^{-5}$ a $1 \times 10^{-5}$. Mas frecuente de lo que uno quisiera, resuelve el 40% de los NaNs.</li>
+  <li><strong>Bajar el learning rate</strong> de $2 \times 10^{-5}$ a $1 \times 10^{-5}$. Mas frecuente de lo que uno quisiera, suele resolver buena parte de los NaNs.</li>
   <li><strong>Gradient clipping</strong> — ya esta en el trainer con <code>max_norm=1.0</code>. Si lo desactivaste "porque estaba muy lento" y aparecen NaNs, ya sabes por donde va.</li>
   <li><strong>Cambiar de FP16 a BF16</strong>. FP16 tiene rango dinamico $[6 \times 10^{-5}, 6 \times 10^{4}]$; se satura con gradientes grandes. BF16 tiene el mismo rango que FP32 con menos precision — los gradientes grandes no overflowean. Mismo costo de VRAM, mucho menos drama.</li>
-  <li><strong>Activar <code>torch.autograd.set_detect_anomaly(True)</code></strong> antes del <code>backward()</code>. Caro en overhead (5-15%), pero te da la traza exacta del primer NaN. Salva dias de debugging en modelos grandes.</li>
+  <li><strong>Activar <code>torch.autograd.set_detect_anomaly(True)</code></strong> antes del <code>backward()</code>. Caro en overhead, pero te da la traza exacta del primer NaN. Salva dias de debugging en modelos grandes.</li>
 </ol>
 <p><strong>Bug 2 — OOM en el primer <code>optimizer.step()</code></strong>.</p>
 <p>Sintoma: el primer <code>backward()</code> pasa OK, el primer <code>optimizer.step()</code> revienta con <code>torch.cuda.OutOfMemoryError</code>. Casi siempre significa que el state de Adam se esta inicializando de una forma que no esperabas. Revisa:</p>
@@ -535,7 +547,7 @@ optimizer = AdamW([
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <p><strong>Optimizacion 1 — FSDP / ZeRO-3 con CPU offload del optimizer state</strong>.</p>
-<p>Con un cluster de 4 GPUs y la mayoria de los pesos en BF16, podes llevar la copia maestra FP32 y los estados de Adam $m$ y $v$ a CPU RAM. Trade-off honesto: el ancho de banda PCIe ($\sim 32$ GB/s en PCIe 4.0 x16) se convierte en el cuello de botella, y reduces $\sim 30\%$ el throughput. Pero sacas el modelo de 112 GB del cluster de GPUs, que es exactamente lo que necesitas cuando los demas miembros del equipo tambien quieren GPUs para inferencia.</p>
+<p>Con un cluster de 4 GPUs y la mayoria de los pesos en BF16, podes llevar la copia maestra FP32 y los estados de Adam $m$ y $v$ a CPU RAM. Trade-off honesto: el ancho de banda PCIe ($\sim 32$ GB/s en PCIe 4.0 x16) se convierte en el cuello de botella, y reduces el throughput de forma notable (mide cuanto en tu cluster). Pero sacas el modelo de 112 GB del cluster de GPUs, que es exactamente lo que necesitas cuando los demas miembros del equipo tambien quieren GPUs para inferencia.</p>
 <pre><code class="language-yaml"># fsdp_config.yaml — para accelerate launch
 compute_environment: LOCAL_MACHINE
 distributed_type: FSDP
@@ -543,20 +555,19 @@ fsdp_config:
   fsdp_auto_wrap_policy: TRANSFORMER_BASED_WRAP
   fsdp_transformer_layer_cls_to_wrap: LlamaDecoderLayer
   fsdp_sharding_strategy: FULL_SHARD        # ZeRO-3 puro
-  fsdp_offload_params: true                 # master copy a CPU
-  fsdp_offload_optimizer: true              # m, v a CPU
+  fsdp_offload_params: true                 # params, grads y estados de Adam (m, v) a CPU
   fsdp_use_orig_params: true
   fsdp_cpu_ram_efficient_loading: true
 mixed_precision: bf16</code></pre>
 <p><strong>Optimizacion 2 — 8-bit Adam (bitsandbytes)</strong>.</p>
-<p><code>bitsandbytes.optim.Adam8bit</code> reemplaza los tensores $m$ y $v$ en FP32 por versiones cuantizadas a 8 bits. Reduce el estado del optimizador de $8P$ bytes a $2P$ bytes — cuadruplica el ahorro en ese componente. Costo: minima perdida de precision (unidades $\sim 10^{-3}$ en el update), un $\sim 5-10\%$ mas lento por step por la dequantization. Para full fine-tuning de 70B es la diferencia entre correr en 4x H100 vs 8x H100. Mide siempre en tu caso antes de adoptarlo, porque el overhead de la dequantization no es gratis.</p>
+<p><code>bitsandbytes.optim.Adam8bit</code> reemplaza los tensores $m$ y $v$ en FP32 por versiones cuantizadas a 8 bits. Reduce el estado del optimizador de $8P$ bytes a $2P$ bytes (4x menos en ese componente), con lo que el total pasa de $16P$ a $10P$ (en un 70B, de 1120 GB a 700 GB). Costo: algo de perdida de precision y overhead por la cuantizacion y dequantization en cada step. Mide siempre en tu caso antes de adoptarlo, porque el overhead de la dequantization no es gratis.</p>
 <p>Hagale pues, probalo la primera vez que tengas que entrenar un 13B+ en hardware limitado y me contas.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong>Regla de oro</strong>: antes de hacer full fine-tuning, <strong>estima el VRAM</strong> con $16P$ bytes para BF16-con-master-FP32. Si no cabe en tu hardware, no es culpa de PyTorch, es matematica. Te ahorra tres dias de "por que se cae".</li>
   <li><strong>Tres toggles de seguridad para no perder el modelo</strong>: gradient clipping con $\|\nabla\| \le 1.0$, BF16 sobre FP16, y learning rate warmup sobre el 3% inicial de los steps. Quita uno y te arriesgas; quita los tres y ya firmaste el desastre.</li>
-  <li><strong><code>verify_full_ft(model)</code> es tu primera linea de defensa</strong>. Si por un <code>requires_grad_(False)</code> olvidado el 60% del modelo queda congelado, el trainer sigue corriendo, los logs se ven normales, pero los pesos importantes nunca se mueven. El assert al inicio del training te lo cacha antes de gastar $200 en GPUs.</li>
-  <li><strong>El discriminative learning rate</strong> (variante 2 de la seccion 3) es subestimado. Te permite entrenar el decoder de un T5 con un LR 5x mayor que el encoder sin desestabilizar las representaciones pre-entrenadas. Es la diferencia entre converger en 2 epocas vs 5.</li>
+  <li><strong><code>verify_full_ft(model)</code> es tu primera linea de defensa</strong>. Si por un <code>requires_grad_(False)</code> olvidado el 60% del modelo queda congelado, el trainer sigue corriendo, los logs se ven normales, pero los pesos importantes nunca se mueven. El assert al inicio del training te lo cacha antes de gastar <span class="usd">$</span>200 en GPUs.</li>
+  <li><strong>El discriminative learning rate</strong> (variante 1 de la seccion 3) es subestimado. Te permite entrenar el decoder de un T5 con un LR 5x mayor que el encoder sin desestabilizar las representaciones pre-entrenadas.</li>
   <li><strong>Checkpoint discipline</strong>: guarda el <code>state_dict</code> completo del optimizador, no solo el modelo. Sin el state de Adam, reanudar el entrenamiento desde un checkpoint intermedio es inutil — los momentos son los que llevan la "inercia" del learning rate effectivo.</li>
 </ul>
 <p>Si llegaste hasta aca con el codigo corriendo y la loss bajando, ya le sacaste mas jugo al 99% de los tutoriales que veras en 2024 sobre "como hacer fine-tuning". El resto es iterar, medir, y no romper nada importante.</p>

@@ -143,7 +143,7 @@ $$\text{sim}(q, d) = \frac{q \cdot d}{\|q\| \cdot \|d\|} = \frac{\sum_{i=1}^{n} 
 <ul>
   <li>$q \cdot d$ es el producto punto entre los vectores</li>
   <li>$\|q\|$ y $\|d\|$ son las normas euclidianas (magnitud) de cada vector</li>
-  <li>El resultado esta en $[-1, 1]$; en la practica, con embeddings normalizados, cae en $[0, 1]$</li>
+  <li>El resultado esta en $[-1, 1]$; en la practica, con embeddings de texto, suele caer en $[0, 1]$, aunque puede ser negativo</li>
 </ul>
 <p><strong>BM25</strong> (Okapi BM25) es la formula clasica de recuperacion lexica:</p>
 $$\text{score}(q, d) = \sum_{i=1}^{n} \text{IDF}(q_i) \cdot \frac{f(q_i, d) \cdot (k_1 + 1)}{f(q_i, d) + k_1 \cdot \left(1 - b + b \cdot \frac{|d|}{\text{avgdl}}\right)}$$
@@ -162,7 +162,7 @@ $$\text{RRF}(d) = \sum_{r \in R} \frac{1}{k + \text{rank}_r(d)}$$
 <ul>
   <li>$R$ es el conjunto de rankings (por ejemplo, de BM25 y del vector store)</li>
   <li>$\text{rank}_r(d)$ es la posicion del documento $d$ en el ranking $r$ (1-indexed)</li>
-  <li>$k$ es una constante de suavizado (tipicamente $60$) que evita division por cero y modera el peso de los rangos altos</li>
+  <li>$k$ es una constante de suavizado (tipicamente $60$) que modera el peso de los primeros puestos del ranking</li>
 </ul>
 <p>LlamaIndex implementa las tres. Y si, las tres importan. La similitud coseno falla en keywords tecnicas ("error 0x80072EFE" no se parece semanticamente a nada). BM25 falla en parafrasis. RRF te salva cuando necesitas ambas.</p>
 <h2>2. Como llama_index resuelve esto por vos</h2>
@@ -217,7 +217,7 @@ index = VectorStoreIndex.from_documents(documents)
 query_engine = index.as_query_engine()
 response = query_engine.query("Cual es la politica de reembolso?")
 print(response)</code></pre>
-<p>Eso funciona. Pero ese codigo no controla nada: el chunk size es el default (1024 tokens), el retriever hace solo cosine similarity, no hay citaciones y el <code>response_mode</code> es <code>"compact"</code> que aplasta todo en un solo prompt. Cuando pasas de 50 documentos a 50.000, cuando el usuario pide "dame las fuentes", cuando una pregunta necesita cruzar tres documentos: ese codigo colapsa.</p>
+<p>Eso funciona. Pero ese codigo no controla nada: el chunk size es el default (1024 tokens), el retriever hace solo cosine similarity, no hay citaciones y el <code>response_mode</code> es <code>"compact"</code>, que empaqueta los chunks en la menor cantidad de prompts posible. Cuando pasas de 50 documentos a 50.000, cuando el usuario pide "dame las fuentes", cuando una pregunta necesita cruzar tres documentos: ese codigo colapsa.</p>
 <ul>
   <li><strong>Cuando usar el atajo</strong>: prototipos, evaluacion rapida, datasets chicos (< 1.000 nodos).</li>
   <li><strong>Cuando NO usarlo</strong>: produccion con datos reales, queries compuestas, requisitos de citacion o auditoria.</li>
@@ -235,7 +235,8 @@ from typing import Protocol
 class Citation:
     """Una cita verificable devuelta al cliente."""
     text: str
-    source_id: str
+    source_id: str      # id del nodo (chunk)
+    doc_id: str         # id del documento de origen
     page_number: int | None
     score: float
 
@@ -303,7 +304,7 @@ def build_or_load_index() -&gt; VectorStoreIndex:
 
 
 class ProductionRAGEngine:
-    """Motor RAG con citaciones verificables y retrieval hibrido."""
+    """Motor RAG con citaciones verificables (retrieval vectorial; el hibrido esta en el Caso 1)."""
 
     def __init__(self, index: VectorStoreIndex) -&gt; None:
         self._index = index
@@ -320,6 +321,7 @@ class ProductionRAGEngine:
             Citation(
                 text=node.node.get_content(),
                 source_id=node.node.node_id,
+                doc_id=node.node.ref_doc_id or "",
                 page_number=_extract_page(node.node.metadata),
                 score=float(node.score) if node.score is not None else 0.0,
             )
@@ -345,7 +347,7 @@ def _extract_page(metadata: dict) -&gt; int | None:
 <p>Tres decisiones que vale la pena llamar explicitamente:</p>
 <ol>
   <li><strong><code>Settings</code> global en lugar de <code>ServiceContext</code></strong>: este ultimo esta deprecado desde la v0.10. Si tu codigo viejo lo usa, vas a ver deprecation warnings y va a dejar de funcionar.</li>
-  <li><strong><code>temperature=0.0</code></strong>: no quieres creatividad en citaciones. Cualquier temperatura > 0 introduce varianza en que citaciones se incluyen.</li>
+  <li><strong><code>temperature=0.0</code></strong>: quieres respuestas reproducibles. La temperatura no cambia que chunks recupera el retriever, pero si cuales cita el LLM en su texto, asi que con temperatura > 0 las citaciones varian entre corridas.</li>
   <li><strong><code>similarity_top_k=8</code></strong>: suficientemente grande para tener cobertura, suficientemente chico para no diluir el contexto del LLM. Valores tipicos en produccion estan entre 5 y 15.</li>
 </ol>
 <h3>4.3 Utilidades de analisis y verificacion</h3>
@@ -371,7 +373,7 @@ def compute_stats(response: RAGResponse) -&gt; RetrievalStats:
         return RetrievalStats(0, 0.0, 0.0, 0.0, 0)
 
     scores = [c.score for c in response.citations]
-    sources = {c.source_id.split("#")[0] for c in response.citations}
+    sources = {c.doc_id for c in response.citations}
     return RetrievalStats(
         num_citations=len(response.citations),
         avg_score=sum(scores) / len(scores),
@@ -532,15 +534,15 @@ def detect_chunk_repetition(responses, threshold: float = 0.5) -&gt; bool:
     return top[1] / sum(counter.values()) &gt; threshold
 
 # Si retorna True: tu retriever tiene un problema de distribucion</code></pre>
-<p><strong>Causa raiz mas comun</strong>: embeddings sin normalizar, modelo de embedding no apropiado para el dominio, o corpus demasiado homogeneo (todo el mismo estilo).</p>
+<p><strong>Causa raiz mas comun</strong>: modelo de embedding no apropiado para el dominio o el idioma, chunks demasiado grandes, o corpus demasiado homogeneo (todo el mismo estilo).</p>
 <p><strong>Soluciones</strong> (probar en este orden):</p>
 <ol>
-  <li>Cambiar el embedding model a uno especifico del dominio (<code>text-embedding-3-large</code> o un modelo local con <code>BAAI/bge-large-en-v1.5</code>).</li>
+  <li>Cambiar el embedding model a uno mas potente o mas adecuado al dominio y al idioma (<code>text-embedding-3-large</code> o un modelo local multilingue como <code>BAAI/bge-m3</code>).</li>
   <li>Agregar BM25 como retriever complementario y fusionar (ver Caso 1).</li>
   <li>Aumentar <code>chunk_overlap</code> de 50 a 200 para que las ideas no queden partidas entre chunks.</li>
 </ol>
 <h3>Problema 2: "Las citaciones no aparecen en la respuesta"</h3>
-<p><strong>Sintoma</strong>: <code>response.citations</code> esta vacio aunque la respuesta tenga sentido.</p>
+<p><strong>Sintoma</strong>: las citaciones (<code>RAGResponse.citations</code> o <code>response.source_nodes</code>) salen vacias o con fuentes demasiado largas e imprecisas, aunque la respuesta tenga sentido.</p>
 <p><strong>Reproduccion</strong>:</p>
 <pre><code class="language-python"># Forzar el problema con un chunk_size mal calibrado
 from llama_index.core.node_parser import SentenceSplitter
@@ -553,8 +555,9 @@ broken_index = VectorStoreIndex.from_documents(
 broken_engine = CitationQueryEngine.from_args(
     index=broken_index, citation_chunk_size=512,  # conflicto!
 )
-# La respuesta puede llegar vacia porque citation_chunk_size &lt; chunk_size</code></pre>
-<p><strong>Causa raiz</strong>: <code>citation_chunk_size</code> en <code>CitationQueryEngine</code> es el chunk logico que el LLM ve como citable. Si el chunk del index es mas grande, las citaciones pueden perderse.</p>
+# Con chunk_size=100000 cada nodo es enorme: citation_chunk_size=512 lo re-divide
+# en muchas "fuentes" y las citas pierden precision (o salen vacias si el retriever no trajo nada)</code></pre>
+<p><strong>Causa raiz</strong>: <code>citation_chunk_size</code> en <code>CitationQueryEngine</code> es el tamano con el que el motor re-divide cada nodo recuperado en "fuentes" numeradas que el LLM puede citar. Si el chunk del index es mucho mas grande, cada nodo se parte en muchas fuentes y las citas pierden precision; si <code>source_nodes</code> sale vacio, el problema esta antes (retriever o cutoff de similitud).</p>
 <p><strong>Soluciones</strong>:</p>
 <ol>
   <li>Alinear <code>chunk_size</code> del parser con <code>citation_chunk_size</code> del engine.</li>
@@ -576,7 +579,7 @@ broken_engine = CitationQueryEngine.from_args(
     n_resp = sum(x * x for x in resp_emb) ** 0.5
     n_ctx = sum(x * x for x in ctx_emb) ** 0.5
     return dot / (n_resp * n_ctx) if (n_resp and n_ctx) else 0.0</code></pre>
-<p>Si el ratio es < 0.5, el LLM esta respondiendo desde su conocimiento previo, no del contexto.</p>
+<p>Si el ratio es < 0.5 puede ser una senal de que el LLM responde desde su conocimiento previo y no del contexto. Es solo una heuristica: confirmala con una metrica de faithfulness (ragas o deepeval).</p>
 <p><strong>Soluciones</strong>:</p>
 <ol>
   <li>Reducir <code>similarity_top_k</code> para que el LLM se enfoque en menos chunks de mayor calidad.</li>
@@ -611,7 +614,7 @@ filtered_retriever = index.as_retriever(
 )</code></pre>
 <p><strong>Trade-off</strong>: si el filtro es muy restrictivo, puedes excluir el chunk que tiene la respuesta. La regla de oro: el filtro debe reducir el espacio de busqueda al menos 10x, o no vale la pena. Si filtra demasiado, considera agregar <code>OR</code> entre condiciones o un fallback a busqueda sin filtro.</p>
 <h3>Optimizacion 2: Cachear embeddings de queries frecuentes</h3>
-<p>En produccion es comun que el 30% de las queries sean repetidas o casi-repetidas. Re-embebrarlas cada vez es tirar plata.</p>
+<p>En produccion es comun que una fraccion importante de las queries sean repetidas o casi-repetidas (mide la tuya). Re-embebrarlas cada vez es tirar plata.</p>
 <pre><code class="language-python">import hashlib
 from functools import lru_cache
 from llama_index.core import Settings
@@ -621,7 +624,7 @@ def cached_query_embedding(query: str) -&gt; tuple[float, ...]:
     """Cachea embeddings de queries por hash."""
     emb = Settings.embed_model.get_query_embedding(query)
     return tuple(emb)  # tupla para que sea hashable</code></pre>
-<p><strong>Trade-off</strong>: <code>lru_cache</code> vive en memoria del proceso. En deployments multi-pod, considera Redis con TTL. Memoria tipica por embedding de <code>text-embedding-3-small</code> (1536 dims): ~6 KB. Con 2048 entradas: ~12 MB. Trivial.</p>
+<p><strong>Trade-off</strong>: <code>lru_cache</code> vive en memoria del proceso. En deployments multi-pod, considera Redis con TTL. Memoria por embedding de <code>text-embedding-3-small</code> (1536 dims): ~6 KB como array <code>float32</code> (~12 MB con 2048 entradas), pero una tupla de Python guarda cada float como objeto y pesa del orden de ~50 KB (~100 MB con 2048 entradas). Si eso importa, guarda arrays numpy <code>float32</code>.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li><strong>Componibilidad real</strong>: cada capa es intercambiable. Si tu embedding model cambia, solo tocas <code>Settings.embed_model</code>. Si tu vector store migra de Chroma a Qdrant, solo cambias la inicializacion.</li>
@@ -638,7 +641,7 @@ def cached_query_embedding(query: str) -&gt; tuple[float, ...]:
   <li>[ ] Logging de <code>response.source_nodes</code> para auditoria</li>
   <li>[ ] Metrica de <code>avg_score</code> por query con alerta < 0.65</li>
 </ul>
-<p>Si llegaste hasta aca y todavia estas haciendo RAG con <code>embeddings.embed_query(...) + top_k + prompt_template</code>, te estas perdiendo el 70% del valor. LlamaIndex no es magia, es la diferencia entre un prototipo que impresiona en demo y un sistema que sobrevive al primer usuario real con preguntas difficiles. Al toque lo notas cuando lo pones a producir.</p>
+<p>Si llegaste hasta aca y todavia estas haciendo RAG con <code>embeddings.embed_query(...) + top_k + prompt_template</code>, te estas perdiendo buena parte del valor. LlamaIndex no es magia, es la diferencia entre un prototipo que impresiona en demo y un sistema que sobrevive al primer usuario real con preguntas difficiles. Al toque lo notas cuando lo pones a producir.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-179365-langchain/">Anterior</a>
