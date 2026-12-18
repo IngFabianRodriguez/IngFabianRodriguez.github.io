@@ -168,7 +168,8 @@ class FeatureDetector:
             for text in texts:
                 inputs = tokenizer(text, return_tensors="pt", padding=True).to(device)
                 self.model(**inputs)
-                activations_list.append(self.activations.cpu())
+                # Promedio sobre tokens: (1, seq_len, d_model) -> (1, d_model)
+                activations_list.append(self.activations.mean(dim=1).cpu())
         
         return torch.cat(activations_list, dim=0)
     
@@ -306,7 +307,7 @@ class FeatureDetector:
             patch_layer: Capa donde hacer el patch (None = misma que target)
         
         Returns:
-            Diferencia en logprob del token correcto
+            Máxima diferencia absoluta de logprob (sobre el vocabulario) entre limpio y parcheado
         """
         if patch_layer is None:
             patch_layer = target_layer
@@ -390,7 +391,6 @@ class FeatureDetector:
 <h3>Cómo Detectamos Superposition</h3>
 <p>Podemos usar el concepto de <strong>polysemanticity</strong> - una neurona es polifacética si responde a múltiples features no relacionados. Medimos esto calculando la correlación entre los patrones de activación para diferentes features.</p>
 <pre><code class="language-python">import numpy as np
-from scipy.stats import correlation
 from typing import List, Tuple
 
 class SuperpositionDetector:
@@ -405,35 +405,23 @@ class SuperpositionDetector:
     def compute_activation_correlation(self, texts: List[str], 
                                        layer_name: str) -> np.ndarray:
         """
-        Computa matriz de correlación entre activaciones de diferentes textos.
+        Computa la correlación entre las activaciones de diferentes textos.
         
         Returns:
-            Matriz de correlación (n_texts, n_texts, d_model)
+            Matriz de correlación (n_texts, n_texts)
         """
         self.model.eval()
         
-        # Coleccionar activaciones
+        # Coleccionar activaciones (promedio sobre tokens)
         activations = []
         for text in texts:
             act = self._get_layer_activations(text, layer_name)
-            activations.append(act)
+            activations.append(act.mean(axis=0))
         
         activations = np.array(activations)  # (n_texts, d_model)
         
-        # Computar correlación por dimensión
-        n = len(texts)
-        correlation_matrix = np.zeros((n, n, activations.shape[1]))
-        
-        for dim in range(activations.shape[1]):
-            dim_acts = activations[:, dim]
-            for i in range(n):
-                for j in range(n):
-                    if i != j:
-                        correlation_matrix[i, j, dim] = np.corrcoef(
-                            dim_acts[i], dim_acts[j]
-                        )[0, 1]
-        
-        return correlation_matrix
+        # Correlación de Pearson entre los vectores de activación de cada par de textos
+        return np.corrcoef(activations)
     
     def detect_polysemantic_neurons(self, texts: List[str], 
                                      layer_name: str,
@@ -488,35 +476,30 @@ class SuperpositionDetector:
         """
         Calcula un score de superposition para una capa.
         
-        Score alto = probable superposition
-        Score bajo = representación clara uno-a-uno
-        """
-        # Usar ICA (Independent Component Analysis) para estimar
-        from sklearn.decomposition import FastICA
+        Compara el número de features que esperamos con las dimensiones
+        efectivas de las activaciones (participation ratio):
         
+        PR = (Σ λ_i)^2 / Σ λ_i^2,   con λ_i los valores propios de la covarianza
+        score = n_features / PR
+        
+        Score > 1 = más features que dimensiones efectivas: probable superposition
+        Score <= 1 = sobran dimensiones: representación más uno-a-uno
+        """
         activations = []
         for text in texts:
             act = self._get_layer_activations(text, layer_name)
             activations.append(act.mean(axis=0))
         
         X = np.array(activations)  # (n_samples, d_model)
+        X = X - X.mean(axis=0)
         
-        if X.shape[1] < n_features:
+        # Valores propios de la covarianza = (valores singulares)^2
+        eigenvalues = np.linalg.svd(X, compute_uv=False) ** 2
+        if eigenvalues.sum() == 0:
             return 0.0
         
-        # Aplicar ICA
-        ica = FastICA(n_components=min(n_features, X.shape[0]))
-        try:
-            components = ica.fit_transform(X)
-            
-            # Calcular "mezcla" - qué tan juntos están los componentes
-            # Componentes bien separados = bajo superposition
-            component_variance = components.var(axis=0)
-            mixture_score = 1.0 / (component_variance.mean() + 1e-6)
-            
-            return mixture_score
-        except:
-            return 0.0</code></pre>
+        participation_ratio = eigenvalues.sum() ** 2 / (eigenvalues ** 2).sum()
+        return n_features / participation_ratio</code></pre>
 <hr>
 <h2>🔬 Studied Circuits en Practica</h2>
 <p>Investigadores han identificado circuits específicos para varias tareas. Algunos ejemplos famous:</p>
@@ -532,7 +515,7 @@ class SuperpositionDetector:
 <ul>
 <li>Identifica el patrón input-output en los ejemplos</li>
 <li>Lo aplica al nuevo input</li>
-<li>Este circuit involucra atención a tokens específicos y MLPs que procesan patterns</li>
+<li>Este circuit se forma por la composición de dos attention heads: una copia información del token anterior y una induction head busca coincidencias del token actual y copia el token que venía después</li>
 </ul>
 <h3>Circuit de Simbolos Dependientes</h3>
 <p>Tareas como "repetir el último símbolo" o "contar caracteres" tienen circuits dedicados que operan en posiciones específicas.</p>

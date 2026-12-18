@@ -124,17 +124,17 @@ nav {
 <hr>
 <h2>📐 La Matemática de la Escalabilidad</h2>
 <p>Cuando hablamos de escalar un sistema de LLM, hay una fórmula que lo gobierna todo:</p>
-<p><strong>Throughput = (N × R) / Latency</strong></p>
+<p><strong>Throughput = N × C / Latency</strong></p>
 <p>Donde:</p>
 <ul>
 <li><strong>N</strong> = número de réplicas del modelo</li>
-<li><strong>R</strong> = requests por segundo por réplica</li>
+<li><strong>C</strong> = requests concurrentes que atiende cada réplica (ley de Little: throughput = concurrencia / latencia)</li>
 <li><strong>Latency</strong> = tiempo por request en segundos</li>
 </ul>
 <p>Pero aquí viene el problema: no es lineal. Cuando usted escala de 1 a 2 réplicas, no obtiene exactamente el doble de throughput porque aparece overhead de red, sincronización, y contención de recursos.</p>
 <p>La ley de Amdahl nos recuerda que el speedup máximo está limitado por la porción secuencial del trabajo:</p>
 <p><strong>Speedup = 1 / (S + (1-S)/N)</strong></p>
-<p>Donde <strong>S</strong> es la fracción secuencial. Si el 10% de su sistema es secuencial (por ejemplo, el token generation secuencial), el speedup máximo teórico con 100 réplicas es:</p>
+<p>Donde <strong>S</strong> es la fracción secuencial. Si el 10% de su sistema es secuencial (por ejemplo, un router único o una base de datos compartida por la que pasan todos los requests), el speedup máximo teórico con 100 réplicas es:</p>
 <p><strong>Speedup = 1 / (0.1 + 0.9/100) ≈ 9.17x</strong></p>
 <p>¡Ojo! No importa cuántas réplicas le meta, nunca va a pasar de 10x. Eso es la ley de Amdahl, parcero, y no hay arquitectura que la venza.</p>
 <hr>
@@ -165,7 +165,7 @@ class LLMLoadBalancer:
     def __init__(self, replicas: List[str]):
         self.replicas = replicas
         self.replica_stats: Dict[str, Dict[str, float]] = {
-            r: {"requests": 0, "total_latency": 0.0, "errors": 0}
+            r: {"requests": 0, "in_flight": 0, "total_latency": 0.0, "errors": 0}
             for r in replicas
         }
         self.request_counts: Dict[str, int] = {r: 0 for r in replicas}
@@ -173,26 +173,35 @@ class LLMLoadBalancer:
     
     async def route_request(self, request: Request) -> str:
         """Ruta requests usando weighted least connections."""
-        await self._lock
-        
-        # Seleccionar réplica con menor carga ponderada
-        best_replica = None
-        best_score = float('inf')
-        
-        for replica in self.replicas:
-            stats = self.replica_stats[replica]
-            avg_latency = (
-                stats["total_latency"] / stats["requests"]
-                if stats["requests"] > 0 else 1.0
-            )
-            load = stats["requests"] / avg_latency
+        async with self._lock:
+            # Seleccionar réplica con menor tiempo de espera esperado:
+            # (requests en vuelo + 1) x latencia promedio
+            best_replica = None
+            best_score = float('inf')
             
-            if load < best_score:
-                best_score = load
-                best_replica = replica
-        
-        self.replica_stats[best_replica]["requests"] += 1
-        return best_replica
+            for replica in self.replicas:
+                stats = self.replica_stats[replica]
+                completed = stats["requests"] - stats["in_flight"]
+                avg_latency = (
+                    stats["total_latency"] / completed
+                    if completed > 0 else 1.0
+                )
+                score = (stats["in_flight"] + 1) * avg_latency
+                
+                if score < best_score:
+                    best_score = score
+                    best_replica = replica
+            
+            self.replica_stats[best_replica]["requests"] += 1
+            self.replica_stats[best_replica]["in_flight"] += 1
+            return best_replica
+    
+    async def release(self, replica: str, latency: float):
+        """Marca el request como terminado y registra su latencia."""
+        async with self._lock:
+            stats = self.replica_stats[replica]
+            stats["in_flight"] -= 1
+            stats["total_latency"] += latency
 
 class LLMCache:
     """Cache LRU con invalidación por TTL y similar hash."""
@@ -308,6 +317,7 @@ class ScalableLLMFramework:
         # 3. Simular llamada al modelo
         # En producción: await call_llm_api(replica, request)
         output = f"[Response from {replica}]"
+        await self.load_balancer.release(replica, time.time() - start_time)
         
         # 4. Guardar en cache
         await self.cache.set(
@@ -330,7 +340,7 @@ class ScalableLLMFramework:
         """Agregar nueva réplica dinámicamente."""
         self.load_balancer.replicas.append(replica_url)
         self.load_balancer.replica_stats[replica_url] = {
-            "requests": 0, "total_latency": 0.0, "errors": 0
+            "requests": 0, "in_flight": 0, "total_latency": 0.0, "errors": 0
         }
         self.load_balancer.request_counts[replica_url] = 0
     
@@ -391,7 +401,7 @@ class GoodLLMServer:
         self.model = load_model()  # Solo el modelo, sin estado</code></pre>
 <h3>Error 2: No Usar Caching</h3>
 <p><strong>El problema:</strong> Cada request va al modelo, aunque sean prompts idénticos o muy similares. Esto es como si en ese restaurante de Paloquemao usted hicieran la arepa desde cero cada vez que alguien pide arepa, aunque ya tienen una hecha.</p>
-<p><strong>La solución:</strong> Implementar cache de respuestas. Para prompts determinísticos (temperature=0), el cache puede cubrir hasta el 80-90% de requests en producción. Para prompts con variación, usar cache semántico con embeddings.</p>
+<p><strong>La solución:</strong> Implementar cache de respuestas. Para prompts determinísticos (temperature=0), el cache puede absorber una fracción grande de los requests; cuánto depende del workload (alto en FAQs y soporte, casi nulo en chat abierto). Para prompts con variación, usar cache semántico con embeddings.</p>
 <pre><code class="language-python"># ❌ MAL: Sin cache, todo al modelo
 async def bad_generate(prompt, model):
     return await model.predict(prompt)
@@ -431,12 +441,14 @@ class SmartLoadBalancer:
         self.latencies: Dict[str, float] = {r: 1.0 for r in replicas}
     
     def get(self) -> str:
-        # Elegir réplica con menor (in_flight / latency)
+        # Elegir réplica con menor tiempo de espera esperado: (in_flight + 1) x latencia
         scores = {
-            r: self.in_flight[r] / self.latencies[r]
+            r: (self.in_flight[r] + 1) * self.latencies[r]
             for r in self.replicas
         }
-        return min(scores, key=scores.get)
+        best = min(scores, key=scores.get)
+        self.in_flight[best] += 1
+        return best
     
     def record_result(self, replica: str, latency: float):
         # Actualizar latencia EMA para próxima decisión
@@ -460,12 +472,13 @@ class SmartLoadBalancer:
         self.queue: asyncio.PriorityQueue = asyncio.PriorityQueue()
         self.active_requests = 0
         self.max_concurrent = 100
+        self.scaled = False  # escalar una sola vez por spike
     
     async def handle_spike(self, requests: List[Request]):
         # Asignar prioridades (menor número = mayor prioridad)
         for i, req in enumerate(requests):
             priority = len(req.prompt) // 100  # Prompts más cortos = mayor prioridad
-            await self.queue.put((priority, req))
+            await self.queue.put((priority, i, req))  # i desempata sin comparar Requests
         
         # Procesar con límite de concurrencia
         workers = [
@@ -477,14 +490,15 @@ class SmartLoadBalancer:
     async def _process_queue(self):
         while True:
             try:
-                priority, request = self.queue.get_nowait()
+                priority, _, request = self.queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
             
             self.active_requests += 1
             try:
                 # Scale out si estamos muy cargados
-                if self.active_requests > self.max_concurrent * 0.8:
+                if self.active_requests > self.max_concurrent * 0.8 and not self.scaled:
+                    self.scaled = True
                     await self.framework.scale_out(factor=2)
                 
                 result = await self.framework.generate(request)

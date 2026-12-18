@@ -119,7 +119,7 @@ nav {
 
   <article class="article-body">
 <h2>🌮 Intro Colombiana</h2>
-<p>Mire, parce, la cosa es así: usted tiene su sistema de LLM funcionando bonito, respondiendo запросы, los usuarios felices. Pero cuando llega la cuenta del cloud a fin de mes... ahí sí que uno se pone pálido, porque resulta que cada request le está costando <span class="usd">$</span>0.002, y con un millón de requests al día, eso son <span class="usd">$</span>2,000 diarios. Al mes, <span class="usd">$</span>60,000. En un año, casi un millón de pesos... bueno, no, en dólares. Y eso que estamos hablando de números pequeños.</p>
+<p>Mire, parce, la cosa es así: usted tiene su sistema de LLM funcionando bonito, respondiendo requests, los usuarios felices. Pero cuando llega la cuenta del cloud a fin de mes... ahí sí que uno se pone pálido, porque resulta que cada request le está costando <span class="usd">$</span>0.002, y con un millón de requests al día, eso son <span class="usd">$</span>2,000 diarios. Al mes, <span class="usd">$</span>60,000. En un año, más de setecientos mil dólares. Y eso que estamos hablando de números pequeños.</p>
 <p>El 90% de los equipos no miden el costo por request, no usan quantization, y no optimizan batching. El 10% que sí lo hace está ahorrando 10x, 20x, a veces 100x en costos de inferencia. Hoy le voy a mostrar cómo ese 10% lo hace, con código de verdad, mates claros, y errores comunes que le van a ahorrar muchos dolores de cabeza y muchos billetes.</p>
 <hr>
 <h2>📐 La Matemática del Costo de Inferencia</h2>
@@ -132,11 +132,11 @@ nav {
 <li><strong>Costo de latencia:</strong> Tiempo de ejecución = dinero en servidores ocupados</li>
 </ul>
 <p>La matemática clave del KV cache:</p>
-<p><strong>KV_cache_size = 2 × n_layers × n_heads × head_dim × seq_len × bytes_per_param</strong></p>
+<p><strong>KV_cache_size = 2 × n_layers × n_heads × head_dim × seq_len × bytes_por_elemento</strong></p>
 <p>Para GPT-3 (175B params, 96 layers, 96 heads, 128 head_dim):</p>
-<p><strong>KV_cache por token = 2 × 96 × 96 × 128 × 2 bytes (fp16) ≈ 48 MB por token</strong></p>
-<p>¡Ojo! Eso es 48 MB SOLO para el KV cache de un solo token. Con un contexto de 2048 tokens:</p>
-<p><strong>2048 × 48 MB ≈ 98 GB</strong></p>
+<p><strong>KV_cache por token = 2 × 96 × 96 × 128 × 2 bytes (fp16) ≈ 4.7 MB por token</strong></p>
+<p>¡Ojo! Eso es 4.7 MB SOLO para el KV cache de un solo token. Con un contexto de 2048 tokens:</p>
+<p><strong>2048 × 4.7 MB ≈ 9.7 GB</strong></p>
 <p>Solo en KV cache. Por request. Eso es una locura, parcero.</p>
 <hr>
 <h2>🔧 Advanced Cost Optimization Techniques</h2>
@@ -173,28 +173,27 @@ class QuantizationManager:
     def int4_quantize(weights: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Quantize a int4 con scaling factors."""
         scales = weights.abs().max(dim=-1, keepdim=True).values / 7.0
-        quantized = (weights / scales).round().clamp(-7, 7).to(torch.int4)
+        quantized = (weights / scales).round().clamp(-7, 7).to(torch.int8)  # PyTorch no tiene int4 nativo: en producción se empaquetan 2 valores por byte
         
         return quantized, scales
     
     @staticmethod
     def nf4_quantize(weights: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, List[float]]:
-        """NF4: 4-bit normalized float - mejor para distribución normal."""
-        # 16 niveles NF4
-        nf4_levels = [0.0, 0.0121, 0.0243, 0.0368, 0.0494, 0.0622, 0.0752, 0.0885,
-                      0.1021, 0.1161, 0.1307, 0.1459, 0.1619, 0.1789, 0.1972, 0.2197]
+        """NF4: 4-bit NormalFloat (QLoRA) - niveles pensados para pesos ~ normales."""
+        # 16 niveles NF4 en [-1, 1] (asimétricos, con un 0 exacto)
+        nf4_levels = torch.tensor([
+            -1.0, -0.6962, -0.5251, -0.3949, -0.2844, -0.1848, -0.0911, 0.0,
+            0.0796, 0.1609, 0.2461, 0.3379, 0.4407, 0.5626, 0.7230, 1.0
+        ])
         
-        scales = weights.abs().max(dim=-1, keepdim=True).values / 0.2197
+        # Normalizar por absmax -> valores en [-1, 1]
+        scales = weights.abs().max(dim=-1, keepdim=True).values
         normalized = weights / scales
         
         # Asignar al nivel NF4 más cercano
-        indices = torch.zeros_like(weights, dtype=torch.uint8)
-        for i, level in enumerate(nf4_levels):
-            mask = (normalized >= level - 0.006 if i > 0 else normalized >= level - 0.1) & \
-                   (normalized < level + 0.006 if i < len(nf4_levels) - 1 else normalized <= level + 0.1)
-            indices[mask] = i
+        indices = (normalized.unsqueeze(-1) - nf4_levels).abs().argmin(dim=-1).to(torch.uint8)
         
-        return indices, scales, nf4_levels
+        return indices, scales, nf4_levels.tolist()
 
 class KVCacheOptimizer:
     """Optimización del KV cache para reducir uso de memoria 10x."""
@@ -271,26 +270,25 @@ class SpeculativeDecoding:
             with torch.no_grad():
                 target_logits = self.target(x_draft)
             
-            # 3. Accept o reject cada token
+            # 3. Verificación (greedy): aceptar mientras el draft coincida con el target.
+            # target_logits[offset + i] predice el token que sigue a x_draft[:offset + i + 1]
+            offset = x.shape[-1] - 1
             accepted = []
             for i, draft_tok in enumerate(draft_tokens):
-                target_tok = target_logits[i].argmax().item()
-                # Accept si son iguales o si la probabilidad del draft > threshold
-                draft_prob = F.softmax(target_logits[i], dim=-1)[draft_tok].item()
-                if draft_tok == target_tok or draft_prob > 0.5:
+                target_tok = target_logits[offset + i].argmax().item()
+                if draft_tok == target_tok:
                     accepted.append(draft_tok)
                 else:
                     accepted.append(target_tok)
                     break  # A partir de aquí, el target tiene la razón
+            else:
+                # Todos aceptados: el target regala un token extra
+                accepted.append(target_logits[-1].argmax().item())
             
             generated.extend(accepted)
             
-            # 4. Si todos aceptados, continuar
-            if len(accepted) == self.gamma:
-                x = x_draft  # Continuar con draft
-            else:
-                # Añadir token del target que difirió
-                x = torch.cat([x, torch.tensor([[accepted[-1]]])], dim=-1)
+            # 4. Continuar desde lo aceptado (misma salida que el target solo)
+            x = torch.cat([x, torch.tensor([accepted])], dim=-1)
         
         return generated
 
@@ -337,7 +335,7 @@ class BatchOptimizer:
         
         # Costo relativo: menor batch_size = mayor costo por token
         base_cost = 1.0
-        batched_cost = base_cost / (batch_size ** 0.2)  # Empirically ~1/sqrt(batch)
+        batched_cost = base_cost / (batch_size ** 0.2)  # Modelo ilustrativo (no medido): ahorro ∝ batch^0.2
         
         total_cost_no_batch = n_requests * (avg_input_tokens + avg_output_tokens) * base_cost
         total_cost_batch = n_requests * (avg_input_tokens + avg_output_tokens) * batched_cost
@@ -363,24 +361,27 @@ class LLMCostOptimizer:
     
     def quantize_model(self, model: torch.nn.Module) -> torch.nn.Module:
         """Aplica quantization al modelo completo."""
+        for p in model.parameters():
+            p.requires_grad_(False)  # los pesos cuantizados (enteros) no se entrenan
+        
         if self.config.quantization == "int8":
             for name, param in model.named_parameters():
                 if "weight" in name:
                     param.data, scales = self.quant_manager.int8_quantize(param.data)
                     # Guardar scales para dequantize después
-                    model.register_buffer(f"{name}_scale", scales)
+                    model.register_buffer(f"{name.replace('.', '_')}_scale", scales)
         
         elif self.config.quantization == "int4":
             for name, param in model.named_parameters():
                 if "weight" in name:
                     param.data, scales = self.quant_manager.int4_quantize(param.data)
-                    model.register_buffer(f"{name}_scale", scales)
+                    model.register_buffer(f"{name.replace('.', '_')}_scale", scales)
         
         elif self.config.quantization == "nf4":
             for name, param in model.named_parameters():
                 if "weight" in name:
                     param.data, scales, levels = self.quant_manager.nf4_quantize(param.data)
-                    model.register_buffer(f"{name}_scale", scales)
+                    model.register_buffer(f"{name.replace('.', '_')}_scale", scales)
         
         return model
     
@@ -399,7 +400,7 @@ class LLMCostOptimizer:
                 )
                 metrics["prefix_caching_savings"] = saved
             
-            metrics["optimized_size"] = keys_opt.numel() * 2 * 1  # int4
+            metrics["optimized_size"] = keys_opt.numel() * 2 * 1  # si guardáramos K y V en int8 (1 byte)
             metrics["compression_ratio"] = metrics["original_size"] / max(metrics["optimized_size"], 1)
         else:
             keys_opt, values_opt = keys, values
@@ -411,7 +412,7 @@ class LLMCostOptimizer:
     def calculate_cost_per_request(self, input_tokens: int, output_tokens: int,
                                     use_cache: bool = False) -> Dict[str, float]:
         """Calcula costo real por request con todas las optimizaciones."""
-        # Base: $0.002 por 1K tokens (precio ejemplo GPT-4)
+        # Base: $0.002 por 1K tokens (precio ilustrativo, no es el de un modelo real)
         base_rate = 0.002 / 1000
         
         base_cost = (input_tokens + output_tokens) * base_rate
@@ -472,7 +473,7 @@ def demo_cost_optimization():
     
     print(f"Costo base total: ${total_base:.2f}")
     print(f"Costo optimizado total: ${total_opt:.2f}")
-    print(f"Ahorro: ${total_base - total_opt:.2f} ({(total_base/total_opt - 1)*100:.1f}% menos)")
+    print(f"Ahorro: ${total_base - total_opt:.2f} ({(1 - total_opt/total_base)*100:.1f}% menos)")
     
     # Estimar ahorros con batching
     batch_savings = optimizer.batch_optimizer.estimate_cost_savings(
@@ -489,7 +490,7 @@ demo_cost_optimization()</code></pre>
 <hr>
 <h2>⚠️ Los 3 Errores Más Comunes (y Sus Arreglos)</h2>
 <h3>Error 1: No Medir el Costo Por Request</h3>
-<p><strong>El problema:</strong> La mayoría de equipos no tienen ni idea de cuánto les cuesta cada request. Saben el costo mensual total del cloud, pero no el costo por request individual. Esto es como saber que su restaurante gasta $10,000 en ingredientes al mes pero no saber cuánto le cuesta preparar cada plato. Imposible optimizar sin esta visibilidad.</p>
+<p><strong>El problema:</strong> La mayoría de equipos no tienen ni idea de cuánto les cuesta cada request. Saben el costo mensual total del cloud, pero no el costo por request individual. Esto es como saber que su restaurante gasta <span class="usd">$</span>10,000 en ingredientes al mes pero no saber cuánto le cuesta preparar cada plato. Imposible optimizar sin esta visibilidad.</p>
 <p><strong>La solución:</strong> Instrumentar cada request con costo calculado. Guardar métricas por request: tokens input, tokens output, latency, y costo estimado. Agregar a dashboards para ver tendencias.</p>
 <pre><code class="language-python"># ❌ MAL: Sin medición de costos
 async def bad_generate(request):
@@ -523,16 +524,16 @@ async def good_generate(request, cost_tracker):
     
     return result</code></pre>
 <h3>Error 2: No Usar Quantization</h3>
-<p><strong>El problema:</strong> Usar modelos en fp16 o fp32 cuando no es necesario. Un modelo de 70B parámetros en fp16 ocupa ~140GB de VRAM. En int8 ocupa ~70GB. En int4 ocupa ~35GB. El mismo modelo, 4x menos memoria, y la diferencia de calidad para la mayoría de aplicaciones es negligible.</p>
-<p><strong>La solución:</strong> Cuantizar! Empezar con int8 que tiene mínimo impacto en calidad. Si se necesita más ahorro, int4 con calibration dataset. Para cosas muy sensibles a calidad, nf4 que es mejor para distribuciones normales.</p>
+<p><strong>El problema:</strong> Usar modelos en fp16 o fp32 cuando no es necesario. Un modelo de 70B parámetros en fp16 ocupa ~140GB de VRAM. En int8 ocupa ~70GB. En int4 ocupa ~35GB. El mismo modelo, 4x menos memoria, y la diferencia de calidad suele ser pequeña, pero hay que medirla en tu caso (en int4 puede notarse).</p>
+<p><strong>La solución:</strong> ¡Cuantizar! Empezar con int8 que tiene mínimo impacto en calidad. Si se necesita más ahorro, int4 con calibration dataset. Para cosas muy sensibles a calidad, nf4 que es mejor para distribuciones normales.</p>
 <pre><code class="language-python"># ❌ MAL: fp16 sin razón
 model = load_model("llama-70b", precision="fp16")  # 140GB VRAM
 
 # ✅ BIEN: Quantized appropriately
 model = load_model("llama-70b", precision="int4", calibration_data=calib_dataset)
-# 35GB VRAM - 4x menos, mismo throughput 4x mayor</code></pre>
+# ~35GB de pesos: 4x menos memoria (el throughput mejora si el decode está limitado por memoria, no 4x garantizado)</code></pre>
 <h3>Error 3: No Optimizar Batching</h3>
-<p><strong>El problema:</strong> Procesar requests de uno en uno cuando podrían ir en batch. Si tiene 32 requests de 100 tokens cada uno, procesarlos por separado significa 32 × 100 = 1600 operaciones de atención. Procesarlos en batch de 32 es UNA operación de atención de 3200 tokens, más eficiente por el parallelismo de GPU.</p>
+<p><strong>El problema:</strong> Procesar requests de uno en uno cuando podrían ir en batch. Si tiene 32 requests de 100 tokens cada uno, procesarlos por separado significa 32 forward passes separados. Procesarlos en batch de 32 es UN forward pass con 32 secuencias en paralelo: los pesos del modelo se leen de memoria una sola vez para las 32 en lugar de 32 veces, y la GPU se aprovecha mucho mejor.</p>
 <p><strong>La solución:</strong> Implementar dynamic batching: agrupar requests por longitud similar para minimizar padding waste. Usar prefixed batching para requests con prefijos comunes.</p>
 <pre><code class="language-python"># ❌ MAL: Un request a la vez
 async def bad_serve(request):
@@ -550,18 +551,18 @@ async def good_serve(requests: List[Request]):
     all_results = []
     for batch in batches:
         # Procesar batch completo
-        results = await model.generate_batch([r.prompt for r in batch])
+        results = await model.generate_batch([r["input_ids"] for r in batch])
         all_results.extend(results)
     
     return all_results</code></pre>
 <hr>
 <h2>📊 Cuantificación del Ahorro</h2>
-<p>Vamos a poner números reales con un ejemplo de producción:</p>
+<p>Vamos a poner números con un ejemplo ilustrativo de producción (los factores de ahorro son supuestos, no mediciones: dependen de tu modelo, hardware y workload):</p>
 <ul>
 <li><strong>Requests por día:</strong> 1,000,000</li>
 <li><strong>Tokens input promedio:</strong> 500</li>
 <li><strong>Tokens output promedio:</strong> 150</li>
-<li><strong>Costo base por 1K tokens:</strong> $0.002</li>
+<li><strong>Costo base por 1K tokens:</strong> <span class="usd">$</span>0.002</li>
 </ul>
 <p><strong>Sin optimización:</strong></p>
 <p>1M × (500 + 150) × <span class="usd">$</span>0.002/1000 = <span class="usd">$</span>1,300/día = <span class="usd">$</span>39,000/mes</p>
@@ -574,11 +575,11 @@ async def good_serve(requests: List[Request]):
 <p>Factor combinado: 0.25 × 0.6 × 0.67 ≈ 0.10</p>
 <p>1M × (500 + 150) × <span class="usd">$</span>0.002/1000 × 0.10 = <span class="usd">$</span>130/día = <span class="usd">$</span>3,900/mes</p>
 <p><strong>Ahorro: <span class="usd">$</span>35,100/mes = <span class="usd">$</span>421,200/año</strong></p>
-<p>Eso es lo que el 10% está haciendo, parce. $400k al año en su bolsillo.</p>
+<p>Eso es lo que el 10% está haciendo, parce. <span class="usd">$</span>400k al año en su bolsillo.</p>
 <hr>
 <h2>🏁 Resumen y Cierre Colombiano</h2>
 <p>Mire, la historia es sencilla: el 90% no mide costos, no quantiza, y no optimiza batching. El 10% que sí lo hace está pagando 10x menos por la misma calidad de servicio. La matemática es clara, el código está ahí, y los errores son evitables.</p>
-<p>No tiene excusa. Empiece midiendo costos por request HOY. Si no sabe cuánto le cuesta cada request, no puede优化的 nada. Luego quantice — int8 es el mínimo, int4 es el sweet spot. Finalmente, implemente batching dinámico.</p>
+<p>No tiene excusa. Empiece midiendo costos por request HOY. Si no sabe cuánto le cuesta cada request, no puede optimizar nada. Luego quantice — int8 es el mínimo, int4 es el sweet spot. Finalmente, implemente batching dinámico.</p>
 <p>La próxima vez que le llegue la cuenta del cloud, en vez de llorar, mejor sorrija — porque usted va a estar en ese 10% que sabe cómo reducir costos 10x, 20x, a veces 100x.</p>
 <p><strong>Ahí nos vemos, parce.</strong></p>
 <p><em>#365DaysOfAI</em></p>

@@ -69,30 +69,30 @@
 
             <h2>ROME: Rank-One Model Editing</h2>
 
-            <p>ROME es un método para editar conocimientos en LLMs encontrando las capas específicas donde se almacena un hecho y modificando solo esos pesos.</p>
+            <p>ROME es un método para editar conocimientos en LLMs: con causal tracing encuentra la capa MLP intermedia donde se almacena un hecho y modifica solo la matriz de pesos de esa capa con una actualización de rango uno.</p>
 
             <p>La idea central de ROME:</p>
 
             <blockquote>
-                <p>$$W_{new} = W_{old} + \Delta \cdot e_{subject} \cdot e_{relation}^T$$</p>
-                <p>Donde $\Delta$ es el cambio de conocimiento, $e_{subject}$ es el vector de embedding del sujeto, y $e_{relation}$ codifica la relación.</p>
-                <p>Esto modifica UNICAMENTE los pesos relacionados con ese hecho, sin tocar el resto del modelo.</p>
+                <p>$$\hat{W} = W + \frac{(v_* - W k_*)\,(C^{-1}k_*)^T}{(C^{-1}k_*)^T k_*}$$</p>
+                <p>Donde $k_*$ es la activación (key) del sujeto que entra a la MLP de esa capa, $v_*$ es el vector (value) que queremos que la capa produzca para ese sujeto, y $C = K K^T$ es la covarianza de keys de texto general, que ayuda a no pisar otros conocimientos.</p>
+                <p>Es una actualización de rango uno sobre UNA matriz de pesos, y por construcción cumple $\hat{W} k_* = v_*$. No garantiza cero efectos colaterales: por eso hay que medirlos.</p>
             </blockquote>
 
             <p>El proceso ROME:</p>
             <ol>
-                <li><strong>Localización:</strong> Encontrar qué capas almacenan el conocimiento específico</li>
-                <li><strong>Computación:</strong> Calcular el cambio necesario $\Delta$</li>
-                <li><strong>Actualización:</strong> Aplicar el cambio a los pesos con rank-one update</li>
+                <li><strong>Localización:</strong> Encontrar qué capa MLP almacena el conocimiento específico</li>
+                <li><strong>Computación:</strong> Calcular la key $k_*$ y el value $v_*$ que codifican el hecho nuevo</li>
+                <li><strong>Actualización:</strong> Aplicar el rank-one update a los pesos de esa capa</li>
             </ol>
 
-            <h2>MEMIT: Model Editing with Memory and Intermediate Tokens</h2>
+            <h2>MEMIT: Mass-Editing Memory in a Transformer</h2>
 
-            <p>MEMIT extiende ROME para hacer ediciones más robustas y manejar sequences de tokens:</p>
+            <p>MEMIT extiende ROME para editar muchos hechos a la vez (miles en el paper), repartiendo la actualización entre varias capas MLP:</p>
 
             <blockquote>
-                <p>$$W_{memit} = W_{old} + \sum_i \alpha_i \cdot v_i \cdot u_i^T$$</p>
-                <p>Donde múltiples vectores de intervención $v_i, u_i$ se combinan con pesos $\alpha_i$ para una edición más precisa.</p>
+                <p>$$\Delta W = R\,K^T\,(C + K K^T)^{-1}, \qquad R = V - W K$$</p>
+                <p>Donde las columnas de $K$ son las keys de los $n$ hechos a editar, las de $V$ los values deseados, $R$ es el residuo entre lo deseado y lo que la capa produce hoy, y $C$ la covarianza de keys. Es la solución de mínimos cuadrados que ajusta todos los hechos a la vez; el residuo se reparte entre varias capas.</p>
             </blockquote>
 
             <h2>Implementación</h2>
@@ -211,62 +211,52 @@ class ModelEditor:
     def compute_rome_update(
         self,
         layer_idx: int,
-        subject_embeddings: torch.Tensor,
-        target_embeddings: torch.Tensor,
-        relation_embedding: torch.Tensor
+        key: torch.Tensor,
+        value: torch.Tensor
     ) -> torch.Tensor:
         """
-        Computa el rank-one update para ROME
+        Rank-one update para ROME (versión simplificada)
         
-        ΔW = (target - W·subject) · relation^T / ||relation||^2
+        ΔW = (v* - W·k*) · k*^T / ||k*||^2
         
-        Esto fuerza que W·subject = target
+        k* = key: activación del sujeto que entra a la MLP de la capa
+        v* = value: vector que queremos que la MLP produzca para ese sujeto
+        
+        Esto fuerza que (W + ΔW)·k* = v*. El ROME real pondera con la
+        covarianza C de las keys: ΔW = (v* - W·k*)(C^-1 k*)^T / ((C^-1 k*)^T k*)
         """
-        # Obtener pesos de la capa
         W = self._get_layer_weights(layer_idx)
         
-        # W @ subject = prediction actual
-        current_output = W @ subject_embeddings
+        # Residuo: lo que le falta a la salida actual para llegar al valor deseado
+        residual = value - W @ key
         
-        # Diferencia con output deseado
-        delta = target_embeddings - current_output
-        
-        # Normalizar por relation embedding
-        relation_norm = torch.norm(relation_embedding) ** 2 + 1e-8
-        
-        # Rank-one update
-        delta_W = torch.outer(delta, relation_embedding) / relation_norm
-        
-        return delta_W
+        return torch.outer(residual, key) / (key @ key + 1e-8)
     
     def compute_memit_update(
         self,
         layer_idx: int,
-        subject_embeddings: torch.Tensor,
-        multi_token_targets: List[torch.Tensor],
-        relation_embeddings: List[torch.Tensor]
+        keys: torch.Tensor,
+        values: torch.Tensor,
+        reg: float = 1e-2
     ) -> torch.Tensor:
         """
-        MEMIT: múltiples rank-one updates combinados
+        MEMIT: edita muchos hechos a la vez resolviendo mínimos cuadrados
         
-        W_new = W_old + Σ α_i · v_i · u_i^T
+        ΔW = R K^T (reg·I + K K^T)^-1,   con R = V - W K
+        
+        K: (d, n) keys de los n hechos; V: (d, n) valores deseados.
+        (MEMIT real usa la covarianza C de las keys en lugar de reg·I y reparte
+        el residuo R entre varias capas.)
         """
         W = self._get_layer_weights(layer_idx)
+        K = keys.T    # (d, n)
+        V = values.T  # (d, n)
         
-        total_update = torch.zeros_like(W)
+        R = V - W @ K
+        n = K.shape[1]
         
-        for target, relation in zip(multi_token_targets, relation_embeddings):
-            current = W @ subject_embeddings
-            delta = target - current
-            
-            relation_norm = torch.norm(relation) ** 2 + 1e-8
-            update = torch.outer(delta, relation) / relation_norm
-            
-            # Ponderación por posición del token
-            alpha = 1.0 / (len(multi_token_targets) + 1e-8)
-            total_update += alpha * update
-        
-        return total_update
+        # (reg·I_d + K K^T)^-1 K == K (reg·I_n + K^T K)^-1  -> invertimos n x n
+        return R @ torch.linalg.solve(reg * torch.eye(n) + K.T @ K, K.T)
     
     def apply_rome_edit(
         self,
@@ -274,7 +264,7 @@ class ModelEditor:
         layer_idx: Optional[int] = None
     ) -> EditingResult:
         """
-        Aplica编辑 ROME a una capa específica
+        Aplica una edición ROME a una capa específica
         """
         # Si no se especifica capa, localizarla
         if layer_idx is None:
@@ -292,9 +282,8 @@ class ModelEditor:
         # Computar update
         update = self.compute_rome_update(
             layer_idx,
-            edit.subject_tokens,
-            edit.target_tokens,
-            edit.relation
+            original_subject,                       # key k*
+            self._get_target_embeddings(edit)[0]    # value v*
         )
         
         # Aplicar
@@ -326,7 +315,7 @@ class ModelEditor:
         layer_indices: Optional[List[int]] = None
     ) -> EditingResult:
         """
-        Aplica编辑 MEMIT en múltiples capas
+        Aplica una edición MEMIT en múltiples capas
         """
         if layer_indices is None:
             layer_indices = self.locate_knowledge(
@@ -335,24 +324,22 @@ class ModelEditor:
                 method='causal'
             )
         
-        # Obtener todos los embeddings para cada token
-        subject_embs = self._get_subject_embeddings(edit)
-        target_embs = self._get_target_embeddings(edit)
-        relation_embs = self._get_relation_embeddings(edit)
-        
-        all_updates = []
+        # Una key y un value por cada hecho a editar
+        keys = self._get_subject_embeddings(edit)
+        values = self._get_target_embeddings(edit)
         
         for layer_idx in layer_indices:
-            update = self.compute_memit_update(
-                layer_idx,
-                subject_embs,
-                target_embs,
-                relation_embs
-            )
+            update = self.compute_memit_update(layer_idx, keys, values)
             
             W = self._get_layer_weights(layer_idx)
             self._set_layer_weights(layer_idx, W + update)
-            all_updates.append(update)
+            self.edit_history.append({
+                'layer': layer_idx,
+                'subject': edit.subject,
+                'old_weights': W,
+                'new_weights': W + update,
+                'timestamp': 'now'
+            })
         
         side_effects = self.evaluate_side_effects(edit)
         
@@ -429,16 +416,12 @@ class ModelEditor:
         return torch.randn(4096)
     
     def _get_subject_embeddings(self, edit: EditTarget) -> torch.Tensor:
-        """Obtiene embeddings para cada token del subject"""
+        """Obtiene una key por hecho a editar: (n, d)"""
         return torch.randn(len(edit.subject_tokens), 4096)
     
-    def _get_target_embeddings(self, edit: EditTarget) -> List[torch.Tensor]:
-        """Obtiene embeddings para cada token del target"""
-        return [torch.randn(4096) for _ in edit.target_tokens]
-    
-    def _get_relation_embeddings(self, edit: EditTarget) -> List[torch.Tensor]:
-        """Obtiene embeddings para la relación"""
-        return [torch.randn(4096) for _ in edit.target_tokens]
+    def _get_target_embeddings(self, edit: EditTarget) -> torch.Tensor:
+        """Obtiene el value deseado para cada key: (n, d)"""
+        return torch.randn(len(edit.subject_tokens), 4096)
     
     def _find_mlp_layer(self) -> int:
         """Encuentra índice de capa MLP típica"""
@@ -493,7 +476,7 @@ class KnowledgeGraphEditor:
         # 3. Verificar consistencia
         if not self._verify_consistency(subject, relation, new_target):
             # Rollback si hay inconsistencia
-            self.editor.rollback()
+            self.editor.rollback(steps=len(result.affected_layers))
             self.knowledge_graph[(subject, relation)] = old_target
             result.success = False
         
@@ -567,14 +550,14 @@ if __name__ == "__main__":
 
             <blockquote class="error">
                 <h3>Error 1: No editar y dejar errores factuales</h3>
-                <p>El 75% de las implementaciones simplemente aceptan que el modelo tiene errores y punto. No hacen nada. El modelo sigue diciendo que Obama fundó Facebook o que el iPhone salió en 2005. Esto destruye la confianza del usuario.</p>
+                <p>Muchas implementaciones simplemente aceptan que el modelo tiene errores y punto. No hacen nada. El modelo sigue diciendo que Obama fundó Facebook o que el iPhone salió en 2005. Esto destruye la confianza del usuario.</p>
                 <p><strong>Fix:</strong> Implementar pipeline de detección y corrección de errores factuales. Cuando detectas un error, edítalo. No esperes a que el modelo "aprenda" solito — eso no va a pasar.</p>
             </blockquote>
 
             <blockquote class="error">
                 <h3>Error 2: No entender qué método de editing usar</h3>
                 <p>ROME, MEMIT, KN, ft, MEND... cada método tiene sus casos de uso. Usar ROME para editar conocimiento que requiere cambios en múltiples capas es suboptimal. Usar fine-tuning completo cuando solo necesitas cambiar un fact es overkill.</p>
-                <p><strong>Fix:</strong> Entender la diferencia: ROME es surgical para hechos únicos, MEMIT es para secuencias y cambios multi-capa, fine-tuning es cuando no hay alternativa. Empezar por lo más simple.</p>
+                <p><strong>Fix:</strong> Entender la diferencia: ROME es surgical para hechos únicos, MEMIT es para muchas ediciones a la vez repartidas en varias capas, fine-tuning es cuando no hay alternativa. Empezar por lo más simple.</p>
             </blockquote>
 
             <blockquote class="error">
@@ -597,7 +580,7 @@ if __name__ == "__main__":
             <ul>
                 <li><strong>Model Editing</strong> permite cambiar hechos específicos sin reentrenar todo</li>
                 <li><strong>ROME</strong> usa rank-one updates para ediciones quirúrgicas</li>
-                <li><strong>MEMIT</strong> extiende ROME para múltiples capas y tokens</li>
+                <li><strong>MEMIT</strong> extiende ROME para editar muchos hechos a la vez en varias capas</li>
                 <li><strong>Siempre evaluar</strong> efficacy, generalization, locality y fluency</li>
                 <li><strong>Rollback</strong> está disponible si el editing introduce side effects</li>
                 <li><strong>KG + Model</strong> integration mantiene consistencia</li>

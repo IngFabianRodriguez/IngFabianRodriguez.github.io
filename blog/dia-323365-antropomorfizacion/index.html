@@ -119,7 +119,7 @@ nav {
 
 <article class="article-body">
 <h2>LLM Interpretability: Lo Que El 90% No Se Pregunta</h2>
-<p>Qué tal parcero, hoy 19 de noviembre de 2026, Día 323 del #365DaysOfAI. Mientras la mayoría solo ve el output del modelo como una caja negra — "funciona" o "no funciona" — hay un 10% que está tratando de entender qué está pasando adentro. Hoy nous vamos a ese lado: LLM interpretability, feature attribution, activation analysis, y probing classifiers. Porque si no entiendes tu modelo, no puedes confiar en él, ni debuguearlo, ni mejorarlo de manera informada. Eso es lo que hoof hoy.</p>
+<p>Qué tal parcero, hoy 19 de noviembre de 2026, Día 323 del #365DaysOfAI. Mientras la mayoría solo ve el output del modelo como una caja negra — "funciona" o "no funciona" — hay un 10% que está tratando de entender qué está pasando adentro. Hoy nos vamos a ese lado: LLM interpretability, feature attribution, activation analysis, y probing classifiers. Porque si no entiendes tu modelo, no puedes confiar en él, ni debuguearlo, ni mejorarlo de manera informada. Eso es lo que vemos hoy.</p>
 
 <h2>Por Qué Importa La Interpretabilidad</h2>
 <p>Piénsalo así: si tu modelo de lenguaje te dice "Colombia debería cambiar su moneda al euro", puedes aceptar eso como respuesta o puedes preguntarte <em>por qué</em> el modelo dijo eso. Estaba razonando sobre economía? Estaba repitiendo sesgos de los datos de entrenamiento? Estaba siguiendo un patrón que no tiene nada que ver con la realidad colombiana?</p>
@@ -127,17 +127,17 @@ nav {
 <ul>
 <li>El modelo se usa para decisiones médicas o legales</li>
 <li>El modelo muestra comportamiento inesperado en producción</li>
-<li>Necesitas explicar la decisión del modelo a reguladores (Ley 2302 de 2023 en Colombia exige explicabilidad en sistemas automatizados)</li>
+<li>Necesitas explicar la decisión del modelo a reguladores, auditores o clientes</li>
 <li>Quieres mejorar el modelo de manera dirigida en lugar de probar randomicamente</li>
 </ul>
 <p>La interpretabilidad no es solo para investigadores. Es para cualquier engineer que desplegue LLMs en producción y necesite accountability.</p>
 
 <h2>Feature Attribution: Atribuyendo Importancia</h2>
 <p>Feature attribution responde a: <em>qué partes del input son más importantes para la predicción del modelo?</em></p>
-<p>La forma más básica es <strong>saliency maps</strong>, pero en LLMs el input es tokens, no píxeles.所以我们用不同的方法。</p>
+<p>La forma más básica es <strong>saliency maps</strong>, pero en LLMs el input es tokens, no píxeles. Por eso se usan otros métodos.</p>
 
 <h3>1. Attention-based Attribution</h3>
-<p>Los attention weights nos dicen qué tokens enfocó el modelo para generar cada salida:</p>
+<p>Los attention weights nos dicen a qué tokens miró el modelo en cada capa y head. Ojo: es una señal útil pero no una explicación causal de la salida (attention no es explicación):</p>
 <pre><code class="language-python">import torch
 import numpy as np
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -146,9 +146,9 @@ import matplotlib.pyplot as plt
 class AttentionAttributor:
     """Atribución basada en attention weights"""
     
-    def __init__(self, model_name="gpt2"):
-        self.model = AutoModelForCausalLM.from_pretrained(model_name)
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
+    def __init__(self, model=None, tokenizer=None, model_name="gpt2"):
+        self.model = model if model is not None else AutoModelForCausalLM.from_pretrained(model_name)
+        self.tokenizer = tokenizer if tokenizer is not None else AutoTokenizer.from_pretrained(model_name)
         self.model.eval()
     
     def get_attention_weights(self, input_text):
@@ -220,46 +220,44 @@ for token, score in sorted(importance.items(), key=lambda x: -x[1])[:5]:
         self.model = model
         self.tokenizer = tokenizer
     
-    def integrated_gradients(self, input_text, baseline=None, num_steps=50):
+    def integrated_gradients(self, input_text, target_token_idx=None, baseline_embeds=None, num_steps=50):
         """
         Calcula Integrated Gradients para cada token.
         
         La intuición: en lugar de solo ver el gradiente en el input real,
         promediamos gradientes a lo largo del path de interpolation.
+        
+        Los token ids son discretos: no se pueden interpolar ni derivar.
+        El path se construye en el espacio de EMBEDDINGS.
         """
         inputs = self.tokenizer(input_text, return_tensors="pt")
         input_ids = inputs['input_ids']
         tokens = self.tokenizer.convert_ids_to_tokens(input_ids[0])
         
-        # Baseline: input de-reference (puede ser zeros o un prompt neutral)
-        if baseline is None:
-            baseline = torch.zeros_like(input_ids)
+        # Embeddings reales del input: (1, seq_len, d_model)
+        input_embeds = self.model.get_input_embeddings()(input_ids).detach()
         
-        # Generar interpolated inputs
-        alphas = torch.linspace(0, 1, num_steps).reshape(-1, 1, 1)
-        interpolated = baseline + alphas * (input_ids - baseline).unsqueeze(1)
+        # Baseline: embeddings en cero (o los de un prompt neutral de la misma longitud)
+        if baseline_embeds is None:
+            baseline_embeds = torch.zeros_like(input_embeds)
         
-        # Calcular gradientes para cada interpolación
-        gradients = []
-        for i in range(num_steps):
-            interp_input = interpolated[i].requires_grad_(True)
-            outputs = self.model(interp_input)
-            
-            # Get prediction (usamos el logit del token final para clasificadores)
-            prediction = outputs.logits[0, -1].sum()
-            
-            # Backprop
-            grad = torch.autograd.grad(prediction, interp_input)[0]
-            gradients.append(grad[0])
+        # Target: logit del siguiente token (por defecto, el más probable)
+        if target_token_idx is None:
+            with torch.no_grad():
+                target_token_idx = self.model(inputs_embeds=input_embeds).logits[0, -1].argmax().item()
         
-        gradients = torch.stack(gradients)  # (num_steps, seq_len, vocab_size)
+        # Acumular gradientes a lo largo del path baseline -> input
+        total_grads = torch.zeros_like(input_embeds)
+        for alpha in torch.linspace(0, 1, num_steps):
+            interp = (baseline_embeds + alpha * (input_embeds - baseline_embeds)).requires_grad_(True)
+            outputs = self.model(inputs_embeds=interp)
+            target_logit = outputs.logits[0, -1, target_token_idx]
+            total_grads += torch.autograd.grad(target_logit, interp)[0]
         
-        # Promediar gradientes sobre steps
-        avg_gradients = gradients.mean(dim=0)
+        avg_gradients = total_grads / num_steps
         
-        # Multiplying por la diferencia del input
-        input_difference = input_ids.float() - baseline.float()
-        ig_scores = (input_difference * avg_gradients).sum(dim=-1)[0]  # Sum sobre vocab
+        # (x - x') * gradiente promedio, sumado sobre la dimensión del embedding
+        ig_scores = ((input_embeds - baseline_embeds) * avg_gradients).sum(dim=-1)[0]
         
         return dict(zip(tokens, ig_scores.numpy()))
     
@@ -267,31 +265,7 @@ for token, score in sorted(importance.items(), key=lambda x: -x[1])[:5]:
         """
         IG para un token específico como target.
         """
-        inputs = self.tokenizer(input_text, return_tensors="pt")
-        input_ids = inputs['input_ids']
-        tokens = self.tokenizer.convert_ids_to_tokens(input_ids[0])
-        
-        baseline = torch.zeros_like(input_ids)
-        
-        alphas = torch.linspace(0, 1, num_steps)
-        ig_attribution = torch.zeros_like(input_ids, dtype=torch.float)
-        
-        for alpha in alphas:
-            interpolated = baseline + alpha * (input_ids.float() - baseline)
-            interpolated = interpolated.requires_grad_(True)
-            
-            outputs = self.model(interpolated.long())
-            
-            # Focus en el target token
-            target_logit = outputs.logits[0, -1, target_token_idx]
-            
-            self.model.zero_grad()
-            grad = torch.autograd.grad(target_logit, interpolated)[0]
-            ig_attribution += (input_ids.float() - baseline) * grad
-        
-        ig_attribution = ig_attribution / num_steps
-        
-        return dict(zip(tokens, ig_attribution[0].numpy()))
+        return self.integrated_gradients(input_text, target_token_idx=target_token_idx, num_steps=num_steps)
 
 
 # Ejemplo de uso
@@ -454,9 +428,12 @@ class ProbingClassifier:
                 layer_acts = hidden_states[self.layer_to_probe]
                 
                 # Usar representación del [CLS] token o el promedio
-                # Para GPT-style (sin [CLS]), usamos el último token
+                # Para GPT-style (sin [CLS]), usamos el último token REAL
+                # (con padding a la derecha el índice -1 sería un pad;
+                # GPT-2 además necesita tokenizer.pad_token definido)
+                last_idx = inputs["attention_mask"].sum(dim=1) - 1
                 for j in range(layer_acts.shape[0]):
-                    activations.append(layer_acts[j, -1, :].numpy())
+                    activations.append(layer_acts[j, last_idx[j], :].numpy())
         
         return np.array(activations)
     
@@ -560,7 +537,7 @@ class ProbingClassifier:
         num_layers = len(self.model.transformer.h)
         results = []
         
-        for layer in range(num_layers):
+        for layer in range(num_layers + 1):  # hidden_states[0] = embeddings
             self.layer_to_probe = layer
             metrics = self.train_probe(texts, labels)
             results.append({
@@ -645,6 +622,7 @@ print("Detectando conceptos en activaciones de LLM")</code></pre>
         self.model = model
         self.tokenizer = tokenizer
         self.attributor = AttentionAttributor(model, tokenizer)
+        self.ig = IntegratedGradients(model, tokenizer)
         self.activation_analyzer = ActivationAnalyzer(model, tokenizer)
         self.probe_classifier = ProbingClassifier(model, tokenizer)
         self.activation_analyzer.register_hooks()
@@ -665,7 +643,7 @@ print("Detectando conceptos en activaciones de LLM")</code></pre>
         results['attention_attribution'] = self.attributor.compute_token_importance(input_text)
         
         # 2. Integrated gradients
-        results['ig_attribution'] = self.attributor.integrated_gradients(input_text)
+        results['ig_attribution'] = self.ig.integrated_gradients(input_text)
         
         # 3. Activation analysis
         results['layer_activations'] = self.activation_analyzer.get_layer_activations(input_text)
@@ -852,17 +830,17 @@ def basic_interpretability_check(model, tokenizer, concerning_prompts):
         return {
             "attention": bad_attention,
             "anomalous_layers": anomalous_layers,
-            "hypothesis": self._interpret_anomaly(anomalous_layers)
+            "hypothesis": self._interpret_anomaly(anomalous_layers, mean_act)
         }
     
-    def _interpret_anomaly(self, anomalous_layers):
+    def _interpret_anomaly(self, anomalous_layers, mean_act):
         """Interpreta qué significan las capas anómalas"""
         if not anomalous_layers:
             return "No anomaly detected - failure may be in data or architecture"
         
         interpretations = []
         for layer, act in anomalous_layers:
-            if act > mean_act + 2*std_act:
+            if act > mean_act:  # ya sabemos que está a más de 2 std de la media
                 interpretations.append(f"{layer} is over-activating (possible memorization)")
             else:
                 interpretations.append(f"{layer} is under-activating (possible reasoning failure)")
@@ -881,8 +859,8 @@ def basic_interpretability_check(model, tokenizer, concerning_prompts):
 <p>donde $h_{probe,l}$ es el probe entrenado sobre la capa $l$, y el baseline es predict siempre la clase más frecuente.</p>
 
 <p><strong>Information Bottleneck en Layers</strong> — La teoría dice que:</p>
-<p>$$I(X;Z_l) \geq I(Z_{l+1};Z_l) \geq ... \geq I(Z_L;Y)$$</p>
-<p>La información sobre el input $X$ se va comprimiendo a través de las capas hasta llegar a la predicción $Y$. Las capas intermedias $Z_l$ contienen toda la información necesaria para predecir $Y$.</p>
+<p>$$I(X;Z_1) \geq I(X;Z_2) \geq \cdots \geq I(X;Z_L)$$</p>
+<p>Es la desigualdad de procesamiento de datos: la información sobre el input $X$ solo puede mantenerse o decrecer a medida que pasa por las capas $Z_l$ hasta llegar a la predicción $Y$. La hipótesis del information bottleneck (aún debatida para redes profundas) es que ese proceso conserva lo relevante para predecir $Y$ y descarta el resto.</p>
 
 <h2>Resumen y Cierre</h2>
 <p>Bueno Ahí Vamos parcero. LLM Interpretability no es solo para investigadores académicos — es para cualquier engineer que desplegue modelos en producción y necesite accountability. Los tres errores principales:</p>

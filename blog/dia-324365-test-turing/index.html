@@ -119,10 +119,10 @@ nav {
 
 <article class="article-body">
 <h2>LLM Evaluation: Lo Que El 80% Hace Mal</h2>
-<p>Qué tal parcero, hoy 20 de noviembre de 2026, Día 324 del #365DaysOfAI. Ayer aprendimos a entender los modelos internamente con interpretability. Hoy nos enfocamos en algo más práctico pero igual de importante: cómo evaluar LLMs de manera sistemática. Y no, no es solo "le pongo un prompt y veo si responde bien". Eso lo hace el 80%. El 20% usa frameworks como <strong>lm-evaluation-harness</strong>, designa evaluation suites rigurosas, y compara modelos justamente. Hoy nous vamos a ese lado. Eso es lo que hojeamos hoy.</p>
+<p>Qué tal parcero, hoy 20 de noviembre de 2026, Día 324 del #365DaysOfAI. Ayer aprendimos a entender los modelos internamente con interpretability. Hoy nos enfocamos en algo más práctico pero igual de importante: cómo evaluar LLMs de manera sistemática. Y no, no es solo "le pongo un prompt y veo si responde bien". Eso lo hace el 80%. El 20% usa frameworks como <strong>lm-evaluation-harness</strong>, designa evaluation suites rigurosas, y compara modelos justamente. Hoy nos vamos a ese lado. Eso es lo que hojeamos hoy.</p>
 
 <h2>Por Qué La Evaluación Sistemática Importa</h2>
-<p>Imaginen que tienen dos modelos: uno saca 75% en MMLU y otro saca 72%.Cuál es mejor? La respuesta obvia parece ser el primero. Pero qué pasa si:</p>
+<p>Imaginen que tienen dos modelos: uno saca 75% en MMLU y otro saca 72%. Cuál es mejor? La respuesta obvia parece ser el primero. Pero qué pasa si:</p>
 <ul>
 <li>El 75% es solo porque el modelo tiene más parameters pero está memorizando</li>
 <li>El 72% generaliza mejor a tareas no vistas</li>
@@ -130,7 +130,7 @@ nav {
 <li>El de 72% es 10x más rápido y eficiente</li>
 </ul>
 <p>Sin una evaluación sistemática, no pueden tomar esa decisión informadamente. Y en producción, la diferencia entre un modelo que "parece bueno" y uno que realmente es adecuado para su caso de uso puede ser la diferencia entre éxito y fracaso.</p>
-<p>Además, en Colombia la Ley 1585 del 2023 sobre sistemas de inteligencia artificial exige que los sistemas automatizados demuestren suitabilidad para su propósito. Eso requiere metrics quantificables, no intuiciones.</p>
+<p>Además, si el sistema toma decisiones que afectan a personas, tienes que poder demostrar que es adecuado para su propósito. Eso requiere metrics quantificables, no intuiciones.</p>
 
 <h2>lm-evaluation-harness: El Estándar De Facto</h2>
 <p><strong>lm-evaluation-harness</strong> (lm-eval) es una library open-source de EleutherAI que permite evaluar LLMs en más de 60 benchmarks estándar de manera consistente y reproducible. Es lo que usa la comunidad de investigación para comparar modelos.</p>
@@ -157,8 +157,7 @@ lm_eval --model hf \
 
 import lm_eval
 from lm_eval.api.model import LM
-from lm_eval.api.tasks import TaskManager
-from lm_eval.api.registry import ALL_TASKS
+from lm_eval.tasks import TaskManager
 import json
 
 class LM_Evaluator:
@@ -171,7 +170,7 @@ class LM_Evaluator:
     
     def list_available_tasks(self):
         """Lista todas las tasks disponibles"""
-        return list(ALL_TASKS.keys())
+        return list(self.task_manager.all_tasks)
     
     def evaluate(self, tasks, batch_size=8, num_fewshot=None):
         """
@@ -200,11 +199,14 @@ class LM_Evaluator:
         """Parsea resultados de lm-eval a un formato legible"""
         parsed = {}
         for task_name, task_results in results["results"].items():
+            # lm-eval 0.4+ nombra las métricas "<métrica>,<filtro>", ej: "acc,none"
+            def get(key):
+                return task_results.get(f"{key},none", task_results.get(key))
             parsed[task_name] = {
-                "accuracy": task_results.get("acc", None),
-                "accuracy_stderr": task_results.get("acc_stderr", None),
-                "f1": task_results.get("f1", None),
-                "perplexity": task_results.get("perplexity", None),
+                "accuracy": get("acc"),
+                "accuracy_stderr": get("acc_stderr"),
+                "f1": get("f1"),
+                "perplexity": get("perplexity"),
             }
         return parsed
     
@@ -253,7 +255,7 @@ print(f"Total de tasks: {len(tasks)}")
 print(f"Ejemplos: {tasks[:10]}")
 
 # Evaluar en subset común
-common_tasks = ["hellaswag", "mmlu", "truthfulqa", "gsm8k"]
+common_tasks = ["hellaswag", "mmlu", "truthfulqa_mc2", "gsm8k"]
 results = evaluator.evaluate(common_tasks, num_fewshot=5)
 
 print("\n=== RESULTADOS ===")
@@ -713,7 +715,9 @@ class CustomTaskCreator:
     Estructura de una task:
     task_name/
     ├── task.yaml      # Metadata y configuración
-    └── dataset.json   # Datos (prompts y targets)
+    └── dataset.jsonl  # Datos (prompts y targets)
+
+    Se usa con: lm_eval --include_path ./tasks --tasks <task_name>
     """
     
     @staticmethod
@@ -743,31 +747,25 @@ class CustomTaskCreator:
         # Task YAML
         yaml_content = f"""
 task: {name}
-dataset_path: {name}
-dataset_name: null
-test_split: test
-
-num_fewshot: 0
-
+dataset_path: json
 dataset_kwargs:
-  databricks: null
-
+  data_files:
+    test: {task_dir}/dataset.jsonl
+test_split: test
 output_type: multiple_choice
-
-training_split: null
-validation_split: null
+doc_to_text: prompt
+doc_to_choice: choices
+doc_to_target: gold
+num_fewshot: 0
 
 metric_list:
   - metric: acc
-    aggregation:
-      - mean
+    aggregation: mean
     higher_is_better: true
 
 metadata:
+  version: 1.0
   description: {description}
-  tags:
-    - custom
-    - {name}
 """
         with open(f"{task_dir}/task.yaml", "w") as f:
             f.write(yaml_content)
@@ -780,7 +778,6 @@ metadata:
         Crea una task de generación de texto.
         
         Para generación, lm-eval computa:
-        - ROUGE: overlap entre generated y reference
         - BLEU: n-gram precision
         - Exact Match: generated == reference
         """
@@ -795,24 +792,29 @@ metadata:
         # Task YAML
         yaml_content = f"""
 task: {name}
-dataset_path: {name}
-output_type: gen_task
+dataset_path: json
+dataset_kwargs:
+  data_files:
+    test: {task_dir}/dataset.jsonl
+test_split: test
+output_type: generate_until
+doc_to_text: prompt
+doc_to_target: target
+generation_kwargs:
+  until:
+    - "\\n"
+  do_sample: false
 
 metric_list:
-  - metric: rouge
-    aggregation:
-      - mean
-    higher_is_better: true
   - metric: bleu
-    aggregation:
-      - mean
+    aggregation: bleu
     higher_is_better: true
   - metric: exact_match
-    aggregation:
-      - mean
+    aggregation: mean
     higher_is_better: true
 
 metadata:
+  version: 1.0
   description: {description}
 """
         with open(f"{task_dir}/task.yaml", "w") as f:
@@ -824,6 +826,7 @@ metadata:
     def create_colombian_legal_task():
         """
         Crea una task de evaluación legal colombiana.
+        Ejemplo ilustrativo: valida cada respuesta (gold) con un abogado antes de usarla.
         """
         dataset = [
             {
@@ -925,7 +928,7 @@ def quick_benchmark(model_name, tasks=["hellaswag", "mmlu"]):
     )
     
     return {
-        task: results["results"][task]["acc"]
+        task: results["results"][task]["acc,none"]
         for task in tasks
     }</code></pre>
 
@@ -993,7 +996,7 @@ def quick_benchmark(model_name, tasks=["hellaswag", "mmlu"]):
         
         # Extraer solo accuracy
         results[model] = {
-            task: raw_results["results"][task].get("acc", 0) or 0
+            task: raw_results["results"][task].get("acc,none", 0) or 0
             for task in tasks
         }
     
@@ -1019,8 +1022,8 @@ def quick_benchmark(model_name, tasks=["hellaswag", "mmlu"]):
 <p>Es 1 si la predicción es exactamente igual al target, 0 si no.</p>
 
 <p><strong>ROUGE-L</strong> — Longest Common Subsequence entre pred y reference:</p>
-<p>$$ROUGE-L = \frac{LCS(pred, ref)}{len(ref)}$$</p>
-<p>Mide overlap normalizado por la longitud del reference.</p>
+<p>$$\text{ROUGE-L}_{recall} = \frac{LCS(pred, ref)}{len(ref)}$$</p>
+<p>Mide overlap normalizado por la longitud del reference (esta es la versión de recall; la métrica usual combina precision y recall en un F-score).</p>
 
 <p><strong>F1 Score para Multiple Choice</strong>:</p>
 <p>$$F1 = 2 \cdot \frac{precision \cdot recall}{precision + recall}$$</p>

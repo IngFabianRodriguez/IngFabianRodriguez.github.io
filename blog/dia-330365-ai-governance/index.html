@@ -134,10 +134,10 @@ nav {
 <p>Esto es diferente a la representación vectorial continua típica. En una representación binaria:</p>
 <ul>
 <li>El feature F está activo si la activación > threshold</li>
-<li>El feature F está inactivo si la activación < threshold</li>
+<li>El feature F está inactivo si la activación &lt; threshold</li>
 <li>La transición entre estados es sharp, no gradual</li>
 </ul>
-<p>Los investigadores han encontrado que este comportamiento emerge naturalmente en redes entrenadas con regularización. Modelos más pequeños o con más regularización tienden a tener features más discretos.</p>
+<p>Hay indicios de que este comportamiento puede emerger en redes entrenadas con regularización, pero es un área abierta de investigación, no un resultado establecido.</p>
 <pre><code class="language-python">import torch
 import torch.nn as nn
 import numpy as np
@@ -180,7 +180,7 @@ class BinaryFeatureDetector:
             mean = np.mean(feat_acts)
             std = np.std(feat_acts)
             
-            # Calcular bimodality usando el coeficiente de Fisher
+            # Calcular bimodality usando el coeficiente de bimodalidad de Sarle
             # Alto valor = más bimodal (dos picos separados)
             n = len(feat_acts)
             if std > 0:
@@ -192,7 +192,7 @@ class BinaryFeatureDetector:
                 
                 # Número de "modas" aproximadas usando histograma
                 hist, _ = np.histogram(feat_acts, bins=10)
-                n_peaks = sum(1 for i in range(len(hist)-1) 
+                n_peaks = sum(1 for i in range(1, len(hist)-1) 
                              if hist[i] > hist[i-1] and hist[i] > hist[i+1])
             else:
                 kurtosis = 0
@@ -205,7 +205,7 @@ class BinaryFeatureDetector:
                 "kurtosis": kurtosis,
                 "range_ratio": range_ratio,
                 "n_peaks": n_peaks,
-                "is_bimodal": kurtosis > 1.0 and n_peaks >= 2
+                "is_bimodal": self.compute_bimodality_coefficient(feat_acts) > 0.555 and n_peaks >= 2
             }
         
         return results
@@ -213,7 +213,7 @@ class BinaryFeatureDetector:
     def find_binary_features(self, texts: List[str], 
                             layer_name: str,
                             threshold_std: float = 2.0,
-                            threshold_range: float = 5.0) -> List[int]:
+                            threshold_range: float = 2.0) -> List[int]:
         """
         Encuentra features que son aproximadamente binarios.
         
@@ -239,12 +239,14 @@ class BinaryFeatureDetector:
     
     def compute_bimodality_coefficient(self, data: np.ndarray) -> float:
         """
-        Calcula el coeficiente de bimodalidad de Fisher.
+        Calcula el coeficiente de bimodalidad de Sarle:
         
-        Valores > 0.555 indican distribución bimodal.
+        BC = (skewness^2 + 1) / (kurtosis_exceso + 3(n-1)^2 / ((n-2)(n-3)))
+        
+        Valores > 5/9 ≈ 0.555 sugieren distribución bimodal.
         """
         n = len(data)
-        if n < 3:
+        if n < 4:
             return 0.0
         
         mean = np.mean(data)
@@ -259,10 +261,7 @@ class BinaryFeatureDetector:
         kurtosis = np.mean((data - mean)**4) / (std**4) - 3
         
         # Coeficiente de bimodalidad
-        numerator = (skewness**2 + 1) * (kurtosis**2)
-        denominator = (3 * (n - 1)**2) / ((n - 2) * (n - 3))
-        
-        bc = np.sqrt(numerator) / (denominator + 1e-6)
+        bc = (skewness**2 + 1) / (kurtosis + 3 * (n - 1)**2 / ((n - 2) * (n - 3)))
         
         return bc
 
@@ -290,11 +289,8 @@ class BinaryFeatureModel(nn.Module):
         Returns:
             (binary_features, reconstructed_output)
         """
-        # Proyectar a espacio de features
-        features = self.feature_projection(x)
-        
-        # Binarizar usando hard sigmoid + threshold
-        binary_features = (torch.sigmoid(features) > self.threshold).float()
+        # Binarizar (sigmoid + threshold) con straight-through estimator
+        binary_features = self.straight_through_estimator(x)
         
         # Reconstruir (opcional, para autoencoder)
         reconstructed = self.reconstruction(binary_features)
@@ -311,10 +307,10 @@ class BinaryFeatureModel(nn.Module):
         features = torch.sigmoid(self.feature_projection(x))
         binary = (features > self.threshold).float()
         
-        # Backward: usa la señal suave
-        return binary + (features - binary).detach()</code></pre>
+        # Backward: usa la señal suave. Forward = binary, gradiente = el de features
+        return features + (binary - features).detach()</code></pre>
 <hr>
-<h2>📐.binary vs Soft Features</h2>
+<h2>📐 Binary vs Soft Features</h2>
 <p>No todos los features son binarios. Hay un espectro desde puramente continuos hasta puramente binarios. Entender dónde cae cada feature nos ayuda a saber cómo intervenirlos.</p>
 <h3>Tipos de Features</h3>
 <ul>
@@ -363,7 +359,7 @@ class FeatureTypeClassifier:
         skew = stats.skew(activations)
         kurtosis = stats.kurtosis(activations)
         
-        # Detectar si es bimodal usando Hartigan's dip test simplificado
+        # Detectar si es bimodal comparando una mezcla de 2 Gaussianas vs 1 Gaussiana
         is_bimodal = self._is_bimodal(activations)
         
         # Fraction of zeros (sparsity)
@@ -376,7 +372,7 @@ class FeatureTypeClassifier:
         if sparsity > 0.9 and std < 0.1:
             return "sparse"
         
-        if is_bimodal and range_norm > 5:
+        if is_bimodal and range_norm > 2:
             # ¿2 modos bien separados o más?
             n_modes = self._count_modes(activations)
             if n_modes == 2:
@@ -425,7 +421,7 @@ class FeatureTypeClassifier:
         
         # Fit 2 Gaussianas
         res2 = minimize(neg_log_likelihood_2gauss, 
-                       [np.mean(data)-std, std, np.mean(data)+std, std, 0.5],
+                       [np.mean(data)-np.std(data), np.std(data), np.mean(data)+np.std(data), np.std(data), 0.5],
                        bounds=[(data.min(), data.max()), (0.01, data.std()*2)]*2 + [(0.1, 0.9)])
         
         # Si 2 gaussianas_fit es significativamente mejor, es bimodal
@@ -438,7 +434,7 @@ class FeatureTypeClassifier:
         Cuenta el número de modos (picos) en la distribución.
         """
         if bandwidth is None:
-            bandwidth = 0.3 * np.std(data) * (len(data) ** -0.2)
+            bandwidth = 0.3 * (len(data) ** -0.2)  # factor relativo a la std de los datos
         
         # KDE
         kde = stats.gaussian_kde(data, bw_method=bandwidth)
@@ -467,14 +463,14 @@ class FeatureTypeClassifier:
 <h3>Contexto Dependencia</h3>
 <p>Un feature puede ser binario en un contexto pero continuo en otro. Por ejemplo, el feature de "python code" podría ser bimodal cuando el modelo está en modo generación de código pero continuo cuando solo está leyendo código.</p>
 <h3>Superposition Persistente</h3>
-<p>Incluso si individual features son binarios, la superposition significa que cada neurona participa en múltiples features. Jadi una neurona individual puede mostrar comportamiento polifacético aunque cada feature sea binario.</p>
+<p>Incluso si individual features son binarios, la superposition significa que cada neurona participa en múltiples features. Así una neurona individual puede mostrar comportamiento polifacético aunque cada feature sea binario.</p>
 <h3>Noise y Medición</h3>
 <p>Las activaciones tienen ruido de medición. Lo que parece binario podría ser una aproximación ruidosa de un feature verdaderamente continuo.</p>
 <hr>
 <h2>📝 Resumen y Cierre</h2>
 <p>Binary features representa una dirección fascinante en interpretabilidad. La idea de que los modelos representan información de manera parcialmente discreta tiene implicaciones para cómo entendemos, intervenimos, y optimizamos redes neuronales.</p>
 <p>La evidencia sugiere que muchos features en LLMs tienen comportamiento al menos parcialmente binario, especialmente en capas de alto nivel. Esto podría hacer la interpretabilidad más tractable de lo que pensábamos.</p>
-<p>Eso sí, hay que ser cuidadosos. Los features binarios no son toda la historia - el contexto importa, la superposition complica las cosas, y el ruido puede mislead. Pero como aproximación prag马拉, binary features nos da una nueva lens para entender cómo funcionan los modelos.</p>
+<p>Eso sí, hay que ser cuidadosos. Los features binarios no son toda la historia - el contexto importa, la superposition complica las cosas, y el ruido puede mislead. Pero como aproximación pragmática, binary features nos da una nueva lens para entender cómo funcionan los modelos.</p>
 <p>Hemos cubierto mucho terreno en interpretabilidad esta semana: desde el concepto básico hasta features y circuits, hasta superposition y binary features. La semana que viene continuamos explorando otros aspectos de cómo funcionan los LLMs por dentro.</p>
 <p><em>Nos vemos en el Día 331 — Keep learning, keep building.</em></p>
   </article>
