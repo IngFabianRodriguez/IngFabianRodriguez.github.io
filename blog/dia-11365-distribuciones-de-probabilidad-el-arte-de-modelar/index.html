@@ -165,9 +165,9 @@ nav {
 <p>Donde $\mu$ es la media y $\sigma$ la desviación estándar.</p>
 <p><strong>Analogía del tinto</strong>: Imagina que mides cuánto demora cada persona del equipo en tomarse un tinto (café). La mayoría se demora entre 3-5 minutos (la media), pero siempre hay un man que se lo toma en 30 segundos y otro que se demora 15 minutos leyendo Slack. Esa variabilidad es $\sigma$.</p>
 <h3>1.2 Por qué esto importa en producción</h3>
-<p>Cuando entrenas un modelo, estás asumiendo que tus datos vienen de una distribución $P_{train}(X,Y)$. Cuando lo pones en producción, recibes datos de $P_{prod}(X,Y)$. Si $P_{train} &lt; P_{prod}$, tu modelo se cae como casa de naipes.</p>
+<p>Cuando entrenas un modelo, estás asumiendo que tus datos vienen de una distribución $P_{train}(X,Y)$. Cuando lo pones en producción, recibes datos de $P_{prod}(X,Y)$. Si $P_{train} \neq P_{prod}$, tu modelo se cae como casa de naipes.</p>
 <p><strong>Data drift</strong> no es un concepto abstracto. Es la diferencia entre estas distribuciones:</p>
-<p>$$D_{KL}(P_{prod} || P_{train}) = \int P_{prod}(x) \log\frac{P_{prod}(x)}{P_{train}(x)}dx$$</p>
+<p>$$D_{KL}(P_{prod} \,\|\, P_{train}) = \int P_{prod}(x) \log\frac{P_{prod}(x)}{P_{train}(x)}dx$$</p>
 <hr>
 <h2>2. numpy.random: El Martillo (Úsalo Bien o Rómpete el Dedo)</h2>
 <h3>2.1 La Arquitectura Correcta</h3>
@@ -179,9 +179,7 @@ from abc import ABC, abstractmethod
 
 # Configuración de logging production-ready
 logging.basicConfig(
-    level=
-logging.INFO
-,
+    level=logging.INFO,
     format=&#39;%(asctime)s - %(name)s - %(levelname)s - %(message)s&#39;
 )
 logger = logging.getLogger(__name__)
@@ -205,8 +203,8 @@ class DistributionConfig:
     &quot;&quot;&quot;Configuración inmutable para distribuciones.
     
     frozen=True: Inmutabilidad. En threading, esto te salva de race conditions.
-    slots=True: Reduce memoria ~40%. En batch processing con millones de samples,
-               esto es la diferencia entre 2GB y 1.2GB de RAM.
+    slots=True: Reduce el overhead de memoria por instancia (solo importa si
+               creas millones de instancias; para una config única es irrelevante).
     &quot;&quot;&quot;
     seed: int | None
     validate_output: bool = True
@@ -231,8 +229,7 @@ class BaseDistribution(ABC):
         
         if config.log_sampling:
             
-logger.info
-(
+            logger.info(
                 f&quot;Inicializada distribución &#39;{name}&#39; con seed={config.seed}&quot;
             )
     
@@ -262,8 +259,7 @@ logger.info
             
             if self._config.log_sampling:
                 
-logger.info
-(
+                logger.info(
                     f&quot;{self._name}: Generados {size} samples. &quot;
                     f&quot;Stats: μ={samples.mean():.4f}, σ={samples.std():.4f}&quot;
                 )
@@ -329,10 +325,10 @@ class NormalDistribution(BaseDistribution):
         self._sigma: Final[float] = sigma
     
     def _sample_impl(self, size: int) -&gt; np.ndarray:
-        &quot;&quot;&quot;Implementación del sampling usando el Box-Muller optimizado de numpy.
+        &quot;&quot;&quot;Implementación del sampling usando Generator.normal de numpy.
         
-        numpy.random.normal usa el método Box-Muller (o Ziggurat en versiones nuevas),
-        que es O(1) por sample. Mucho más eficiente que métodos de rechazo.
+        Generator.normal usa el algoritmo Ziggurat (el np.random.normal legacy usa Box-Muller polar),
+        que es O(1) amortizado por sample.
         &quot;&quot;&quot;
         return self._rng.normal(loc=self._mu, scale=self._sigma, size=size)
     
@@ -450,8 +446,7 @@ def generate_synthetic_dataset(
         (X, y) donde X son las features e y es el target
     &quot;&quot;&quot;
     
-logger.info
-(f&quot;Generando {n_samples} samples sintéticos&quot;)
+    logger.info(f&quot;Generando {n_samples} samples sintéticos&quot;)
     
     # Features desde la distribución especificada
     X = feature_dist.sample(n_samples)
@@ -468,8 +463,7 @@ logger.info
     y = np.sin(X) + noise
     
     
-logger.info
-(
+    logger.info(
         f&quot;Dataset generado. X stats: μ={X.mean():.4f}, σ={X.std():.4f}. &quot;
         f&quot;y stats: μ={y.mean():.4f}, σ={y.std():.4f}&quot;
     )
@@ -582,7 +576,7 @@ class StatisticalTester:
         
         ¿Cuándo usar cada uno?
         - Shapiro-Wilk: n &lt; 5000, más potente
-        - Kolmogorov-Smirnov: n &gt; 5000, más rápido
+        - Kolmogorov-Smirnov: n &gt; 5000 (el p-value de shapiro en SciPy deja de ser fiable ahí)
         
         Hypothesis Testing 101:
         H₀: Los datos vienen de una distribución normal
@@ -599,7 +593,7 @@ class StatisticalTester:
         if test_type == &#39;shapiro&#39;:
             if len(data) &gt; 5000:
                 self._logger.warning(
-                    f&quot;Shapiro-Wilk con {len(data)} samples puede ser lento. &quot;
+                    f&quot;Shapiro-Wilk con {len(data)} samples: el p-value puede ser impreciso. &quot;
                     f&quot;Considera usar &#39;kstest&#39;&quot;
                 )
             statistic, pvalue = stats.shapiro(data)
@@ -607,6 +601,7 @@ class StatisticalTester:
         
         elif test_type == &#39;kstest&#39;:
             # KS test contra distribución normal con parámetros estimados
+            # (con μ y σ estimados de los mismos datos el p-value sale conservador; ver Lilliefors)
             mean, std = data.mean(), data.std(ddof=1)
             statistic, pvalue = stats.kstest(
                 data,
@@ -629,9 +624,7 @@ class StatisticalTester:
             &#39;alpha&#39;: self._alpha
         }
         
-        self._
-logger.info
-(
+        self._logger.info(
             f&quot;{test_name}: statistic={statistic:.6f}, &quot;
             f&quot;p-value={pvalue:.6f}, conclusion=&#39;{conclusion}&#39;&quot;
         )
@@ -714,9 +707,7 @@ logger.info
             &#39;alpha&#39;: self._alpha
         }
         
-        self._
-logger.info
-(
+        self._logger.info(
             f&quot;{test_name}: t={statistic:.4f}, p={pvalue:.6f}, &quot;
             f&quot;Cohen&#39;s d={cohens_d:.4f}, conclusion=&#39;{conclusion}&#39;&quot;
         )
@@ -781,9 +772,7 @@ logger.info
             scale=sem
         )
         
-        self._
-logger.info
-(
+        self._logger.info(
             f&quot;Intervalo de confianza {confidence*100}%: &quot;
             f&quot;[{ci[0]:.4f}, {ci[1]:.4f}], mean={mean:.4f}&quot;
         )
@@ -805,26 +794,21 @@ def run_ab_test(
     tester = StatisticalTester(alpha=alpha)
     
     
-logger.info
-(f&quot;=== A/B Test: {metric_name} ===&quot;)
+    logger.info(f&quot;=== A/B Test: {metric_name} ===&quot;)
     
-logger.info
-(f&quot;Control: n={len(control)}, μ={control.mean():.4f}&quot;)
+    logger.info(f&quot;Control: n={len(control)}, μ={control.mean():.4f}&quot;)
     
-logger.info
-(f&quot;Treatment: n={len(treatment)}, μ={treatment.mean():.4f}&quot;)
+    logger.info(f&quot;Treatment: n={len(treatment)}, μ={treatment.mean():.4f}&quot;)
     
     # 1. Verificar normalidad
     
-logger.info
-(&quot;\n--- Normality Tests ---&quot;)
+    logger.info(&quot;\n--- Normality Tests ---&quot;)
     norm_control = tester.normality_test(control, test_type=&#39;shapiro&#39;)
     norm_treatment = tester.normality_test(treatment, test_type=&#39;shapiro&#39;)
     
     # 2. T-test (o alternativa no paramétrica si no son normales)
     
-logger.info
-(&quot;\n--- Hypothesis Test ---&quot;)
+    logger.info(&quot;\n--- Hypothesis Test ---&quot;)
     if norm_control.pvalue &lt; alpha.value or norm_treatment.pvalue &lt; alpha.value:
         logger.warning(&quot;Usando Mann-Whitney U test (datos no normales)&quot;)
         statistic, pvalue = stats.mannwhitneyu(control, treatment, alternative=&#39;two-sided&#39;)
@@ -841,8 +825,7 @@ logger.info
         equal_var = levene_p &gt; alpha.value
         
         
-logger.info
-(
+        logger.info(
             f&quot;Levene&#39;s test: p={levene_p:.4f}, &quot;
             f&quot;equal_var={equal_var}&quot;
         )
@@ -855,24 +838,20 @@ logger.info
     
     # 3. Intervalos de confianza
     
-logger.info
-(&quot;\n--- Confidence Intervals ---&quot;)
+    logger.info(&quot;\n--- Confidence Intervals ---&quot;)
     ci_control = tester.confidence_interval(control, confidence=0.95)
     ci_treatment = tester.confidence_interval(treatment, confidence=0.95)
     
     # 4. Resumen ejecutivo
     
-logger.info
-(&quot;\n=== RESUMEN EJECUTIVO ===&quot;)
+    logger.info(&quot;\n=== RESUMEN EJECUTIVO ===&quot;)
     
-logger.info
-(test_result.conclusion)
+    logger.info(test_result.conclusion)
     
     if test_result.pvalue &lt; alpha.value:
         rel_change = (treatment.mean() - control.mean()) / control.mean() * 100
         
-logger.info
-(
+        logger.info(
             f&quot;Cambio relativo: {rel_change:+.2f}% &quot;
             f&quot;({&#39;mejora&#39; if rel_change &gt; 0 else &#39;deterioro&#39;})&quot;
         )
@@ -993,9 +972,7 @@ class AnomalyDetector:
         # Decidir si alertar (respetando cooldown)
         should_alert = False
         if is_anomaly:
-            now = 
-datetime.now
-()
+            now = datetime.now()
             if self._last_alert_time is None:
                 should_alert = True
             else:
@@ -1030,7 +1007,7 @@ datetime.now
         
         return lower, upper
 </code></pre>
-<p><strong>Alivio del Dolor</strong>: Este detector se adapta automáticamente a cambios en la distribución (Black Friday vs 3am). El cooldown previene alert fatigue. El z-score te da severidad cuantitativa.</p>
+<p><strong>Alivio del Dolor</strong>: Este detector se adapta a los cambios graduales de la distribución gracias a la ventana rolling; para separar Black Friday de las 3am necesitas además una ventana por franja horaria (estacionalidad). El cooldown previene alert fatigue. El z-score te da severidad cuantitativa.</p>
 <hr>
 <h2>5. Optimizaciones y Consideraciones de Producción</h2>
 <h3>5.1 Complejidad Computacional</h3>
@@ -1045,7 +1022,7 @@ datetime.now
 <tbody><tr>
 <td><code>np.random.normal(size=n)</code></td>
 <td>$O(n)$</td>
-<td>Ziggurat algorithm, muy optimizado</td>
+<td>Ziggurat en <code>Generator.normal</code> (el legacy <code>np.random.normal</code> usa Box-Muller polar), muy optimizado</td>
 </tr>
 <tr>
 <td><code>stats.norm.pdf(x)</code></td>
@@ -1054,8 +1031,8 @@ datetime.now
 </tr>
 <tr>
 <td><code>stats.shapiro(x)</code></td>
-<td>$O(n^2)$</td>
-<td>Lento para n &gt; 5000</td>
+<td>$O(n \log n)$</td>
+<td>Dominado por el ordenamiento; para n &gt; 5000 el p-value de SciPy deja de ser fiable</td>
 </tr>
 <tr>
 <td><code>stats.kstest(x)</code></td>
@@ -1063,7 +1040,7 @@ datetime.now
 <td>Preferible para n grande</td>
 </tr>
 </tbody></table>
-<p><strong>Lección</strong>: Para n &gt; 5000, usa KS test en lugar de Shapiro-Wilk.</p>
+<p><strong>Lección</strong>: Para n &gt; 5000, el p-value de Shapiro-Wilk en SciPy deja de ser fiable: usa KS (ojo con sus parámetros estimados) o un Q-Q plot.</p>
 <h3>5.2 Memory Footprint</h3>
 <pre><code class="language-python">import sys
 
@@ -1073,6 +1050,7 @@ n = 1_000_000
 # Approach 1: Lista de Python (malo)
 samples_list = [np.random.normal() for _ in range(n)]
 print(f&quot;Lista Python: {sys.getsizeof(samples_list) / 1e6:.2f} MB&quot;)
+print(f&quot;  + objetos float: {n * sys.getsizeof(samples_list[0]) / 1e6:.2f} MB&quot;)
 
 # Approach 2: NumPy array (bueno)
 samples_array = np.random.normal(size=n)
@@ -1084,10 +1062,11 @@ print(f&quot;NumPy float32: {samples_f32.nbytes / 1e6:.2f} MB&quot;)
 </code></pre>
 <p><strong>Output típico</strong>:</p>
 <pre><code class="language-javascript">Lista Python: 8.45 MB
+  + objetos float: 24.00 MB
 NumPy array: 8.00 MB
 NumPy float32: 4.00 MB
 </code></pre>
-<p><strong>Lección</strong>: Para inferencia en producción, considera float32 si la precisión lo permite. 50% menos memoria = más throughput.</p>
+<p><strong>Lección</strong>: La lista de Python pesa en realidad unos 32 MB (8.45 de punteros + 24 de objetos <code>float</code>), cuatro veces el array de NumPy. Para inferencia en producción, considera float32 si la precisión lo permite: 50% menos memoria y, normalmente, más throughput (mídelo en tu caso).</p>
 <h3>5.3 Reproducibilidad: El Santo Grial</h3>
 <pre><code class="language-python">class ReproducibleExperiment:
     &quot;&quot;&quot;Clase base para experimentos reproducibles.
@@ -1104,23 +1083,19 @@ NumPy float32: 4.00 MB
         # Hash de configuración para versioning
         import hashlib
         config_str = f&quot;seed={seed}&quot;
-        self._config_hash = 
-hashlib.md
-5(config_str.encode()).hexdigest()[:8]
+        self._config_hash = hashlib.md5(config_str.encode()).hexdigest()[:8]
         
         # Intentar obtener git commit (opcional)
         try:
             import subprocess
-            result = 
-subprocess.run
-(
+            result = subprocess.run(
                 [&#39;git&#39;, &#39;rev-parse&#39;, &#39;--short&#39;, &#39;HEAD&#39;],
                 capture_output=True,
                 text=True,
                 timeout=1
             )
             self._git_commit = result.stdout.strip() if result.returncode == 0 else &quot;unknown&quot;
-        except:
+        except Exception:
             self._git_commit = &quot;unknown&quot;
         
         # Configurar todas las semillas
@@ -1130,16 +1105,13 @@ subprocess.run
         try:
             import torch
             torch.manual_seed(seed)
-            if 
-torch.cuda.is
-_available():
+            if torch.cuda.is_available():
                 torch.cuda.manual_seed_all(seed)
         except ImportError:
             pass
         
         
-logger.info
-(
+        logger.info(
             f&quot;Experimento inicializado: seed={seed}, &quot;
             f&quot;config_hash={self._config_hash}, git={self._git_commit}&quot;
         )
@@ -1150,9 +1122,7 @@ logger.info
             &#39;seed&#39;: self._seed,
             &#39;config_hash&#39;: self._config_hash,
             &#39;git_commit&#39;: self._git_commit,
-            &#39;timestamp&#39;: 
-datetime.now
-().isoformat(),
+            &#39;timestamp&#39;: datetime.now().isoformat(),
             &#39;numpy_version&#39;: np.__version__,
         }
 </code></pre>

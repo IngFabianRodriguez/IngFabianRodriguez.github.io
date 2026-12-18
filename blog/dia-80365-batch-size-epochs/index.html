@@ -124,7 +124,7 @@ nav {
   <article class="article-body">
 <h2>Introduccion: cuando tu modelo "anda bien" en dev y se muere en prod</h2>
 <p>Tengo una cicatriz que me gusta contar cuando algún practicante me dice que batch size es "un parámetro más de los que se tunean al final". En 2022 un equipo conmigo deployó un modelo de detección de fraude que en notebook corría con <code>batch_size=32</code> y <code>lr=1e-3</code>. Llegamos al cluster de producción con A100s y alguien —no voy a decir quién— dijo "metele <code>batch_size=256</code>, así va más rápido". Se entrenó, los AUC offline salieron bien, se subió el modelo.</p>
-<p>Tres horas después, PagerDuty: AUC en producción cayó a 0.51, aleatorio. ¿Por qué? LR no se escaló. Linear scaling rule violada. La red divergió a algo que parecía "convergido" pero con pesos que colapsaban a predecir la moda. Parce, de una te digo: si no entendés qué pasa cuando cambiás el batch size, no estás entrenando, estás rezando.</p>
+<p>Tres horas después, PagerDuty: AUC en producción cayó a 0.51, aleatorio. ¿Por qué? LR no se escaló. Linear scaling rule violada. La red no divergió: quedó subentrenada (8x menos updates por época con el mismo LR) y colapsó a predecir la moda, algo que en un dataset desbalanceado parece "convergido". Parce, de una te digo: si no entendés qué pasa cuando cambiás el batch size, no estás entrenando, estás rezando.</p>
 <p>Este tema muerde porque toca tres capas: matemática del gradiente, mecánica del DataLoader, y psicología del "anda bien en mi laptop". Y las tres se rompen en producción si las dejás en intuición.</p>
 <h2>1. Que es Batch Size / Epochs? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
@@ -138,8 +138,8 @@ nav {
   <li><strong>Optimizer step</strong> = ajustar la temperatura del horno después de cada hornada según el resultado.</li>
   <li><strong>Learning rate</strong> $\eta$ = cuánto ajustás la temperatura. Si movés el dial 1 grado es chico; si lo movés 50, es brutal y la próxima hornada se te quema toda.</li>
 </ul>
-<p>Ahora, la parte que casi nadie modela: la temperatura del horno NO se ajusta una vez al final, después de hacer las 1000 tazas. Se ajusta <strong>después de cada hornada de 50</strong>. Eso es mini-batch SGD. Si ajustás al final (full-batch), cada hornada es inconsistente con la anterior y el horno nunca llega a un régimen estable. Si ajustás taza por taza (<code>batch_size=1</code>), el ruido en la medición de "cuántas se quebraron" es gigante y estás sobreajustando a la última hornada.</p>
-<p>Por eso el batch size no es "un knob de velocidad": es un knob de <strong>sesgo-varianza del gradiente</strong>.</p>
+<p>Ahora, la parte que casi nadie modela: la temperatura del horno NO se ajusta una vez al final, después de hacer las 1000 tazas. Se ajusta <strong>después de cada hornada de 50</strong>. Eso es mini-batch SGD. Si ajustás recién al final (full-batch), tenés un solo ajuste por época: la señal es exacta pero llegás lentísimo. Si ajustás taza por taza (<code>batch_size=1</code>), el ruido en la medición de "cuántas se quebraron" es gigante y estás sobreajustando a la última hornada.</p>
+<p>Por eso el batch size no es "un knob de velocidad": es un knob de <strong>varianza del gradiente</strong> (y de cuántos updates das por época).</p>
 <h3>1.2 La matematica formal</h3>
 <p>Tenemos un dataset:</p>
 $$\mathcal{D} = \{(x_i, y_i)\}_{i=1}^{N}$$
@@ -152,7 +152,7 @@ $$g_t = \frac{1}{B}\sum_{i \in \mathcal{B}_t} \nabla_\theta L(f(x_i;\theta_{t-1}
 $$\theta_t = \theta_{t-1} - \eta \cdot g_t$$
 <p>donde $\eta$ es el learning rate y $g_t$ es el gradiente estimado sobre el mini-batch actual.</p>
 <p><strong>Iteraciones por época</strong>:</p>
-$$I = \begin{cases} \lceil N/B \rceil & \text{si drop\_last=False} \\ N/B & \text{si drop\_last=True} \end{cases}$$
+$$I = \begin{cases} \lceil N/B \rceil & \text{si drop\_last=False} \\ \lfloor N/B \rfloor & \text{si drop\_last=True} \end{cases}$$
 <p><strong>Total de iteraciones para $E$ épocas</strong>:</p>
 $$T = E \cdot I$$
 <p><strong>Varianza del gradiente mini-batch</strong> (asumiendo muestras i.i.d. dentro del batch):</p>
@@ -170,9 +170,9 @@ $$\eta_{\text{new}} = \eta_{\text{base}} \cdot \frac{B_{\text{new}}}{B_{\text{ba
   <li><strong>BatchSampler</strong>: envuelve al Sampler y agrupa los índices en listas de tamaño $B$. Si <code>drop_last=True</code>, descarta el último chunk si queda incompleto.</li>
   <li><strong>collate_fn</strong>: toma una lista de muestras (de a $B$) y las apila en un tensor. Default apila en <code>dim=0</code> después de clonar la estructura.</li>
 </ol>
-<p>Lo crítico: cuando ponés <code>num_workers > 0</code>, PyTorch levanta $W$ procesos hijo que mantienen cada uno su propio iterador sobre el dataset y <strong>prefetchean</strong> hasta <code>prefetch_factor * num_workers</code> batches por adelantado. En Linux usa <code>fork()</code> (rápido, comparte memoria vía copy-on-write). En Windows usa <code>spawn()</code> (lento, re-importa el módulo principal). Esa diferencia es la fuente del 90% de los errores raros de "mi script se cuelga en Windows".</p>
+<p>Lo crítico: cuando ponés <code>num_workers > 0</code>, PyTorch levanta $W$ procesos hijo que mantienen cada uno su propio iterador sobre el dataset y <strong>prefetchean</strong> hasta <code>prefetch_factor * num_workers</code> batches por adelantado. En Linux usa <code>fork()</code> (rápido, comparte memoria vía copy-on-write). En Windows usa <code>spawn()</code> (lento, re-importa el módulo principal). Esa diferencia es la fuente de muchos de los errores raros de "mi script se cuelga en Windows".</p>
 <h2>3. torch.utils.data.DataLoader: Uso Directo y Casos de Control Fino</h2>
-<p>El 80% de los tutoriales te muestran:</p>
+<p>La mayoría de los tutoriales te muestran:</p>
 <pre><code class="language-python">loader = DataLoader(dataset, batch_size=32, shuffle=True)</code></pre>
 <p>Eso está bien para el notebook. Pero hay tres situaciones donde necesitás control fino:</p>
 <ul>
@@ -180,7 +180,7 @@ $$\eta_{\text{new}} = \eta_{\text{base}} \cdot \frac{B_{\text{new}}}{B_{\text{ba
   <li><strong>Training distribuido</strong>: <code>DistributedSampler</code> para que cada GPU vea un shard disjoint sin solapamiento.</li>
   <li><strong>Longitud de secuencia variable</strong> (NLP, audio): <code>collate_fn</code> custom con padding dinámico al largo máximo del batch.</li>
 </ul>
-<p>El <code>DataLoader</code> base NO escala bien a 8 GPUs con framework-level wrappers (Lightning, Accelerate) si no entendés qué hace por debajo. Si no sabés cómo funciona el Sampler, no podés debuggear por qué tu modelo "no converge" cuando en realidad el sampler le está mandando los mismos índices a todas las GPUs y los gradientes se cancelan al promediar.</p>
+<p>El <code>DataLoader</code> base NO escala bien a 8 GPUs con framework-level wrappers (Lightning, Accelerate) si no entendés qué hace por debajo. Si no sabés cómo funciona el Sampler, no podés debuggear por qué tu modelo "no converge" cuando en realidad el sampler le está mandando los mismos índices a todas las GPUs: todas calculan el mismo gradiente, promediar no aporta nada y entrenás con un batch efectivo de $B$ en vez de $8B$.</p>
 <h2>4. Implementacion Production-Ready: TrainingDataPipeline</h2>
 <h3>4.1 Tipos y configuracion</h3>
 <pre><code class="language-python">from __future__ import annotations
@@ -242,7 +242,7 @@ class DataLoaderConfig:
     @property
     def wasted_samples(self) -&gt; int:
         remainder = self.dataset_size % self.batch_size
-        return 0 if remainder == 0 or self.drop_last else remainder</code></pre>
+        return remainder if self.drop_last else 0</code></pre>
 <h3>4.2 El motor principal</h3>
 <pre><code class="language-python">@dataclass(slots=True)
 class BatchStats:
@@ -318,19 +318,24 @@ class TrainingDataPipeline:
     def estimate_memory_mb(
         batch_size: int,
         per_sample_mb: float,
+        weights_mb: float,
         optimizer_states_factor: float = 4.0,
     ) -&gt; float:
-        """Estima memoria GPU para un batch + estados del optimizer.
+        """Estima memoria GPU: activaciones del batch + pesos y estados del optimizer.
 
         Args:
             batch_size: micro batch size.
-            per_sample_mb: memoria medida por sample (activations + slice de pesos).
-            optimizer_states_factor: multiplicador para momentos del optimizer.
-                                     Adam ≈ 4x pesos, SGD ≈ 2x pesos.
+            per_sample_mb: memoria de activaciones medida por sample.
+            weights_mb: tamano de los pesos del modelo en MB.
+            optimizer_states_factor: multiplo de los pesos que ocupan pesos + grads
+                                     + estados del optimizer. Adam ≈ 4x (pesos, grads,
+                                     m, v), SGD con momentum ≈ 3x, SGD puro ≈ 2x.
         """
         if per_sample_mb &lt;= 0:
             raise ValueError(f"per_sample_mb must be &gt; 0, got {per_sample_mb}")
-        return batch_size * per_sample_mb * optimizer_states_factor
+        if weights_mb &lt; 0:
+            raise ValueError(f"weights_mb must be &gt;= 0, got {weights_mb}")
+        return batch_size * per_sample_mb + weights_mb * optimizer_states_factor
 
     @staticmethod
     def analyze_batches(
@@ -447,7 +452,7 @@ loader = DataLoader(ds, batch_size=32, sampler=sampler)
 # Verificación manual:
 # Cada rank ve N/world_size = 250 samples
 # Iteraciones por rank = ceil(250/32) = ceil(7.8125) = 8
-# Total cross-rank = 4 * 8 = 32 = N / batch_size (sin drop_last)
+# Total cross-rank = 4 * 8 = 32 (N / batch_size = 31.25, redondeado hacia arriba en cada rank)
 expected_per_rank = -(-(N // world_size) // 32)
 assert len(loader) == expected_per_rank, f"Expected {expected_per_rank}, got {len(loader)}"
 # 250/32 = 7.8125 → 8 iters por rank
@@ -457,18 +462,18 @@ print(f"Iteraciones por rank: {len(loader)}")  # → 8
 # antes de cada época para que el shuffle sea distinto entre epochs.</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>6.1 El primer epoch tarda 10x mas que los siguientes</h3>
-<p><strong>Causa raíz</strong>: <code>num_workers=0</code> significa que cada batch se carga en el proceso principal mientras la GPU espera. Más grave aún: si tu <code>__getitem__</code> hace augmentations pesadas (PIL.Image → tensor con transforms), ese costo bloquea todo el pipeline.</p>
+<p><strong>Causa raíz</strong>: el primer epoch paga la caché de disco fría y el warmup de CUDA/cuDNN, y con <code>num_workers=0</code> cada batch se carga en el proceso principal mientras la GPU espera, así que ese costo no se amortiza. Más grave aún: si tu <code>__getitem__</code> hace augmentations pesadas (PIL.Image → tensor con transforms), ese costo bloquea todo el pipeline.</p>
 <p><strong>Cómo detectarlo numéricamente</strong>: medí <code>time.perf_counter()</code> por iteración en los primeros 50 steps. Si los primeros 5 son 5-10x más lentos que los siguientes, es I/O secuencial sin paralelismo.</p>
 <p><strong>Soluciones</strong> (de mejor a peor):</p>
 <ol>
-  <li><code>num_workers=os.cpu_count()</code> (típicamente 4-8). Cada worker pre-carga batches en paralelo en procesos separados.</li>
+  <li><code>num_workers</code> entre 4 y 8 para empezar (hasta <code>os.cpu_count()</code>; más workers no siempre es mejor). Cada worker pre-carga batches en paralelo en procesos separados.</li>
   <li><code>pin_memory=True</code> si usás CUDA: copia host→GPU directamente vía DMA sin pasar por memoria pageable intermedia.</li>
-  <li><code>persistent_workers=True</code> en training loops multi-epoch: evita el costo de re-spawnear workers cada época (ahorra 2-5 segundos por época en Linux).</li>
+  <li><code>persistent_workers=True</code> en training loops multi-epoch: evita el costo de re-spawnear workers cada época (ahorra segundos por época, según el dataset y el sistema operativo).</li>
   <li><code>prefetch_factor=4</code> (subir del default 2): más batches en vuelo entre workers y GPU.</li>
 </ol>
 <h3>6.2 Loss estable en dev, NaN en produccion al cambiar batch size</h3>
-<p><strong>Causa raíz</strong>: la linear scaling rule $\eta_{\text{new}} = \eta_{\text{base}} \cdot (B_{\text{new}}/B_{\text{base}})$ no se aplicó. Multiplicaste $B$ por 8 pero $\eta$ quedó igual → gradientes con magnitud 8x mayor → divergencia → NaN en los logits.</p>
-<p><strong>Cómo detectarlo</strong>: monitor del loss en las primeras 100 iteraciones. Si salta de 0.5 a <code>inf</code> en menos de 50 iters, es LR demasiado alto. Verificá explícitamente:</p>
+<p><strong>Causa raíz</strong>: la linear scaling rule $\eta_{\text{new}} = \eta_{\text{base}} \cdot (B_{\text{new}}/B_{\text{base}})$ no se aplicó. Pasan dos cosas, según qué hiciste. (a) Multiplicaste $B$ por 8 y dejaste $\eta$ igual: das 8x menos updates por época con el mismo paso, el modelo queda subentrenado (el gradiente promedio no crece con $B$, solo se vuelve menos ruidoso). (b) Aplicaste la regla de golpe ($\eta \times 8$) sin warmup: al inicio, con pesos aleatorios, ese LR es demasiado alto → divergencia → NaN en los logits.</p>
+<p><strong>Cómo detectarlo</strong>: monitor del loss en las primeras 100 iteraciones. Si salta de 0.5 a <code>inf</code> en menos de 50 iters, es el caso (b): LR demasiado alto al inicio. Si la loss baja pero mucho más lento por época que el baseline, es el caso (a). Verificá explícitamente:</p>
 <pre><code class="language-python"># Check ratio
 batch_old, lr_old = 32, 1e-3
 batch_new = 256
@@ -481,19 +486,19 @@ lr_expected = lr_old * (batch_new / batch_old)  # 8e-3
   <li><strong>Gradient clipping</strong> como red de seguridad: <code>torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)</code>. No reemplaza el LR correcto pero te salva del NaN.</li>
 </ol>
 <h3>6.3 BatchNorm falla con "expected more than 1 value per channel"</h3>
-<p><strong>Causa raíz</strong>: cuando <code>drop_last=False</code> y $|D| \mod B = 1$, el último batch tiene UNA sola muestra. BatchNorm calcula $\mu$ y $\sigma^2$ sobre el batch, y con un solo sample la varianza es 0 → división por cero en inference mode del módulo.</p>
+<p><strong>Causa raíz</strong>: cuando <code>drop_last=False</code> y $|D| \bmod B = 1$, el último batch tiene UNA sola muestra. En modo train, BatchNorm calcula $\mu$ y $\sigma^2$ sobre el batch; con un solo valor por canal la varianza no está definida y PyTorch lanza <code>ValueError</code> (en eval usa las running stats y no falla).</p>
 <p><strong>Cómo detectarlo</strong>:</p>
 <pre><code class="language-python">if len(dataset) % batch_size == 1:
     print(f"WARNING: último batch tendrá 1 sample, BatchNorm va a fallar")</code></pre>
 <p><strong>Soluciones</strong>:</p>
 <ol>
-  <li><code>drop_last=True</code> si tu dataset es divisible por $B$ o aceptás descartar menos del 1% de datos.</li>
+  <li><code>drop_last=True</code> si aceptás descartar a lo sumo $B-1$ muestras por época (menos del 1% de los datos en la mayoría de los casos).</li>
   <li><code>GroupNorm</code> o <code>LayerNorm</code> en vez de BatchNorm si necesitás sí o sí el último batch parcial.</li>
   <li><code>SyncBatchNorm.convert_sync_batchnorm(model)</code> en entrenamiento distribuido: sincroniza stats cross-GPU.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
 <h3>7.1 Gradient Accumulation: batch efectivo sin meter más memoria</h3>
-<p>Si tu GPU aguanta $B=32$ pero querés el comportamiento de $B=256$ (mejor generalización por menos ruido en el gradiente), hacé:</p>
+<p>Si tu GPU aguanta $B=32$ pero querés el comportamiento de $B=256$ (menos ruido en el gradiente; ojo, eso no garantiza mejor generalización: batches muy grandes suelen generalizar peor si no ajustás el LR), hacé:</p>
 <pre><code class="language-python">accum_steps = 8  # 256 / 32
 optimizer.zero_grad()
 for i, (x, y) in enumerate(loader):
@@ -502,17 +507,17 @@ for i, (x, y) in enumerate(loader):
     if (i + 1) % accum_steps == 0:
         optimizer.step()  # aplica update acumulado
         optimizer.zero_grad()</code></pre>
-<p><strong>Trade-off explícito</strong>: ganás batch efectivo 8x más grande sin meter más memoria GPU; perdés velocidad de wall-clock (8x más forward+backward passes para el mismo número de muestras vistas). Útil cuando LR alto + batch grande te da mejor convergencia final y la GPU no es el cuello de botella sino la calidad del modelo.</p>
+<p><strong>Trade-off explícito</strong>: ganás batch efectivo 8x más grande sin meter más memoria GPU; perdés algo de wall-clock (mismo número de muestras, pero 8 forward+backward chicos en vez de uno grande aprovechan peor la GPU). Útil cuando LR alto + batch grande te da mejor convergencia final y la GPU no es el cuello de botella sino la calidad del modelo.</p>
 <h3>7.2 Mixed Precision + batch size</h3>
-<p><code>torch.cuda.amp.autocast</code> con <code>fp16</code> reduce memoria de activaciones ~2x (algunos ops hasta 4x). En la práctica te permite duplicar el batch size en la misma GPU, o mantener el batch size y usar modelos 2x más grandes. <strong>Trade-off</strong>: requiere <code>GradScaler</code> para evitar underflow de gradientes chicos, y no todos los ops son estables en fp16 (ej: <code>LayerNorm</code> con dim grande, <code>Softmax</code> con logits extremos). Testá siempre el modelo final en fp32 antes de deploy.</p>
+<p><code>torch.autocast</code> con <code>fp16</code> reduce memoria de activaciones hasta ~2x (solo las que pasan a fp16). En la práctica te permite duplicar el batch size en la misma GPU, o mantener el batch size y usar modelos 2x más grandes. <strong>Trade-off</strong>: requiere <code>GradScaler</code> para evitar underflow de gradientes chicos, y no todos los ops son estables en fp16 (autocast ya manda <code>softmax</code>, <code>layer_norm</code> y las losses a fp32, pero tus ops custom y las reducciones grandes pueden perder precisión). Testá siempre el modelo final en fp32 antes de deploy.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Si dominás batch size y epochs a fondo, ganás:</p>
 <ul>
   <li><strong>Deployments que no se rompen</strong> cuando cambiás de GPU o subís el batch en el cluster (sabés escalar LR con la linear scaling rule).</li>
   <li><strong>Debugging en minutos</strong> cuando el loss diverge después de un cambio de config (sabés que es LR, no arquitectura ni datos).</li>
-  <li><strong>Throughput real</strong> en training clusters multi-GPU (num_workers + prefetch + pin_memory bien tuneado duplica la utilization de la GPU).</li>
+  <li><strong>Throughput real</strong> en training clusters multi-GPU (num_workers + prefetch + pin_memory bien tuneado puede subir mucho la utilización de la GPU).</li>
   <li><strong>Modelos balanceados</strong> en clases desiguales sin tener que oversamplear el dataset completo en disco (WeightedRandomSampler resuelve en el sampler, no en el filesystem).</li>
-  <li><strong>Tiempo ahorrado</strong> en experimentar: sabés estimar iteraciones por época y memoria requerida antes de lanzar un job de 14 horas, en vez de descobrirlo a las 3am cuando crashea por OOM en el epoch 47.</li>
+  <li><strong>Tiempo ahorrado</strong> en experimentar: sabés estimar iteraciones por época y memoria requerida antes de lanzar un job de 14 horas, en vez de descubrirlo a las 3am cuando crashea por OOM en el epoch 47.</li>
 </ul>
 <p>El código de las secciones 4 y 5 es el que corre en mis pipelines de training hoy. No es pseudocódigo: es lo que está en producción, con type hints, validación de inputs, y mensajes de error que apuntan a la causa probable.</p>
 <p><strong>Mini-checklist antes de tocar batch size en cualquier job</strong>:</p>

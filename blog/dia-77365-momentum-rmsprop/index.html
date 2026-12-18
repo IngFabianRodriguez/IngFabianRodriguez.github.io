@@ -137,24 +137,24 @@ nav {
 <p><strong>SGD puro</strong>:</p>
 $$\theta_{t+1} = \theta_t - \eta \cdot \nabla L(\theta_t)$$
 <p>$\theta_t$ es el vector de parámetros en el paso $t$, $\eta$ es el learning rate (un escalar único para todas las dimensiones), y $\nabla L(\theta_t)$ es el gradiente de la pérdida.</p>
-<p><strong>Momentum (Poliak heavy ball, la convención de PyTorch)</strong>:</p>
+<p><strong>Momentum (Polyak heavy ball, la convención de PyTorch)</strong>:</p>
 $$v_t = \beta \cdot v_{t-1} + \nabla L(\theta_t)$$
 $$\theta_{t+1} = \theta_t - \eta \cdot v_t$$
 <p>$v_t$ es el buffer de velocidad que acumula gradientes pasados. $\beta$ es típicamente 0.9, lo que significa que un gradiente de hace 10 pasos todavía pesa $0.9^{10} \approx 0.35$ sobre la dirección actual. Importante: el gradiente entra sin el factor $(1-\beta)$. Esa es la convención de PyTorch y de SGD con momentum clásico.</p>
 <p><strong>RMSprop puro (sin momentum, la slide original de Hinton)</strong>:</p>
 $$E[g^2]_t = \alpha \cdot E[g^2]_{t-1} + (1-\alpha) \cdot g_t^2$$
-$$\theta_{t+1} = \theta_t - \frac{\eta}{\sqrt{E[g^2]_t + \epsilon}} \cdot g_t$$
-<p>$E[g^2]_t$ es el promedio móvil exponencial (EMA) del cuadrado del gradiente. $g_t = \nabla L(\theta_t)$. $\alpha$ es el decay rate del EMA, típicamente 0.99, lo que da una ventana efectiva de $1/(1-\alpha) = 100$ pasos. $\epsilon$ es una constante pequeña ($10^{-8}$) que evita división por cero al inicio cuando $E[g^2]_t$ aún es cercano a cero.</p>
+$$\theta_{t+1} = \theta_t - \frac{\eta}{\sqrt{E[g^2]_t} + \epsilon} \cdot g_t$$
+<p>$E[g^2]_t$ es el promedio móvil exponencial (EMA) del cuadrado del gradiente. $g_t = \nabla L(\theta_t)$. $\alpha$ es el decay rate del EMA, típicamente 0.99, lo que da una ventana efectiva de $1/(1-\alpha) = 100$ pasos. $\epsilon$ es una constante pequeña ($10^{-8}$) que evita división por cero al inicio cuando $E[g^2]_t$ aún es cercano a cero. PyTorch la suma fuera de la raíz, $\sqrt{E[g^2]_t} + \epsilon$ (otros frameworks la ponen dentro).</p>
 <p>El truco está en el denominador: cada componente $\theta_i$ se divide por la raíz de su propio EMA. Si los gradientes de $\theta_i$ son grandes consistentes, $E[g_i^2]_t$ es grande y el paso efectivo es chico. Si son pequeños, el paso es grande. Auto-normalización por dimensión, sin necesidad de tocar el learning rate manualmente.</p>
 <p><strong>RMSprop + momentum (lo que PyTorch hace cuando pasás <code>momentum > 0</code>)</strong>:</p>
-$$b_t = \mu \cdot b_{t-1} + g_t$$
 $$E[g^2]_t = \alpha \cdot E[g^2]_{t-1} + (1-\alpha) \cdot g_t^2$$
-$$\theta_{t+1} = \theta_t - \eta \cdot \frac{b_t}{\sqrt{E[g^2]_t + \epsilon}}$$
-<p>$b_t$ es el buffer de momentum. $\mu$ es el coeficiente de momentum.</p>
-<p><strong>Centered RMSprop</strong> (variante que mejora estabilidad):</p>
+$$b_t = \mu \cdot b_{t-1} + \frac{g_t}{\sqrt{E[g^2]_t} + \epsilon}$$
+$$\theta_{t+1} = \theta_t - \eta \cdot b_t$$
+<p>$b_t$ es el buffer de momentum. $\mu$ es el coeficiente de momentum. Ojo: el buffer acumula el gradiente ya normalizado, no el gradiente crudo.</p>
+<p><strong>Centered RMSprop</strong> (variante de Graves, 2013, que mejora estabilidad):</p>
 $$E[g]_t = \alpha \cdot E[g]_{t-1} + (1-\alpha) \cdot g_t$$
-$$\theta_{t+1} = \theta_t - \eta \cdot \frac{b_t}{\sqrt{E[g^2]_t - (E[g]_t)^2 + \epsilon}}$$
-<p>En lugar de dividir por $\sqrt{E[g^2]}$, divide por la desviación estándar del gradiente, $\sqrt{E[g^2] - (E[g])^2}$. Conceptualmente más limpio. Hinton lo mostró así en su slide original.</p>
+$$b_t = \mu \cdot b_{t-1} + \frac{g_t}{\sqrt{E[g^2]_t - (E[g]_t)^2} + \epsilon}, \qquad \theta_{t+1} = \theta_t - \eta \cdot b_t$$
+<p>En lugar de dividir por $\sqrt{E[g^2]}$, divide por la desviación estándar del gradiente, $\sqrt{E[g^2] - (E[g])^2}$. Conceptualmente más limpio. No está en la slide original de Hinton: es la variante que Graves usó para RNNs.</p>
 <h2>2. Como <code>torch.optim.RMSprop</code> resuelve esto por vos</h2>
 <p>Internamente, <code>torch.optim.RMSprop</code> mantiene tres buffers por parámetro: <code>square_avg</code> (el EMA de $g^2$), <code>momentum_buffer</code> (el $b_t$, si <code>momentum > 0</code>) y <code>grad_avg</code> (el EMA de $g$, solo si <code>centered=True</code>). El flujo de un <code>step()</code> es:</p>
 <pre><code class="language-text">+---------------------------+
@@ -181,7 +181,7 @@ $$\theta_{t+1} = \theta_t - \eta \cdot \frac{b_t}{\sqrt{E[g^2]_t - (E[g]_t)^2 + 
 |   grad_avg =    |       |
 |   a*ga+(1-a)*g  |       |
 |   denom = sqrt( |       |
-|   sq_avg-ga^2+e)|       |
+|   sq_avg-ga^2)+e|       |
 |                 v       v
 +------------------+-------+
                        |
@@ -194,18 +194,17 @@ $$\theta_{t+1} = \theta_t - \eta \cdot \frac{b_t}{\sqrt{E[g^2]_t - (E[g]_t)^2 + 
                   |       +-------------+
                   v
             +----------------+
-            | buf = m*buf+g  |
-            | nesterov?      |
-            |  yes -&gt;        |
-            |  grad+=m*buf   |
+            | buf = m*buf +  |
+            |      g/denom   |
+            | upd = buf      |
             +----------------+
                   |
                   v
             +----------------+
             | param -= lr *  |
-            |   grad/denom   |
+            |   upd          |
             +----------------+</code></pre>
-<p>Defaults: <code>lr=0.01</code>, <code>alpha=0.99</code>, <code>eps=1e-8</code>, <code>momentum=0</code>, <code>weight_decay=0</code>, <code>centered=False</code>. Nota que <code>lr=0.01</code> es <strong>diez veces mayor</strong> que el default de Adam (0.001), porque RMSprop no tiene bias correction y el denominador ya escala implícitamente.</p>
+<p>Sin momentum, el update es directamente <code>g/denom</code>. Ojo: <code>torch.optim.RMSprop</code> no tiene <code>nesterov</code> ni <code>dampening</code> (esos argumentos son de <code>SGD</code>). Defaults: <code>lr=0.01</code>, <code>alpha=0.99</code>, <code>eps=1e-8</code>, <code>momentum=0</code>, <code>weight_decay=0</code>, <code>centered=False</code>. Nota que <code>lr=0.01</code> es <strong>diez veces mayor</strong> que el default de Adam (0.001); son defaults históricos de cada optimizador y en la práctica con RMSprop casi siempre se usa 1e-3 o menos.</p>
 <h2>3. <code>torch.optim.RMSprop</code>: Uso Directo y Casos de Control Fino</h2>
 <p>Uso basico:</p>
 <pre><code class="language-python">optimizer = torch.optim.RMSprop(
@@ -218,10 +217,10 @@ $$\theta_{t+1} = \theta_t - \eta \cdot \frac{b_t}{\sqrt{E[g^2]_t - (E[g]_t)^2 + 
 )</code></pre>
 <p>Cuándo conviene sobre Adam/AdamW:</p>
 <ul>
-  <li>RNNs y LSTMs (caso de uso original, todavía funciona mejor que Adam para muchas arquitecturas recurrentes).</li>
+  <li>RNNs y LSTMs (caso de uso original, todavía puede funcionar igual o mejor que Adam en algunas arquitecturas recurrentes).</li>
   <li>GANs (varios papers clásicos de GAN usan RMSprop para el discriminator).</li>
   <li>RL (gradient policy con reward ruidoso; el denominador estabiliza).</li>
-  <li>Cuando querés control fino sin la bias correction de Adam (Adam aplica $1 - \beta_1^t$ en el numerador y $1 - \beta_2^t$ en el denominador, lo que da pasos iniciales artificialmente grandes).</li>
+  <li>Cuando querés algo más simple que Adam, sin dos momentos ni bias correction (Adam divide $m_t$ por $1 - \beta_1^t$ y $v_t$ por $1 - \beta_2^t$ para compensar la inicialización en cero). Ojo: sin esa corrección, los primeros pasos de RMSprop son grandes: con $\alpha = 0.99$ el primer paso mide $\eta / \sqrt{1-\alpha} = 10\,\eta$ por dimensión, por eso conviene warm-up.</li>
 </ul>
 <p>Cuándo NO conviene:</p>
 <ul>
@@ -262,8 +261,6 @@ class RMSpropConfig:
     momentum: float = 0.9
     centered: bool = False
     weight_decay: float = 1e-4
-    nesterov: bool = False
-    dampening: float = 0.0
     max_grad_norm: float = 1.0  # clip por defecto; RNNs lo necesitan</code></pre>
 <h3>4.2 El motor principal</h3>
 <pre><code class="language-python">class SafeRMSprop:
@@ -284,8 +281,6 @@ class RMSpropConfig:
             momentum=config.momentum,
             centered=config.centered,
             weight_decay=config.weight_decay,
-            nesterov=config.nesterov,
-            dampening=config.dampening,
         )
         self._step_count = 0
 
@@ -297,12 +292,14 @@ class RMSpropConfig:
         self._optimizer.zero_grad(set_to_none=set_to_none)
 
     def step(self) -&gt; RMSpropDiagnostics:
-        # 1) gradient clipping global antes del update
+        # 1) gradient clipping global (todos los grupos) antes del update
         if self.config.max_grad_norm is not None:
-            for group in self._optimizer.param_groups:
-                torch.nn.utils.clip_grad_norm_(
-                    group["params"], max_norm=self.config.max_grad_norm
-                )
+            all_params = [
+                p for group in self._optimizer.param_groups for p in group["params"]
+            ]
+            torch.nn.utils.clip_grad_norm_(
+                all_params, max_norm=self.config.max_grad_norm
+            )
 
         # 2) deteccion explicita de NaN/Inf con causa probable
         bad = self._detect_bad_grads()
@@ -402,7 +399,7 @@ for step in range(3):
 # Verificacion manual:
 # step 1: g1 = -18, sq=32.4, theta = 0 + 1.8/sqrt(32.4) = 0.31623
 # step 2: g2 = -12.31, sq=44.31, theta = 0.31623 + 0.1849 = 0.50113
-# step 3: g3 = -8.98, sq=47.94, theta = 0.50113 + 0.1297 = 0.63085
+# step 3: g3 = -8.98, sq=47.94, theta = 0.50113 + 0.1297 = 0.63082
 
 # --- SGD con la misma lr ---
 theta = torch.zeros(1, requires_grad=True)
@@ -420,8 +417,8 @@ for step in range(3):
 # step 3: theta = 0.36 + 1.152 = 1.512</code></pre>
 <p>Output esperado:</p>
 <ul>
-  <li>RMSprop converge monotónicamente: <code>0.31623 → 0.50113 → 0.63085</code>. Después de 3 pasos está al 63% del óptimo sin pasarse jamás.</li>
-  <li>SGD oscila: <code>1.8 → 0.36 → 1.512</code>. Cada paso se pasa del target.</li>
+  <li>RMSprop converge monotónicamente: <code>0.31623 → 0.50113 → 0.63082</code>. Después de 3 pasos está al 63% del óptimo sin pasarse jamás.</li>
+  <li>SGD oscila: <code>1.8 → 0.36 → 1.512</code>. Cada paso cruza al otro lado del target.</li>
 </ul>
 <h3>5.2 El "ravine" 2D: por que RMSprop gana en funciones anisotropicas</h3>
 $$L(\theta) = 0.1\,\theta_1^2 + 2\,\theta_2^2$$
@@ -443,7 +440,7 @@ for step in range(4):
   <li>update = $-0.1 \cdot (2,4) / denom = (-0.3162, -0.3162)$</li>
   <li>$\theta_1 = 9.6838$, $\theta_2 = 0.6838$.</li>
 </ul>
-<p>RMSprop <strong>normaliza ambas dimensiones</strong> a pasos iguales porque divide cada componente por su propio EMA. SGD hubiera hecho $\theta_2 = 1 - 0.4 = 0.6$ (overshoot respecto al gradiente útil) mientras $\theta_1$ apenas se mueve de 10.</p>
+<p>RMSprop <strong>normaliza ambas dimensiones</strong> a pasos iguales porque divide cada componente por su propio EMA. SGD hubiera hecho $\theta_2 = 1 - 0.4 = 0.6$ mientras $\theta_1 = 10 - 0.02 = 9.98$ apenas se mueve de 10: el paso de SGD lo manda la dimensión empinada y la plana casi no avanza.</p>
 <h3>5.3 LSTM para forecasting con <code>SafeRMSprop</code></h3>
 <pre><code class="language-python">import torch
 import torch.nn as nn
@@ -492,11 +489,14 @@ for epoch in range(5):
         f"epoch {epoch}: loss={sum(losses)/len(losses):.4f}, "
         f"grad_norm={diag.grad_norm:.3f}, update_norm={diag.update_norm:.5f}"
     )</code></pre>
-<p>Las RNN son el caso original de RMSprop. Si ves <code>grad_norm</code> brincando entre 0.5 y 30 entre batches, gradiente clipping con <code>max_grad_norm=1.0</code> lo estabiliza, y el momentum=0.9 con alpha=0.9 hace el resto. La métrica <code>update_norm</code> debería converger a un valor bajo y estable; si crece, el modelo está divergiendo.</p>
+<p>Las RNN son el caso original de RMSprop. Si ves <code>grad_norm</code> brincando entre 0.5 y 30 entre batches, gradiente clipping con <code>max_grad_norm=1.0</code> lo estabiliza, y el momentum=0.9 con alpha=0.9 hace el resto. Ojo: <code>grad_norm</code> se mide después del clipping, así que nunca pasa de <code>max_grad_norm</code>; para ver la norma cruda usá el valor que devuelve <code>clip_grad_norm_</code>. La métrica <code>update_norm</code> debería converger a un valor bajo y estable; si crece, el modelo está divergiendo.</p>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>6.1 Loss oscila violentamente entre epochs</h3>
 <p><strong>Codigo que reproduce</strong>:</p>
-<pre><code class="language-python">torch.manual_seed(0)
+<pre><code class="language-python">import torch
+import torch.nn as nn
+
+torch.manual_seed(0)
 data = torch.randn(100, 1)
 target = data * 3 + 0.5
 model = nn.Linear(1, 1)
@@ -508,14 +508,14 @@ for _ in range(10):
     loss.backward()
     opt.step()
     print(f"loss={loss.item():.3f}, weight={model.weight.item():.3f}")</code></pre>
-<p>Loss brincando erraticamente con valores de weight saltando de signo en cada step.</p>
+<p>En los primeros steps el loss brinca y el weight salta lejos del óptimo (con $\eta = 0.5$ y $\alpha = 0.99$ el primer paso de RMSprop mide $\eta / \sqrt{1-\alpha} = 5$ por parámetro). En este problema full-batch y sin ruido termina asentándose; con mini-batches ruidosos y un lr así de alto la oscilación se sostiene.</p>
 <p><strong>Deteccion numerica</strong>: el <code>RMSpropDiagnostics.update_norm</code> crece entre steps consecutivos. La varianza del loss por epoch es mayor que la media.</p>
 <p><strong>Soluciones</strong> (con justificacion tecnica):</p>
 <ul>
   <li>Bajar <code>lr</code> a la mitad (la causa mas comun). Cada paso RMSprop divide por $\sqrt{E[g^2]}$ asi que un lr muy grande rompe la auto-normalizacion.</li>
   <li>Bajar <code>momentum</code> de 0.9 a 0.5. Momentum alto acumula historia y amplifica oscilaciones.</li>
   <li>Habilitar <code>max_grad_norm</code> en <code>SafeRMSprop</code>. Clip a 1.0 es el default sensato.</li>
-  <li>Reducir batch size. Batches grandes promedian gradientes ruidosos; chico expone ruido que RMSprop ya intenta suavizar.</li>
+  <li>Aumentar batch size. Batches grandes promedian gradientes ruidosos; uno chico expone ruido que RMSprop ya intenta suavizar.</li>
 </ul>
 <h3>6.2 Loss se estanca y los parametros no se mueven</h3>
 <p><strong>Codigo que reproduce</strong>:</p>
@@ -531,7 +531,7 @@ for _ in range(100):
 <p><strong>Deteccion</strong>: <code>update_norm < 1e-6</code> por mas de 100 steps consecutivos.</p>
 <p><strong>Soluciones</strong>:</p>
 <ul>
-  <li>Subir <code>lr</code> 10x. Si <code>lr=1e-4</code> no hace nada, probá <code>lr=1e-3</code>.</li>
+  <li>Subir <code>lr</code>: el del ejemplo (<code>1e-8</code>) es absurdamente chico. Si <code>lr=1e-4</code> no hace nada, probá <code>lr=1e-3</code>.</li>
   <li>Bajar <code>eps</code> de <code>1e-3</code> a <code>1e-8</code>. Un eps grande infla el denominador en los primeros steps y mata el update antes de que $E[g^2]$ crezca.</li>
   <li>Bajar <code>alpha</code> de 0.99 a 0.9. Asi $E[g^2]$ reacciona mas rapido a gradientes recientes.</li>
   <li>Verificar que no haya ReLU muerto: si todas las activaciones de una capa son cero, el gradiente tambien lo es.</li>
@@ -542,16 +542,16 @@ for _ in range(100):
 <ul>
   <li>Gradient clipping con <code>max_grad_norm=1.0</code> (obligatorio para RNNs).</li>
   <li>Bajar <code>lr</code>. Un lr de 0.1 con RMSprop en una red profunda revienta el primer batch.</li>
-  <li>Subir <code>eps</code> a <code>1e-3</code> o <code>1e-4</code>. Si $E[g^2]$ se acerca a cero por un gradiente outlier muy chico, el denominador explota.</li>
-  <li>Warm-up: arrancar con $lr = lr_{target} / 100$ por una epoch. Hinton lo recomienda explicitamente.</li>
+  <li>Subir <code>eps</code> a <code>1e-3</code> o <code>1e-4</code>. Si $E[g^2]$ se acerca a cero por un gradiente outlier muy chico, el denominador tiende a cero y el paso explota.</li>
+  <li>Warm-up: arrancar con $lr = lr_{target} / 100$ por una epoch.</li>
 </ul>
 <h2>7. Optimizaciones de Produccion</h2>
-<p><strong>1. Master copy en fp32 con AMP</strong>. Cuando entrenas con <code>torch.cuda.amp.autocast</code>, los gradientes se computan en fp16/bf16 pero el optimizer state (<code>square_avg</code>, <code>momentum_buffer</code>) <strong>debe</strong> quedarse en fp32. PyTorch lo maneja automaticamente cuando usas <code>GradScaler</code>, pero si ves <code>update_norm</code> volando con fp16 puro, este es el motivo. La razon matematica: $E[g^2]_t$ acumula cuadrados de gradientes que pueden ser $10^{-8}$; en fp16 perdés precision y el denominador RMSprop se vuelve ruido.</p>
-<p><strong>2. Gradient clipping antes del step</strong>. Ya cubierto en <code>SafeRMSprop</code>, pero vale repetirlo: con RMSprop, <code>clip_grad_norm_</code> es tu seguro contra gradientes explosivos. Ganás estabilidad numerica, sacrificas cero rendimiento (el clip es una sola pasada por los gradientes). El default <code>max_norm=1.0</code> sirve para el 90% de los casos.</p>
+<p><strong>1. Master copy en fp32 con AMP</strong>. Cuando entrenas con <code>torch.autocast</code>, los gradientes se computan en fp16/bf16 pero el optimizer state (<code>square_avg</code>, <code>momentum_buffer</code>) <strong>debe</strong> quedarse en fp32. Con autocast los parametros se quedan en fp32 y por eso el estado queda en fp32 (el <code>GradScaler</code> solo escala la loss para evitar underflow en los gradientes), pero si ves <code>update_norm</code> volando con fp16 puro, este es el motivo. La razon matematica: $E[g^2]_t$ acumula cuadrados de gradientes que pueden ser $10^{-8}$; en fp16 perdés precision y el denominador RMSprop se vuelve ruido.</p>
+<p><strong>2. Gradient clipping antes del step</strong>. Ya cubierto en <code>SafeRMSprop</code>, pero vale repetirlo: con RMSprop, <code>clip_grad_norm_</code> es tu seguro contra gradientes explosivos. Ganás estabilidad numerica, sacrificas casi nada de rendimiento (el clip es una sola pasada por los gradientes). El default <code>max_norm=1.0</code> es un buen punto de partida en la mayoria de los casos.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <ul>
   <li>Si dominás esto, podés debuggear "mi modelo no converge" en 5 minutos mirando <code>RMSpropDiagnostics</code> en vez de reescribir la arquitectura.</li>
-  <li>Podés pasar de SGD a RMSprop con dos líneas y ganar 3x speedup en problemas con gradientes ruidosos o anisotrópicos.</li>
+  <li>Podés pasar de SGD a RMSprop con dos líneas y, en problemas con gradientes ruidosos o anisotrópicos, converger bastante más rápido (depende del problema: medilo en el tuyo).</li>
   <li>Entendés por qué Adam es lo que es: Adam es literalmente RMSprop + EMA del gradiente + bias correction. Sin entender RMSprop, Adam es una caja negra.</li>
   <li>Podés distinguir "mi learning rate está mal" de "mi gradiente está explotando" sin tirarprints de Tensors por todos lados.</li>
   <li>Podés defender en una code review por qué un modelo recurrente usa RMSprop en vez de AdamW con argumentos técnicos, no con "vi un tweet que decía...".</li>

@@ -220,9 +220,7 @@ from enum import Enum
 
 # Configuración de logging
 logging.basicConfig(
-    level=
-logging.INFO
-,
+    level=logging.INFO,
     format=&#39;%(asctime)s - %(name)s - %(levelname)s - %(message)s&#39;
 )
 logger = logging.getLogger(__name__)
@@ -249,7 +247,7 @@ class GradientResult:
     Si cambiás el gradiente después, perdés la trazabilidad de de dónde vino.
     
     ¿Por qué slots? Porque vamos a crear MILLONES de estos objetos en training.
-    Slots reduce el uso de memoria ~40% vs __dict__.
+    Slots reduce el uso de memoria por instancia vs __dict__.
     &quot;&quot;&quot;
     gradients: Tuple[Tensor, ...]
     inputs: Tuple[Tensor, ...]
@@ -315,9 +313,7 @@ class DifferentiableFunction(Protocol):
         self._create_graph = create_graph
         self._allow_unused = allow_unused
         
-        
-logger.info
-(
+        logger.info(
             f&quot;GradientEngine inicializado: retain_graph={retain_graph}, &quot;
             f&quot;create_graph={create_graph}, allow_unused={allow_unused}&quot;
         )
@@ -384,13 +380,11 @@ logger.info
             elif mode == GradientMode.SECOND_ORDER:
                 gradients = self._compute_second_order(output, inputs)
             elif mode == GradientMode.JACOBIAN:
-                gradients = self._compute_jacobian(output, inputs)
+                gradients = self._compute_jacobian(func, inputs)
             else:
                 raise ValueError(f&quot;Modo {mode} no soportado&quot;)
             
-            
-logger.info
-(
+            logger.info(
                 f&quot;Gradientes calculados exitosamente: &quot;
                 f&quot;{len(gradients)} tensores, modo={mode.value}&quot;
             )
@@ -450,7 +444,9 @@ logger.info
         Solo usalo si realmente lo necesitás.
         &quot;&quot;&quot;
         # Primer gradiente
-        first_grads = self._compute_first_order(output, inputs)
+        first_grads = torch.autograd.grad(  # create_graph=True: hace falta para derivar el gradiente otra vez
+            output, inputs, create_graph=True, allow_unused=self._allow_unused
+        )
         
         # Segundo gradiente (gradiente del gradiente)
         second_grads = []
@@ -471,7 +467,7 @@ logger.info
     
     def _compute_jacobian(
         self,
-        output: Tensor,
+        func: DifferentiableFunction,
         inputs: Tuple[Tensor, ...]
     ) -&gt; Tuple[Tensor, ...]:
         &quot;&quot;&quot;Calcula la matriz Jacobiana completa.
@@ -522,9 +518,7 @@ logger.info
         total_norm = torch.tensor(0.0, dtype=torch.float32)
         for grad in gradients:
             if grad is not None:
-                total_norm += 
-grad.data
-.norm(2).item() <strong> 2
+                total_norm += grad.data.norm(2).item() ** 2
         
         return torch.sqrt(total_norm)
     
@@ -537,9 +531,7 @@ grad.data
         - std &lt; 1: No queremos varianza gigante (inestabilidad)
         - max/min: Outliers que pueden causar problemas
         &quot;&quot;&quot;
-        all_grads = 
-torch.cat
-([g.flatten() for g in gradients if g is not None])
+        all_grads = torch.cat([g.flatten() for g in gradients if g is not None])
         
         return {
             &#39;mean&#39;: all_grads.mean().item(),
@@ -587,7 +579,7 @@ torch.cat
     
     # Definir función
     def quadratic_sum(x: Tensor, y: Tensor) -&gt; Tensor:
-        return x</strong>2 + y**2
+        return x**2 + y**2
     
     # Crear inputs
     x = torch.tensor([3.0], requires_grad=True)
@@ -673,12 +665,12 @@ if __name__ == &quot;__main__&quot;:
         Es un benchmark clásico de optimización porque tiene un valle
         muy estrecho y curvado (difícil de optimizar).
         &quot;&quot;&quot;
-        return (1 - x)**2 + 100 * (y - x<strong>2)</strong>2
+        return (1 - x)**2 + 100 * (y - x**2)**2
     
     x = torch.tensor([0.5], requires_grad=True)
     y = torch.tensor([0.5], requires_grad=True)
     
-    engine = GradientEngine(create_graph=True)  # ¡create_graph=True para 2do orden!
+    engine = GradientEngine(retain_graph=True, create_graph=True)  # ¡create_graph=True para 2do orden!
     
     # Primer gradiente
     result_1st = engine.compute_gradient(
@@ -708,9 +700,9 @@ if __name__ == &quot;__main__&quot;:
     print(f&quot;∂²f/∂y²: {hessian_yy.item():.4f}&quot;)
     
     # ¿Qué nos dice la Hessiana?
-    # Si H &gt; 0: Tenemos un mínimo local (curvatura hacia arriba)
-    # Si H &lt; 0: Tenemos un máximo local (curvatura hacia abajo)
-    # Si H ≈ 0: Región plana (saddle point)
+    # Si H &gt; 0 (en un punto crítico): mínimo local (curvatura hacia arriba)
+    # Si H &lt; 0 (en un punto crítico): máximo local (curvatura hacia abajo)
+    # Si H ≈ 0: región plana (el test no concluye; un punto silla mezcla curvaturas de signos distintos)
 
 
 if __name__ == &quot;__main__&quot;:
@@ -729,6 +721,8 @@ if __name__ == &quot;__main__&quot;:
             self.layers = nn.ModuleList([
                 nn.Linear(100, 100) for _ in range(layers)
             ])
+            for layer in self.layers:
+                nn.init.normal_(layer.weight, std=0.2)  # std &gt; 1/sqrt(100): cada capa amplifica la señal
         
         def forward(self, x: Tensor) -&gt; Tensor:
             for layer in self.layers:
@@ -824,7 +818,7 @@ def gradient_checkpointing_example():
     - En forward: Solo guardamos activaciones cada N capas
     - En backward: Recalculamos las activaciones intermedias on-the-fly
     
-    Trade-off: +20-30% de tiempo de cómputo, -50% de uso de memoria
+    Trade-off: algo más de tiempo de cómputo a cambio de bastante menos memoria de activaciones
     &quot;&quot;&quot;
     
     class HugeLayer(nn.Module):
@@ -861,7 +855,7 @@ def gradient_checkpointing_example():
     output.backward()
     
     print(&quot;Gradientes calculados con checkpointing&quot;)
-    print(&quot;Memoria ahorrada: ~50% vs método estándar&quot;)
+    print(&quot;Memoria ahorrada: depende de la red y de cuántas capas se checkpointean&quot;)
 
 
 if __name__ == &quot;__main__&quot;:
@@ -894,9 +888,7 @@ def mixed_precision_example():
     
     # Training loop
     for epoch in range(5):
-        
-optimizer.zero
-_grad()
+        optimizer.zero_grad()
         
         # Forward en precisión mixta
         with autocast():
@@ -917,9 +909,7 @@ _grad()
 
 
 if __name__ == &quot;__main__&quot;:
-    if 
-torch.cuda.is
-_available():
+    if torch.cuda.is_available():
         mixed_precision_example()
     else:
         print(&quot;CUDA no disponible, ejemplo omitido&quot;)
@@ -930,10 +920,10 @@ _available():
 <h3>Si Dominás Gradientes, Ganás:</h3>
 <ol>
 <li><strong>Debugging Rápido</strong>: Cuando tu red no converge, ya no andás adivinando. Chequeás los gradientes y sabés AL TOQUE si es vanishing, exploding, o dead neurons.</li>
-<li><strong>Optimización Inteligente</strong>: Entendés por qué Adam funciona mejor que SGD en ciertos casos (usa estimaciones de segundo orden del gradiente).</li>
+<li><strong>Optimización Inteligente</strong>: Entendés por qué Adam funciona mejor que SGD en ciertos casos (adapta el paso con estimaciones del primer y segundo momento del gradiente).</li>
 <li><strong>Arquitecturas Custom</strong>: Podés diseñar capas nuevas sabiendo cómo fluyen los gradientes. No copiás código de GitHub a ciegas.</li>
-<li><strong>Producción Escalable</strong>: Con gradient checkpointing y mixed precision, metés redes 10x más grandes en la misma GPU.</li>
-<li><strong>Confianza</strong>: Cuando el VP te pregunta &quot;¿por qué el modelo no aprende?&quot;, no decís &quot;no sé, voy a probar otro learning rate&quot;. Decís &quot;el gradiente en la capa 15 es $10 -^8$, tenemos vanishing gradient por la profundidad, voy a agregar skip connections&quot;.</li>
+<li><strong>Producción Escalable</strong>: Con gradient checkpointing y mixed precision, metés redes bastante más grandes en la misma GPU.</li>
+<li><strong>Confianza</strong>: Cuando el VP te pregunta &quot;¿por qué el modelo no aprende?&quot;, no decís &quot;no sé, voy a probar otro learning rate&quot;. Decís &quot;el gradiente en la capa 15 es $10^{-8}$, tenemos vanishing gradient por la profundidad, voy a agregar skip connections&quot;.</li>
 </ol>
 <h3>El Código que Viste Hoy NO es &quot;teórico&quot;</h3>
 <p>Es el mismo código que yo uso en producción para:</p>

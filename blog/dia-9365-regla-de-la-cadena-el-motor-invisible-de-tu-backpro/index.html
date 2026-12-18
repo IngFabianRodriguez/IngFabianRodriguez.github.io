@@ -172,7 +172,7 @@ nav {
 </ol>
 <hr>
 <h2>La Matemática que No Pueden Ignorar</h2>
-<p>Vamos a ponernos técnicos. Supongamos que tienen una red con tres capas simples:</p>
+<p>Vamos a ponernos técnicos. Supongamos que tienen una red con dos capas simples:</p>
 <p>$$\begin{align}z_1 &amp;= W_1 x + b_1 \\ a_1 &amp;= \sigma(z_1) \\ z_2 &amp;= W_2 a_1 + b_2 \\ a_2 &amp;= \sigma(z_2) \\ \mathcal{L} &amp;= \text{loss}(a_2, y)\end{align}$$</p>
 <p>Donde $\sigma$ es una función de activación (digamos, sigmoid o ReLU).</p>
 <p>Para actualizar $W_1$, necesitan calcular:</p>
@@ -181,7 +181,7 @@ nav {
 <p>$$\frac{\partial \mathcal{L}}{\partial W_1} = \frac{\partial \mathcal{L}}{\partial a_2} \cdot \frac{\partial a_2}{\partial z_2} \cdot \frac{\partial z_2}{\partial a_1} \cdot \frac{\partial a_1}{\partial z_1} \cdot \frac{\partial z_1}{\partial W_1}$$</p>
 <p>Esa secuencia de multiplicaciones es el backpropagation. Cada término es la derivada local de una operación, y la cadena completa les da el gradiente necesario para actualizar los pesos.</p>
 <p><strong>Punto crítico</strong>: Si alguna de esas derivadas parciales es muy pequeña (&lt; 0.1), y tienen muchas capas, el producto se hace microscópico. Ahí tienen su vanishing gradient. Si alguna es grande (&gt; 10), y tienen muchas capas, el producto explota. Ahí tienen su exploding gradient.</p>
-<p>La complejidad de calcular esto naive es $O(n \cdot m)$ donde $n$ es el número de capas y $m$ el número de parámetros por capa. PyTorch optimiza esto usando <strong>computación dinámica de grafos</strong> y <strong>caching de derivadas parciales</strong>, llevándolo a algo más cercano a $O(n + m)$ en la práctica.</p>
+<p>Si calcularan el gradiente de cada capa por separado, recorriendo la cadena completa desde la pérdida, el costo crecería del orden de $O(n^2 \cdot m)$, donde $n$ es el número de capas y $m$ el número de parámetros por capa. El backpropagation (y PyTorch con su <strong>grafo dinámico</strong> y el <strong>caching de las derivadas parciales</strong> del forward) reutiliza el producto parcial que ya viene propagándose hacia atrás y lo deja en $O(n \cdot m)$: el mismo orden que el forward.</p>
 <hr>
 <h2>Implementation: Entendiendo el Motor sin Usar <code>autograd</code></h2>
 <p>Aquí viene lo bueno. Vamos a implementar un mini-framework que demuestra la regla de la cadena <strong>sin usar</strong> <strong><code>autograd</code></strong> para que vean exactamente qué está pasando. Luego comparamos con PyTorch para que vean que estamos calculando lo mismo.</p>
@@ -195,9 +195,7 @@ import time
 
 # Configuración de logging para debugging
 logging.basicConfig(
-    level=
-logging.INFO
-,
+    level=logging.INFO,
     format=&#39;%(asctime)s - %(name)s - %(levelname)s - %(message)s&#39;
 )
 logger = logging.getLogger(__name__)
@@ -231,8 +229,8 @@ class LayerCache:
     
     Pain relief:
         Almacenar las activaciones intermedias evita recomputación
-        en el backward pass. En redes grandes, esto puede ser la diferencia
-        entre 10 segundos y 2 minutos de entrenamiento por batch.
+        en el backward pass. En redes grandes, el ahorro de tiempo por batch
+        es apreciable (depende del hardware y del tamaño del batch).
     &quot;&quot;&quot;
     __slots__ = (&#39;input&#39;, &#39;output&#39;, &#39;timestamp&#39;)
     
@@ -291,7 +289,8 @@ class SigmoidLayer:
         
         Pain relief:
             Reutilizar el output cacheado evita recalcular σ(x).
-            En un batch de 1024 samples, esto ahorra ~100ms por backward pass.
+            El ahorro es una exponencial por elemento en cada backward pass
+            (su valor en tiempo depende del hardware; mídanlo con su batch).
         &quot;&quot;&quot;
         if self._cache is None:
             raise RuntimeError(
@@ -316,17 +315,17 @@ class SigmoidLayer:
 
 class LinearLayer:
     &quot;&quot;&quot;
-    Capa lineal completamente conectada: y = Wx + b
+    Capa lineal completamente conectada: y = xW + b (muestras en filas)
     
     Matemática:
-        forward:  y = Wx + b
-        backward: dL/dW = grad_output * x^T
-                  dL/db = sum(grad_output)
-                  dL/dx = W^T * grad_output
+        forward:  y = x @ W + b
+        backward: dL/dW = x^T @ grad_output
+                  dL/db = sum(grad_output, axis=0)
+                  dL/dx = grad_output @ W^T
     
     Decisión de arquitectura:
         Usar __slots__ porque en redes grandes, tendrás miles de instancias.
-        Esto reduce el overhead de memoria por ~30% vs usar __dict__.
+        Esto reduce el overhead de memoria por instancia respecto a usar __dict__.
     &quot;&quot;&quot;
     
     __slots__ = (&#39;weights&#39;, &#39;bias&#39;, &#39;_cache&#39;, &#39;grad_weights&#39;, &#39;grad_bias&#39;)
@@ -338,7 +337,7 @@ class LinearLayer:
         init_scale: float = 0.01
     ) -&gt; None:
         &quot;&quot;&quot;
-        Inicialización Xavier modificada.
+        Inicialización gaussiana de escala pequeña y fija (no es Xavier).
         
         Pain relief:
             init_scale pequeño previene saturación de sigmoid en las primeras iteraciones.
@@ -369,15 +368,15 @@ class LinearLayer:
         Backward pass usando regla de la cadena.
         
         Derivación completa:
-            Si L es loss, y = Wx + b, entonces:
+            Si L es loss, y = xW + b, entonces:
             
-            1. dL/dW = dL/dy * dy/dW = grad_output * x^T
+            1. dL/dW = x^T @ dL/dy = x^T @ grad_output
                Dimensiones: (input_dim, output_dim)
             
             2. dL/db = dL/dy * dy/db = sum(grad_output)
                Dimensiones: (output_dim,)
             
-            3. dL/dx = dL/dy * dy/dx = grad_output * W^T
+            3. dL/dx = dL/dy @ W^T = grad_output @ W^T
                Dimensiones: (batch_size, input_dim)
         
         Pain relief:
@@ -395,7 +394,7 @@ class LinearLayer:
         # Gradiente respecto a bias: dL/db = sum(grad_output, axis=0)
         self.grad_bias = np.sum(grad_output, axis=0)
         
-        # Gradiente respecto a entrada: dL/dx = grad_output * W^T
+        # Gradiente respecto a entrada: dL/dx = grad_output @ W^T
         grad_input = grad_output @ self.weights.T
         
         logger.debug(
@@ -437,7 +436,7 @@ class MSELoss:
             raise RuntimeError(&quot;Forward debe llamarse antes de backward&quot;)
         
         predictions, targets = self._cache
-        n = predictions.shape[0]
+        n = predictions.size  # np.mean divide por todos los elementos
         
         # dL/dy_pred = (2/n) * (y_pred - y_true)
         grad = (2.0 / n) * (predictions - targets)
@@ -563,9 +562,7 @@ def demonstrate_chain_rule() -&gt; None:
         )
         
         # Copiar pesos de nuestra red manual
-        with 
-torch.no
-_grad():
+        with torch.no_grad():
             torch_net[0].weight.copy_(torch.from_numpy(net.layer1.weights.T).float())
             torch_net[0].bias.copy_(torch.from_numpy(net.layer1.bias).float())
             torch_net[2].weight.copy_(torch.from_numpy(net.layer2.weights.T).float())
@@ -633,12 +630,12 @@ class LayerCache:
     output: np.ndarray
     timestamp: float
 </code></pre>
-<p><strong>¿Por qué esto?</strong> En el forward pass, calculan $sigma(x)$. En el backward, necesitan $\sigma(x)$ de nuevo para calcular la derivada $sigma(x)(1 - sigma(x))$. Sin el cache, tendrían que:</p>
+<p><strong>¿Por qué esto?</strong> En el forward pass, calculan $\sigma(x)$. En el backward, necesitan $\sigma(x)$ de nuevo para calcular la derivada $\sigma(x)(1 - \sigma(x))$. Sin el cache, tendrían que:</p>
 <ul>
 <li>Recalcular la exponencial (costoso)</li>
 <li>O guardar solo la entrada y recalcular todo</li>
 </ul>
-<p>Con el cache, reutilizan el resultado. En un batch de 1024 samples con 512 features, esto les ahorra ~100ms por backward pass. Multipliquen eso por 10,000 iteraciones y ya ganaron 16 minutos de entrenamiento.</p>
+<p>Con el cache, reutilizan el resultado y se ahorran una exponencial por elemento en cada backward pass. Ese ahorro se multiplica por cada capa y por cada iteración (el orden de magnitud depende del hardware: mídanlo con su propio batch).</p>
 <h3>2. <strong>La Derivada de Sigmoid</strong></h3>
 <p>En <code>SigmoidLayer.backward()</code>:</p>
 <pre><code class="language-python">local_grad = sigmoid_output * (1.0 - sigmoid_output)
@@ -662,6 +659,7 @@ grad_input = grad_output @ self.weights.T
 <p>$$\frac{\partial L}{\partial W} = \frac{\partial L}{\partial y} \cdot \frac{\partial y}{\partial W} = \text{grad\_output} \cdot x^T$$</p>
 <p>$$\frac{\partial L}{\partial b} = \sum \frac{\partial L}{\partial y}$$</p>
 <p>$$\frac{\partial L}{\partial x} = \frac{\partial L}{\partial y} \cdot \frac{\partial y}{\partial x} = \text{grad\_output} \cdot W^T$$</p>
+<p>Ojo con la convención: las fórmulas de arriba usan $x$ como vector columna ($y = Wx + b$). El código guarda las muestras en filas ($y = xW + b$, con $W$ de forma <code>(input_dim, output_dim)</code>), por eso ahí queda $\partial L/\partial W = x^T \cdot \text{grad\_output}$ y $\partial L/\partial x = \text{grad\_output} \cdot W^T$.</p>
 <p>El orden de las operaciones importa porque estamos manejando matrices. Un error común es hacer <code>grad_output @ x</code> en lugar de <code>x.T @ grad_output</code>, y ahí quedan embalados con un error de dimensiones que los vuelve locos.</p>
 <hr>
 <h2>Comparación con PyTorch: Mismos Números, Distinta Magia</h2>
@@ -672,37 +670,37 @@ grad_input = grad_output @ self.weights.T
 1. FORWARD PASS CON IMPLEMENTACIÓN MANUAL
 --------------------------------------------------------------------------------
 Predicciones shape: (4, 1)
-Loss (MSE): 0.241853
+Loss (MSE): 2.993642
 
 2. BACKWARD PASS - APLICANDO REGLA DE LA CADENA
 --------------------------------------------------------------------------------
 
 Gradientes calculados:
-  layer1_weights: shape=(3, 5), norm=0.048521
-  layer1_bias: shape=(5,), norm=0.025891
-  layer2_weights: shape=(5, 1), norm=0.157824
-  layer2_bias: shape=(1,), norm=0.129847
+  layer1_weights: shape=(3, 5), norm=0.006603
+  layer1_bias: shape=(5,), norm=0.004827
+  layer2_weights: shape=(5, 1), norm=0.831730
+  layer2_bias: shape=(1,), norm=0.745042
 
 3. VALIDACIÓN CON PYTORCH AUTOGRAD
 --------------------------------------------------------------------------------
 
 Comparación de gradientes (Manual vs PyTorch):
-  Layer 1 weights diff: 0.0000000000
-  Layer 1 bias diff: 0.0000000000
-  Layer 2 weights diff: 0.0000000000
-  Layer 2 bias diff: 0.0000000000
+  Layer 1 weights diff: 0.0000000002
+  Layer 1 bias diff: 0.0000000002
+  Layer 2 weights diff: 0.0000000369
+  Layer 2 bias diff: 0.0000000009
 
 ✅ Los gradientes son idénticos (diferencia &lt; 1e-6)
    Esto confirma que nuestra implementación de la regla de la cadena es correcta.
 
 4. ACTUALIZACIÓN DE PESOS (GRADIENT DESCENT)
 --------------------------------------------------------------------------------
-Loss antes: 0.241853
-Loss después: 0.237291
-Mejora: 0.004562
-Cambio en pesos (norma): 0.015782
+Loss antes: 2.993642
+Loss después: 2.870975
+Mejora: 0.122668
+Cambio en pesos (norma): 0.000660
 </code></pre>
-<p><strong>Qué nota, ¿verdad?</strong> Nuestra implementación manual produce <strong>exactamente</strong> los mismos gradientes que PyTorch. Diferencia de literalmente cero. Esto demuestra que:</p>
+<p><strong>Qué nota, ¿verdad?</strong> Nuestra implementación manual produce los mismos gradientes que PyTorch, con diferencias máximas del orden de $10^{-8}$ (PyTorch trabaja en float32 y nuestro NumPy en float64). Fíjense además en las normas: el gradiente de la primera capa es más de 100 veces menor que el de la segunda. Esa es la cadena en acción: cada derivada de la sigmoid vale como máximo 0.25 y achica el gradiente a su paso. Esto demuestra que:</p>
 <ol>
 <li>La regla de la cadena funciona tal cual la matemática dice</li>
 <li>PyTorch no hace magia; hace exactamente esto, pero optimizado en C++/CUDA</li>
@@ -731,14 +729,14 @@ Cambio en pesos (norma): 0.015782
         local_grad = 1.0 / ((1 + np.abs(x)) ** 2)
         return grad_output * local_grad
 </code></pre>
-<p>Y ya. PyTorch <code>autograd</code> no puede hacer eso sin que ustedes definan explícitamente la derivada (via <code>torch.autograd.Function</code>). Ahora saben cómo.</p>
+<p>Y ya. Ojo: en PyTorch ni siquiera tendrían que escribir esa derivada, porque <code>x / (1 + x.abs())</code> está compuesta de operaciones primitivas y <code>autograd</code> la deriva sola con la regla de la cadena. Solo necesitan definir el backward a mano (via <code>torch.autograd.Function</code>) cuando la operación no se puede expresar con primitivas diferenciables, o cuando quieren un backward más estable o eficiente. Ahora saben cómo.</p>
 <h3>3. <strong>Identificación de Bottlenecks de Gradiente</strong></h3>
 <p>Agregar timestamps al cache les permite medir qué capa es más lenta:</p>
 <pre><code class="language-python">@dataclass
 class LayerCache:
     timestamp: float
 </code></pre>
-<p>En producción, cuando su modelo tarda 5 minutos en procesar un batch, pueden identificar que el 80% del tiempo está en el backward de cierta capa custom que hicieron. Sin este nivel de instrumentación, están volando a ciegas.</p>
+<p>En producción, cuando su modelo tarda 5 minutos en procesar un batch, pueden identificar, por ejemplo, que el 80% del tiempo está en el backward de cierta capa custom que hicieron. Sin este nivel de instrumentación, están volando a ciegas.</p>
 <hr>
 <h2>La Matemática de Por Qué Esto Escala (o No)</h2>
 <p>La complejidad temporal del backpropagation es $O(L \cdot P)$ donde:</p>
@@ -753,18 +751,18 @@ class LayerCache:
 <li>$F$ = features por capa (promedio)</li>
 </ul>
 <p>Porque necesitan almacenar las activaciones intermedias en el cache.</p>
-<p>En modelos como GPT-4 con 1.7 trillones de parámetros y 120 capas:</p>
+<p>Tomen un modelo grande hipotético de 120 capas, con 8192 features por capa y un batch de 1024:</p>
 <p>$$\text{Memoria de activaciones} \approx 120 \text{ capas} \times 8192 \text{ features} \times 1024 \text{ batch} \times 4 \text{ bytes/float}$$</p>
 <p>$$\approx 4 \text{ GB por forward pass}$$</p>
-<p>Por eso técnicas como <strong>gradient checkpointing</strong> (recomputar activaciones en lugar de almacenarlas) son críticas en modelos grandes. Pero solo pueden implementar eso si entienden la cadena y dónde recomputar.</p>
+<p>Es un orden de magnitud ilustrativo: un transformer real guarda varios tensores por capa (y depende de la longitud de secuencia), así que en la práctica es un piso, no un techo. Por eso técnicas como <strong>gradient checkpointing</strong> (recomputar activaciones en lugar de almacenarlas) son críticas en modelos grandes. Pero solo pueden implementar eso si entienden la cadena y dónde recomputar.</p>
 <hr>
 <h2>¿Cuándo Necesitan Implementar Esto Manualmente?</h2>
-<p>En el 95% de los casos, usen PyTorch <code>autograd</code>. Pero hay situaciones donde necesitan bajar a este nivel:</p>
+<p>En la gran mayoría de los casos, usen PyTorch <code>autograd</code>. Pero hay situaciones donde necesitan bajar a este nivel:</p>
 <ol>
 <li><strong>Operaciones custom con hardware específico</strong>: Si están usando TPUs o ASICs custom y PyTorch no soporta la operación nativamente.</li>
 <li><strong>Debugging de gradientes en investigación</strong>: Cuando están implementando una nueva arquitectura y los gradientes hacen cosas raras, necesitan inspeccionar cada capa.</li>
 <li><strong>Optimización extrema</strong>: En algunos casos, pueden escribir backward passes custom que son más eficientes que el autodiff genérico.</li>
-<li><strong>Educación</strong>: Para entrenar a su equipo. Créanme, un desarrollador que entiende la regla de la cadena debuggea 10x más rápido que uno que solo sabe &quot;PyTorch lo hace&quot;.</li>
+<li><strong>Educación</strong>: Para entrenar a su equipo. Créanme, un desarrollador que entiende la regla de la cadena debuggea mucho más rápido que uno que solo sabe &quot;PyTorch lo hace&quot;.</li>
 </ol>
 <hr>
 <h2>Conclusión: La Cadena es Simple, pero Crítica</h2>

@@ -153,7 +153,7 @@ nav {
 <p>Hoy vamos a construir fundaciones sólidas. Nada de &quot;ahí se ve&quot;. Vamos a entender <strong>por qué</strong> los tipos importan en ML, <strong>cómo</strong> Python los maneja bajo el capó, y <strong>qué</strong> hacer para que tu código no sea una bomba de tiempo.</p>
 <hr>
 <h2>🎯 El Problema Real: Por Qué los Tipos Básicos Te Pueden Joder el Modelo</h2>
-<p>Imaginate esto: estás entrenando un modelo de NLP y de repente la loss explota a <code>NaN</code>. Revisás el código 3 horas y encontrás que alguien guardó embeddings como <code>List[List[float]]</code> en lugar de un tensor. El garbage collector de Python estaba matándote la memoria, y encima el tipo <code>float</code> de Python (64 bits) te estaba comiendo el doble de RAM vs <code>float32</code> de NumPy.</p>
+<p>Imaginate esto: estás entrenando un modelo de NLP y de repente la loss explota a <code>NaN</code>. Revisás el código 3 horas y encontrás que alguien guardó embeddings como <code>List[List[float]]</code> en lugar de un tensor. Cada <code>float</code> de Python es un objeto aparte y te estaba matando la memoria: 24 bytes por objeto más 8 del puntero en la lista, contra 4 bytes de un <code>float32</code> de NumPy.</p>
 <p><strong>Regla de Oro</strong>: En ML, el tipo de dato <strong>define</strong>:</p>
 <ol>
 <li><strong>Precisión numérica</strong> (float16 vs float64 = 4x diferencia en memoria)</li>
@@ -217,8 +217,8 @@ class MLNumber(Generic[T]):
     2. En ML queremos control explícito: float32 (4 bytes) o float16 (2 bytes)
     3. Evitamos conversiones implícitas que matan performance
     
-    Slots: Reduce memoria ~40% vs dict-based attrs
-    Frozen: Inmutabilidad = thread-safe para entrenamiento distribuido
+    Slots: ahorra el __dict__ de cada instancia
+    Frozen: atributos de solo lectura (sin estado mutable compartido entre hilos)
     &quot;&quot;&quot;
     value: T
     dtype: Literal[&#39;int32&#39;, &#39;float16&#39;, &#39;float32&#39;, &#39;float64&#39;]
@@ -235,10 +235,16 @@ class MLNumber(Generic[T]):
         # Validar rangos según precisión
         if self.dtype == &#39;float16&#39;:
             max_val = 65504.0  # Max de float16
+            min_normal = 6.1e-5  # Mínimo normal de float16
             if abs(float(self.value)) &gt; max_val:
                 raise ValueError(
                     f&quot;Overflow: {self.value} no cabe en float16 (max={max_val}). &quot;
                     f&quot;Usá float32 o normalizá tus features.&quot;
+                )
+            if 0 &lt; abs(float(self.value)) &lt; min_normal:
+                raise ValueError(
+                    f&quot;Underflow: {self.value} no cabe en float16 (min normal={min_normal}). &quot;
+                    f&quot;Usá float32.&quot;
                 )
     
     def to_numpy(self) -&gt; np.number:
@@ -274,8 +280,8 @@ def safe_division(
     divisiones por cero son comunes (batch vacío, clase sin samples).
     
     Args:
-        epsilon: Valor mínimo para denominador. Default 1e-8 es seguro
-                 hasta float16 (min positive normal = 6e-5)
+        epsilon: Valor mínimo para denominador. Default 1e-8 sirve para float32/float64;
+                 en float16 (min positive normal ≈ 6e-5) usá un epsilon mayor
     &quot;&quot;&quot;
     # Unwrap MLNumber si es necesario
     num = numerator.value if isinstance(numerator, MLNumber) else numerator
@@ -332,9 +338,7 @@ class TypeValidator:
             raise RuntimeError(
                 f&quot;Operación &#39;{operation}&#39; espera tensor en {expected_device}, &quot;
                 f&quot;pero está en {actual}. &quot;
-                f&quot;Llamá 
-tensor.to
-(&#39;{expected_device}&#39;) antes.&quot;
+                f&quot;Llamá tensor.to(&#39;{expected_device}&#39;) antes.&quot;
             )
 
 
@@ -344,14 +348,14 @@ def batch_normalize_typed(
     features: NDArray[np.float32],
     epsilon: float = 1e-5
 ) -&gt; NDArray[np.float32]:
-    &quot;&quot;&quot;Batch normalization con tipos explícitos.
+    r&quot;&quot;&quot;Batch normalization con tipos explícitos.
     
     Matemática:
     \hat{x}_i = \frac{x_i - \mu}{\sqrt{\sigma^2 + \epsilon}}
     
     Por qué float32:
     - Balance entre precisión y memoria
-    - Compatible con 99% de GPUs sin conversión
+    - Es el dtype por defecto de PyTorch y el más soportado en GPUs
     - Suficiente para mantener gradientes estables
     &quot;&quot;&quot;
     # Validar tipo de entrada
@@ -467,9 +471,7 @@ class TypeConverter:
         
         # Mover a device solo una vez al final
         if device != &#39;cpu&#39;:
-            tensor = 
-tensor.to
-(device)
+            tensor = tensor.to(device)
         
         return tensor
     
@@ -502,7 +504,7 @@ def demo_type_system():
     time_list = time.perf_counter() - start
     memory_list = sys.getsizeof(data_list) + sum(
         sys.getsizeof(row) for row in data_list
-    )
+    ) + batch_size * feature_dim * sys.getsizeof(1.0)  # + los objetos float (24 B c/u)
     print(f&quot;   Tiempo: {time_list:.4f}s&quot;)
     print(f&quot;   Memoria: {memory_list / 1e6:.2f} MB\n&quot;)
     
@@ -520,9 +522,7 @@ def demo_type_system():
     
     # Conversión type-safe
     converter = TypeConverter()
-    tensor = 
-converter.to
-_tensor(
+    tensor = converter.to_tensor(
         data_numpy,
         precision=PrecisionLevel.MEDIUM,
         device=&#39;cpu&#39;
@@ -546,9 +546,7 @@ _tensor(
     lr = MLNumber(value=0.001, dtype=&#39;float32&#39;)
     print(f&quot;✅ Learning rate: {lr.value} ({lr.dtype})&quot;)
     print(f&quot;   Memoria: {lr.memory_bytes} bytes&quot;)
-    print(f&quot;   Como tensor: {
-lr.to
-_torch()}&quot;)
+    print(f&quot;   Como tensor: {lr.to_torch()}&quot;)
 
 
 if __name__ == &#39;__main__&#39;:
@@ -565,26 +563,24 @@ model.forward(features)  # 💥 TypeError: expected Tensor, got list
 <p><strong>Después</strong> (con nuestro sistema):</p>
 <pre><code class="language-python"># ✅ Conversión type-safe + validación
 converter = TypeConverter()
-features_tensor = 
-converter.to
-_tensor(
+features_tensor = converter.to_tensor(
     features,
     precision=PrecisionLevel.MEDIUM,  # Explícito: float32 = mitad de RAM
     device=&#39;cuda&#39;
 )
-model.forward(features_tensor)  # ✅ Funciona, 50% menos memoria
+model.forward(features_tensor)  # ✅ Funciona, mucha menos memoria
 </code></pre>
 <h3>Escenario Real 2: NaN en Loss Function</h3>
 <p><strong>Problema</strong>: Learning rate $\eta = 10^{-8}$ en float16 → se redondea a 0 → modelo no aprende.</p>
 <p><strong>Solución con MLNumber</strong>:</p>
 <pre><code class="language-python">lr = MLNumber(value=1e-8, dtype=&#39;float16&#39;)  # 💥 ValueError en __post_init__
-# Error: &quot;1e-08 no cabe en float16 (min normal = 6e-5). Usá float32&quot;
+# Error: &quot;Underflow: 1e-08 no cabe en float16 (min normal=6.1e-05). Usá float32.&quot;
 
 # Fix:
 lr = MLNumber(value=1e-8, dtype=&#39;float32&#39;)  # ✅ OK
 </code></pre>
 <h3>Métrica de Impacto</h3>
-<p>En un pipeline real con batches de 32 samples, 512 features:</p>
+<p>Orden de magnitud esperado para un batch de 10,000 samples × 512 features (memoria calculada: 5.12 M de valores × 32 B vs × 4 B; tiempos ilustrativos, no medidos):</p>
 <table>
 <thead>
 <tr>
@@ -596,19 +592,19 @@ lr = MLNumber(value=1e-8, dtype=&#39;float32&#39;)  # ✅ OK
 </thead>
 <tbody><tr>
 <td><code>List[List[float]]</code></td>
-<td>134.2</td>
+<td>≈ 165</td>
 <td>1250</td>
 <td>3 (Python→NumPy→Tensor)</td>
 </tr>
 <tr>
 <td><code>np.float32 directo</code></td>
-<td>67.1</td>
+<td>≈ 20.5</td>
 <td>15</td>
 <td>1 (NumPy→Tensor, zero-copy)</td>
 </tr>
 <tr>
 <td><strong>Mejora</strong></td>
-<td><strong>50% menos</strong></td>
+<td><strong>≈ 88% menos</strong></td>
 <td><strong>83x más rápido</strong></td>
 <td><strong>66% menos overhead</strong></td>
 </tr>

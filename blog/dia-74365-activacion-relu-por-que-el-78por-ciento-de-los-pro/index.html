@@ -167,7 +167,7 @@ nav {
 <h2>📐 La Matemática de ReLU: Simple, Brutal y con Consecuencias</h2>
 <p>Esta función tiene la cara más inocente del zoo de activaciones, pero esconde todo el poder del entrenamiento moderno de redes profundas.</p>
 <p>$$f(x) = \max(0, x) = \begin{cases} x &amp; \text{si } x &gt; 0 \\ 0 &amp; \text{si } x \leq 0 \end{cases}$$</p>
-<p>&quot;Esta ecuación parece trivial, pero tiene TODO el poder de hacer posible el entrenamiento de redes con cientos de capas. Vamos a desmenuzarla símbolo por símbolo porque acá es donde la mayoría se pierde.&quot;</p>
+<p>&quot;Esta ecuación parece trivial, pero tiene TODO el poder de hacer posible el entrenamiento de redes profundas (junto con buena inicialización, normalización y conexiones residuales). Vamos a desmenuzarla símbolo por símbolo porque acá es donde la mayoría se pierde.&quot;</p>
 <h3>Descomposición Completa: Entendiendo Cada Símbolo</h3>
 <p>$f(x)$ <strong>(Activación de Salida) - Lo Que Sale de la Neurona</strong></p>
 <pre><code class="language-javascript">f(x) = la salida que se propaga a la siguiente capa
@@ -201,7 +201,7 @@ print(f&quot;Salida:   {out.tolist()}&quot;)
 <p><strong>Analogía</strong>: Como cobrar una deuda: si te deben positivo, lo cobrás; si el balance es negativo, simplemente no cobrás nada.</p>
 <p>En Machine Learning:</p>
 <ul>
-<li><strong>Sparsity</strong>: En promedio, el 50% de las neuronas estarán a cero en cualquier forward pass. Eso es eficiencia computacional brutal.</li>
+<li><strong>Sparsity</strong>: Con pre-activaciones centradas en cero (lo típico al inicializar), cerca del 50% de las neuronas quedan en cero en un forward pass. Eso es eficiencia computacional brutal.</li>
 <li><strong>No linealidad</strong>: Aunque parece lineal por partes, la composición de múltiples capas ReLU crea fronteras de decisión altamente no lineales.</li>
 </ul>
 <p><strong>Dimensionalidad importa</strong>: Para una capa con entrada $\mathbf{x} \in \mathbb{R}^{n}$, ReLU opera element-wise: $\text{ReLU}(\mathbf{x})_i = \max(0, x_i)$. La forma del tensor no cambia.</p>
@@ -426,20 +426,20 @@ nn.init.zeros_(model.bias)
 <hr>
 <h3>Error 2: Usar <code>inplace=True</code> Con Autograd en Grafos Que Se Reusan</h3>
 <p><strong>El problema</strong>:</p>
-<pre><code class="language-python">relu = nn.ReLU(inplace=True)  # ❌ Modifica el tensor original
+<pre><code class="language-python">relu = nn.ReLU(inplace=True)  # ❌ Modifica el tensor de entrada
 
 x = torch.randn(4, 8, requires_grad=True)
-residual = x
-out = relu(x)
-loss = (out + residual).sum()
+h = torch.sigmoid(x)  # sigmoid guarda su salida h para calcular su propio backward
+out = relu(h)         # ❌ ReLU in-place sobrescribe h
+loss = out.sum()
 loss.backward()  # RuntimeError: one of the variables needed for gradient
                  # computation has been modified by an inplace operation
 </code></pre>
 <p><strong>Por qué falla</strong>:</p>
-<p><code>inplace=True</code> modifica el tensor en memoria antes de que autograd haya guardado el valor original para el backward pass. En conexiones residuales (ResNets, DenseNets), ese tensor original es necesario para calcular el gradiente de la skip connection.</p>
+<p><code>inplace=True</code> sobrescribe en memoria el tensor de entrada. Si otra operación del grafo lo necesitaba para su backward, autograd lanza el <code>RuntimeError</code>; y si lo reutilizás como skip connection (ResNets, DenseNets), la rama residual recibe en silencio el valor ya rectificado en vez del original.</p>
 <p>$$\frac{\partial \mathcal{L}}{\partial x} = \frac{\partial \mathcal{L}}{\partial \text{out}} \cdot \mathbf{1}[x &gt; 0] + \frac{\partial \mathcal{L}}{\partial \text{residual}}$$</p>
-<p>Si $x$ fue modificado in-place, el primer término pierde la información de $x$ pre-ReLU.</p>
-<pre><code class="language-python">x = torch.tensor([-1.0, 2.0, -0.5, 3.0], requires_grad=True)
+<p>Si $x$ fue modificado in-place, cualquier otra operación que necesitaba el $x$ original (la skip connection, o el backward de la capa anterior) ve el valor ya rectificado.</p>
+<pre><code class="language-python">x = torch.tensor([-1.0, 2.0, -0.5, 3.0])  # sin requires_grad: in-place sobre una hoja con grad lanza error
 y = x  # misma referencia
 relu_inplace = nn.ReLU(inplace=True)
 relu_inplace(x)
@@ -469,7 +469,7 @@ for epoch in range(100):
 </code></pre>
 <p><strong>Por qué falla</strong>:</p>
 <p>Una vez que $z_j &lt; 0$ para todos los ejemplos del dataset, la neurona $j$ tiene gradiente cero permanentemente:</p>
-<p>$$\frac{\partial \mathcal{L}}{\partial w_j} = \frac{\partial \mathcal{L}}{\partial a_j} \cdot \underbrace{f&#39;(z_j)}_{=,0} \cdot x = 0$$</p>
+<p>$$\frac{\partial \mathcal{L}}{\partial w_j} = \frac{\partial \mathcal{L}}{\partial a_j} \cdot \underbrace{f&#39;(z_j)}_{=\,0} \cdot x = 0$$</p>
 <p>El peso nunca se mueve. La neurona murió.</p>
 <pre><code class="language-python">def check_dead_neurons(model: nn.Module, X: torch.Tensor) -&gt; None:
     activations = []
@@ -521,7 +521,7 @@ block = nn.Sequential(  # ✓ BatchNorm antes de ReLU mantiene pre-activaciones 
 <p><strong>Por qué falla</strong>:</p>
 <p>ReLU elimina todas las salidas negativas. Para clasificación con <code>CrossEntropyLoss</code>, los logits deben poder ser negativos (representan preferencia relativa entre clases). Si cortás los negativos, el modelo no puede expresar &quot;esta clase es menos probable&quot; con la misma fuerza.</p>
 <p>$$P(y=k \mid x) = \frac{e^{z_k}}{\sum_j e^{z_j}}$$</p>
-<p>Si $z_k = 0$ (porque ReLU lo mató), el modelo asigna probabilidad $\frac{1}{K}$ a esa clase — como si fuera totalmente indiferente.</p>
+<p>Si $z_k = 0$ (porque ReLU lo mató), esa clase queda con logit 0 y no puede ir por debajo de ahí; si todos los logits son negativos, todos colapsan a 0 y el modelo asigna $\frac{1}{K}$ a cada clase — totalmente indiferente.</p>
 <p><strong>La solución</strong>:</p>
 <pre><code class="language-python">class Classifier(nn.Module):
     def __init__(self):
@@ -541,11 +541,11 @@ block = nn.Sequential(  # ✓ BatchNorm antes de ReLU mantiene pre-activaciones 
 <p>ReLU no es &quot;la activación sencilla que pone ceros&quot;. Es resolver el problema fundamental del vanishing gradient mediante:</p>
 <p>$$f(x) = \max(0, x)$$</p>
 <p>Con una derivada que preserva el gradiente intacto en la zona activa:</p>
-<p>$$f&#39;(x) = \mathbf{1}[x &gt; 0] \in {0, 1}$$</p>
+<p>$$f&#39;(x) = \mathbf{1}[x &gt; 0] \in \{0, 1\}$$</p>
 <p>Con todas las implicaciones que eso conlleva:</p>
 <ul>
-<li><strong>Gradiente en backprop</strong>: $1$ exacto para neuronas activas, lo que permite entrenar redes de 100+ capas sin vanishing gradient.</li>
-<li><strong>Sparsity estructural</strong>: ~50% de neuronas inactivas por batch → eficiencia computacional sin sacrificar capacidad expresiva.</li>
+<li><strong>Gradiente en backprop</strong>: $1$ exacto para neuronas activas, lo que evita que la activación atenúe el gradiente (las redes de 100+ capas necesitan además conexiones residuales y normalización).</li>
+<li><strong>Sparsity estructural</strong>: ~50% de neuronas inactivas por batch al inicializar → eficiencia computacional sin sacrificar capacidad expresiva.</li>
 <li><strong>Dying ReLU como deuda técnica</strong>: neuronas que mueren permanentemente si los gradientes las empujan a zona negativa, requiriendo monitoreo activo en producción.</li>
 <li><strong>Inicialización importa</strong>: He initialization es el estándar para redes con ReLU — $\text{Var}(w) = \frac{2}{n_{\text{in}}}$. Usar Xavier aquí es asumir Sigmoid, y eso se paga en convergencia lenta.</li>
 </ul>

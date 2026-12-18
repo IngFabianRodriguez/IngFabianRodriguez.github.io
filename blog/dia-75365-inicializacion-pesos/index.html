@@ -123,7 +123,7 @@ nav {
 
   <article class="article-body">
 <h2>Introduccion: cuando el modelo "no aprende" y no es tu optimizador</h2>
-<p>Eran las dos de la manana de un jueves cuando me brincaron al canal de guardia. Un modelo de recomendaciones llevaba seis horas corriendo con un loss clavado en <code>0.6931</code>, el mismo numero exacto que sale de $- \ln(1/2)$: la entropia de tirar una moneda. El data scientist de turno juraba que no habia tocado nada en tres dias. Cuando meti las narices, encontre que "alguien" (no el, obviamente) habia metido una sola linea en el <code>model.apply()</code>: <code>nn.init.uniform_(m.weight, -0.001, 0.001)</code> en una red de doce capas con ReLU. Los gradientes ya eran NaN en la capa 4. Habiamos quemado GPU por seis horas por una constante mal puesta.</p>
+<p>Eran las dos de la manana de un jueves cuando me brincaron al canal de guardia. Un modelo de recomendaciones llevaba seis horas corriendo con un loss clavado en <code>0.6931</code>, el mismo numero exacto que sale de $- \ln(1/2)$: la entropia de tirar una moneda. El data scientist de turno juraba que no habia tocado nada en tres dias. Cuando meti las narices, encontre que "alguien" (no el, obviamente) habia metido una sola linea en el <code>model.apply()</code>: <code>nn.init.uniform_(m.weight, -0.001, 0.001)</code> en una red de doce capas con ReLU. Los gradientes ya eran practicamente cero en la capa 4. Habiamos quemado GPU por seis horas por una constante mal puesta.</p>
 <p>Y mira, esto no es un caso aislado. La inicializacion de pesos es de esas cosas que "funcionan" hasta que dejas de hacerlo bien, y cuando revientan, revientan calladito. Lo peor: la mayoria de juniors (y mas de un senior que se hace el que sabe) copian y pegan el <code>xavier_normal_</code> que esta en Stack Overflow sin entender por que esa formula especifica existe. Hoy te voy a mostrar la matematica, el mecanismo interno de <code>torch.nn.init</code>, y una clase production-ready que uso en proyectos reales.</p>
 <p>Parce, si trabajas con deep learning en produccion, este tema te muerde tarde o temprano. Es de esos bugs que no aparecen en los tests unitarios: aparecen cuando el F1 score de tu modelo "converge" a un valor que coincide sospechosamente con la moda de la clase mayoritaria.</p>
 <h2>1. Que es la inicializacion de pesos? (Y por que deberia importarte)</h2>
@@ -178,7 +178,7 @@ $$
 $$
 \sigma_W = \sqrt{\frac{2}{n_{in}}}
 $$
-<p>Glorot y Bengio (2010) propusieron una inicializacion que preserva la varianza <strong>tanto en forward como en backward</strong>, usando la media geometrica de los <code>fan_in</code> y <code>fan_out</code>:</p>
+<p>Glorot y Bengio (2010) propusieron una inicializacion que preserva la varianza <strong>tanto en forward como en backward</strong>, promediando <code>fan_in</code> y <code>fan_out</code> (media aritmetica en el denominador):</p>
 $$
 \sigma_W = \sqrt{\frac{2}{n_{in} + n_{out}}}
 $$
@@ -187,9 +187,9 @@ $$
 <ol>
   <li>Calcula <code>fan_in</code> y <code>fan_out</code> segun la dimensionalidad del tensor: para <code>Linear.weight</code> usa <code>(out_features, in_features)</code>; para <code>Conv2d.weight</code> usa <code>(out_channels, in_channels, kH, kW)</code> y multiplica las dimensiones espaciales.</li>
   <li>Selecciona el <strong>gain</strong> segun la no-linealidad objetivo: <code>calculate_gain("relu") = sqrt(2) ≈ 1.4142</code>, <code>calculate_gain("tanh") = 5/3 ≈ 1.6667</code>, <code>calculate_gain("sigmoid") = 1</code>, <code>calculate_gain("leaky_relu", a=0.01) ≈ 1.4141</code>.</li>
-  <li>Calcula el <code>std</code> final: para <code>kaiming_normal_</code> con <code>mode="fan_in"</code> y <code>nonlinearity="relu"</code>, el <code>std</code> es <code>gain / sqrt(fan_in) = sqrt(2 / fan_in)</code>. Luego genera muestras de una normal y las trunca a $[-2\sigma, 2\sigma]$ para evitar outliers.</li>
+  <li>Calcula el <code>std</code> final: para <code>kaiming_normal_</code> con <code>mode="fan_in"</code> y <code>nonlinearity="relu"</code>, el <code>std</code> es <code>gain / sqrt(fan_in) = sqrt(2 / fan_in)</code>. Luego llena el tensor con muestras de una normal $\mathcal{N}(0, \sigma^2)$, sin truncar.</li>
 </ol>
-<p>Internamente, las versiones <code>*_uniform_</code> calculan el bound como $\pm \sqrt{3} \cdot \sigma$ (la varianza de una uniforme en $[a,b]$ es $(b-a)^2/12$, asi que para alcanzar $\text{Var}(W)$ target, $a-b = \sqrt{12 \cdot \text{Var}} = 2\sqrt{3 \cdot \text{Var}}$). Por eso la uniforme tiene un rango mas amplio que la normal: la energia se reparte distinto en $[-\sqrt{3}\sigma, \sqrt{3}\sigma]$.</p>
+<p>Internamente, las versiones <code>*_uniform_</code> calculan el bound como $\pm \sqrt{3} \cdot \sigma$ (la varianza de una uniforme en $[a,b]$ es $(b-a)^2/12$, asi que para alcanzar $\text{Var}(W)$ target, $b-a = \sqrt{12 \cdot \text{Var}} = 2\sqrt{3 \cdot \text{Var}}$). Por eso la uniforme queda acotada en $[-\sqrt{3}\sigma, \sqrt{3}\sigma]$, sin las colas que si tiene una normal con la misma varianza.</p>
 <p>Diagrama de flujo simplificado:</p>
 <pre><code class="language-text">funcion_init(tensor, scheme, nonlinearity, mode):
     shape  = tensor.shape
@@ -200,9 +200,9 @@ $$
         fan_in  = shape[1] * receptive;  fan_out = shape[0] * receptive  # Conv
     gain = calculate_gain(nonlinearity)
     std  = gain / sqrt(fan_in si mode='fan_in' sino fan_out)
-    if scheme es 'normal':   tensor.normal_(0, std).clamp_(-2*std, 2*std)
+    if scheme es 'normal':   tensor.normal_(0, std)
     if scheme es 'uniform':  tensor.uniform_(-sqrt(3)*std, sqrt(3)*std)</code></pre>
-<p>Detalle importante: para <code>*_normal_</code>, los valores fuera de $[-2\sigma, 2\sigma]$ se truncan (no se rechazan como en muestreo puro). Eso introduce un sesgo pequeno pero mejora estabilidad numerica y mantiene el tensor en float32 sin sorpresas tipo NaN en arquitecturas profundas.</p>
+<p>Detalle importante: <code>kaiming_normal_</code> y <code>xavier_normal_</code> NO truncan: las colas de la normal quedan intactas. Si quieres truncar, usa <code>trunc_normal_</code>, que recibe los limites <code>a</code> y <code>b</code> en valores absolutos (no en multiplos de $\sigma$): con <code>std=0.02</code> y los <code>a=-2.0, b=2.0</code> por defecto el corte cae a $100\sigma$, o sea que casi no trunca nada.</p>
 <h2>3. <code>torch.nn.init</code>: Uso Directo y Casos de Control Fino</h2>
 <p>El 90% del tiempo vas a usar <code>model.apply(fn)</code>, donde <code>fn</code> recibe cada submódulo. Esta es la forma canonica:</p>
 <pre><code class="language-python">import torch.nn as nn
@@ -346,22 +346,23 @@ class InitStats:
     def initialize_module(self, module: nn.Module,
                           scheme: InitScheme | None = None,
                           recurse: bool = True) -&gt; list[InitStats]:
-        results = [self.initialize(module, scheme)]
-        if recurse:
-            for child in module.modules():
-                if child is module:
-                    continue
-                try:
-                    results.append(self.initialize(child, scheme))
-                except TypeError:
-                    pass   # submodulos sin peso (Dropout, BatchNorm sin affine)
+        results: list[InitStats] = []
+        targets = module.modules() if recurse else [module]
+        for child in targets:
+            try:
+                results.append(self.initialize(child, scheme))
+            except TypeError:
+                pass   # modulos sin pesos soportados (contenedores, ReLU, Dropout, BatchNorm)
         return results
 
     def _stats(self, weight: torch.Tensor, fan_in: int, fan_out: int,
                scheme: InitScheme, layer_type: str) -&gt; InitStats:
         if scheme in (InitScheme.KAIMING_RELU, InitScheme.KAIMING_LEAKY_001):
             theoretical = (2.0 / fan_in) ** 0.5
-        elif scheme in (InitScheme.XAVIER_TANH, InitScheme.XAVIER_SIGMOID):
+        elif scheme == InitScheme.XAVIER_TANH:
+            theoretical = (init.calculate_gain("tanh")
+                           * (2.0 / (fan_in + fan_out)) ** 0.5)
+        elif scheme == InitScheme.XAVIER_SIGMOID:
             theoretical = (2.0 / (fan_in + fan_out)) ** 0.5
         elif scheme == InitScheme.TRUNC_NORM_002:
             theoretical = 0.02
@@ -453,7 +454,7 @@ for s in stats:
   <li><code>fc2.weight</code> shape <code>(128, 256)</code>: $\text{fan\_in}=256$, $\sigma_{\text{teo}} = \sqrt{2/256} \approx 0.08839$.</li>
   <li><code>fc3.weight</code> shape <code>(10, 128)</code>: $\text{fan\_in}=128$, $\sigma_{\text{teo}} \approx 0.12500$.</li>
 </ul>
-<p>Las dos primeras deberian pasar; <code>fc3</code> (sin ReLU encima) tambien pasa porque <code>kaiming_normal_</code> usa el gain de la no-linealidad siguiente, no la propia.</p>
+<p>Las dos primeras deberian pasar; <code>fc3</code> (sin ReLU encima) tambien pasa porque el esquema se aplica igual a todas las capas Linear y el chequeo compara contra la misma formula $\sqrt{2/\text{fan\_in}}$, aunque despues de <code>fc3</code> no haya ReLU (en un head de clasificacion suele convenir gain=1).</p>
 <h3>5.2 CNN con ReLU para CIFAR-10</h3>
 <pre><code class="language-python">class CNN(nn.Module):
     def __init__(self):
@@ -464,9 +465,9 @@ for s in stats:
         self.fc = nn.Linear(256 * 4 * 4, 10)
 
     def forward(self, x):
-        x = torch.relu(self.conv1(x))
-        x = torch.relu(self.conv2(x))
-        x = torch.relu(self.conv3(x))
+        x = torch.max_pool2d(torch.relu(self.conv1(x)), 2)   # 32 -&gt; 16
+        x = torch.max_pool2d(torch.relu(self.conv2(x)), 2)   # 16 -&gt; 8
+        x = torch.max_pool2d(torch.relu(self.conv3(x)), 2)   # 8 -&gt; 4
         x = x.view(x.size(0), -1)
         return self.fc(x)
 
@@ -491,8 +492,9 @@ initializer = WeightInitializer(
     default_scheme=InitScheme.TRUNC_NORM_002
 )
 initializer.initialize_module(model)
-# embeddings -&gt; std exactamente 0.02 (trunc normal los mantiene)
-# proj.weight shape (768, 768) -&gt; std_teo = sqrt(2/(768+768)) ≈ 0.0361</code></pre>
+# embeddings -&gt; std ≈ 0.02 (con a=-2, b=2 casi no hay truncamiento)
+# proj.weight shape (768, 768) -&gt; tambien std ≈ 0.02: el esquema se aplica a todos los modulos
+# (con Xavier seria sqrt(2/(768+768)) ≈ 0.0361)</code></pre>
 <h2>6. Debugging: Cuando Todo se Va a la Mierda</h2>
 <h3>6.1 Problema: activaciones que colapsan a cero</h3>
 <pre><code class="language-python">m = nn.Sequential(nn.Linear(100, 256), nn.ReLU(),
@@ -503,14 +505,14 @@ x = torch.randn(64, 100)
 y = m(x)</code></pre>
 <p>Deteccion numerica:</p>
 <ul>
-  <li><code>float(y.std().item())</code> ≈ 0.0 (salidas planas).</li>
+  <li><code>float(y.std(dim=0).mean().item())</code> ≈ 0.0 (la salida casi no cambia entre ejemplos del batch).</li>
   <li><code>float(m[0].weight.abs().max().item())</code> = 1e-5 (pesos ridiculamente pequenos).</li>
-  <li><code>float((m[1](m[0](x)) > 0).float().mean().item())</code> cercano a 0 o 1: ReLU colapsado.</li>
+  <li><code>(m[1](m[0](x)) &gt; 0).float().mean(dim=0)</code> con valores solo 0 o 1: cada neurona queda siempre prendida o siempre apagada, sin importar la entrada (ReLU colapsado).</li>
 </ul>
 <p>Soluciones, de menos a mas invasivas:</p>
 <ol>
-  <li><strong>Cambiar el esquema</strong>: <code>init.kaiming_normal_(m[0].weight, nonlinearity='relu')</code> para cada capa. Soluciona el 95% de los casos.</li>
-  <li><strong>Switch a Leaky ReLU</strong>: aumenta <code>init.calculate_gain('leaky_relu', a=0.01) ≈ 1.4142</code> y rompe la monotonía degenerada donde todas las neuronas caen en la zona muerta.</li>
+  <li><strong>Cambiar el esquema</strong>: <code>init.kaiming_normal_(m[0].weight, nonlinearity='relu')</code> para cada capa. Soluciona la mayoria de los casos.</li>
+  <li><strong>Switch a Leaky ReLU</strong>: <code>init.calculate_gain('leaky_relu', a=0.01) ≈ 1.4141</code> (casi igual al de ReLU) y deja pasar un gradiente pequeno en la zona negativa, asi las neuronas no quedan muertas.</li>
   <li><strong>Verificar el orden</strong>: un bug clasico es cargar <code>state_dict</code> y luego llamar <code>apply</code>. El <code>apply</code> pisa los pesos preentrenados. Cambia el orden o filtra por nombre.</li>
   <li><strong>Escalar el learning rate inversamente al fan-in</strong>: $lr_{\text{eff}} = lr / \sqrt{n_{in}}$. Cuando la inicializacion no se puede tocar (compatibilidad de checkpoint), esta es la salida elegante.</li>
 </ol>
@@ -527,7 +529,8 @@ y = m(x)</code></pre>
         return x
 
 m = DeepMLP()
-init.normal_(m.layers[0].weight, std=1.0)   # std descontrolada
+for l in m.layers:
+    init.normal_(l.weight, std=1.0)   # std descontrolada: cada capa multiplica la escala por ~16
 x = torch.randn(8, 512)
 y = m(x)
 y.sum().backward()
@@ -541,29 +544,29 @@ print(float(m.layers[10].weight.grad.std()))</code></pre>
 <ol>
   <li><strong>Kaiming/He estandar</strong>: <code>init.kaiming_normal_(m.layers[i].weight, mode='fan_in', nonlinearity='relu')</code> en cada capa. $\sigma = \sqrt{2/512} \approx 0.0625$.</li>
   <li><strong>Gradient clipping</strong>: <code>torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)</code>. No sustituye a una buena init, pero como red de seguridad funciona.</li>
-  <li><strong>Residual connections</strong>: si ReLU amplifica exponencialmente, agregar un residual <code>x + self.layers[i](x)</code> mantiene la varianza a lo largo de la profundidad. Es lo que hace ResNet, basicamente.</li>
-  <li><strong>Mixed precision + <code>torch.cuda.amp.GradScaler</code></strong>: a veces la explosion es por underflow en fp16; forzar <code>dtype=torch.float32</code> en los pesos y bajarlos a fp16 en el forward puede revelar que la explosion era numerica, no algoritmica.</li>
+  <li><strong>Residual connections</strong>: si ReLU amplifica exponencialmente, agregar un residual <code>x + self.layers[i](x)</code> le da al gradiente un camino directo que no se multiplica capa a capa (en la practica se combina con normalizacion). Es lo que hace ResNet, basicamente.</li>
+  <li><strong>Mixed precision + <code>torch.cuda.amp.GradScaler</code></strong>: a veces la inestabilidad es numerica (overflow o underflow en fp16) y no algoritmica; mantener los pesos en <code>float32</code> y dejar que <code>autocast</code> baje a fp16 solo el forward ayuda a separar una causa de la otra.</li>
 </ol>
 <h3>6.3 Problema: loss clavada en $- \ln(1/n\_classes)$</h3>
-<p>Es el clasico: el modelo aprendio a predecir siempre la clase mayoritaria. La causa casi nunca es el optimizador, sino que el head final arranca con pesos que hacen que los logits iniciales sean todos similares:</p>
+<p>Es el clasico: el modelo se queda prediciendo una distribucion casi uniforme (o la clase mayoritaria). La causa casi nunca es el optimizador, sino que el head final arranca con pesos que hacen que los logits iniciales sean todos similares:</p>
 <pre><code class="language-python">logits = torch.tensor([[-0.1, -0.05, -0.07]])   # logits casi identicos
 probs  = torch.softmax(logits, dim=-1)
-# probs ≈ tensor([[0.322, 0.348, 0.330]])  -- basicamente uniforme</code></pre>
+# probs ≈ tensor([[0.324, 0.341, 0.334]])  -- basicamente uniforme</code></pre>
 <p>Deteccion: si en el primer forward pass $\max(\text{std}(\text{logits})) < 0.1$, la red arranca en esa trampa.</p>
 <p>Soluciones:</p>
 <ol>
   <li><strong>Forzar gain=1 en el head</strong>: <code>init.xavier_normal_(model.head.weight, gain=1.0)</code>.</li>
-  <li><strong>Inicializar el bias con la log-probabilidad de la clase mayoritaria</strong>. Acelera la convergencia en datasets desbalanceados.</li>
+  <li><strong>Inicializar el bias con el log de la frecuencia de cada clase</strong>. Acelera la convergencia en datasets desbalanceados.</li>
   <li><strong>Verificar la loss</strong>: si usas <code>CrossEntropyLoss</code> pero el dataset tiene label smoothing, el lower bound deja de ser $- \ln(1/n)$. Ajusta la expectativa.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
-<p><strong>Lazy parametrize para dimensiones desconocidas</strong>: en arquitecturas donde el <code>fan_in</code> se conoce despues del primer forward (ej. <code>nn.LazyConv2d</code>), usar <code>torch.nn.utils.parametrize.register_parametrization</code> con una inicializacion parametrica elimina re-inicializaciones cada vez que cambia la dimension. Trade-off: ~5% mas de overhead en CPU para registrar el hook, pero elimina bugs en pipelines multi-task donde las dimensiones dependen de la entrada.</p>
+<p><strong>Modulos Lazy para dimensiones desconocidas</strong>: en arquitecturas donde el <code>fan_in</code> se conoce despues del primer forward (ej. <code>nn.LazyConv2d</code>), los pesos son <code>UninitializedParameter</code> hasta ese forward y las funciones de <code>torch.nn.init</code> fallan si las aplicas antes. Corre un forward de prueba con un batch pequeno y recien despues aplica tu esquema de init.</p>
 <p><strong>Carga de pesos preentrenados sin pisar</strong>: si cargas checkpoints de HuggingFace, NO llames <code>model.apply(init_weights)</code> encima. El <code>apply</code> re-inicializa toda la red y anula los pesos descargados. Patron canonico:</p>
 <pre><code class="language-python">if pretrained_path:
     state = torch.load(pretrained_path, map_location="cpu")
     model.load_state_dict(state, strict=False)
 else:
-    model.apply(lambda m: init_weights_kaiming(m))</code></pre>
+    model.apply(init_weights)</code></pre>
 <p>Lo que ganas: evitas <code>O(num_params)</code> escrituras innecesarias cuando podes leer directo desde CPU. Lo que sacrificas: dos code paths que mantener bien separados — la disciplina de no mezclarlos vale oro en debug.</p>
 <h2>8. Conclusion: Por Que Esto te Salva el Pellejo en Produccion</h2>
 <p>Si dominas la inicializacion de pesos:</p>
@@ -576,7 +579,7 @@ else:
 <p>Mini-checklist antes de entrenar cualquier modelo nuevo:</p>
 <ol>
   <li><code>print(float(model.layers[0].weight.std()))</code> y <code>print(float(model.layers[-1].weight.std()))</code>. Si la primera es 10x mas grande que la ultima, hay algo raro.</li>
-  <li>Forward de un batch de ceros y verificar que los logits iniciales <strong>no</strong> sean todos identicos. Si lo son, el head esta mal inicializado.</li>
+  <li>Forward de un batch aleatorio (con ceros solo veras los bias, que aqui arrancan en cero) y verificar que los logits iniciales <strong>no</strong> sean todos identicos. Si lo son, el head esta mal inicializado.</li>
   <li>Comprobar que <code>model.apply(init_fn)</code> se llama <strong>una sola vez</strong> (en el constructor o despues de cargar pesos), nunca en ambos lugares.</li>
 </ol>
 <p>Al toque lo integras y te olvidas del dolor de cabeza. Pilas con esto la proxima vez que un modelo "se quede pegado" — probablemente no es el LR, es la init. 🔧</p>

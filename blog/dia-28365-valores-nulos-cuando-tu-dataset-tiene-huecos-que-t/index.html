@@ -149,7 +149,7 @@ nav {
 
   <article class="article-body">
     <h1>Día 28: Valores Nulos - Cuando tu Dataset Tiene Huecos que Te Dañan el Modelo</h1>
-<p>Parcero, hablemos de algo que todos hemos sufrido: abres tu CSV, corres tu modelo y… <strong>¡pum!</strong> <code>ValueError: Input contains NaN</code>. Esa vaina te destroza el día. Los valores nulos son como ese compañero que nunca responde el Slack: no sabés si está ocupado, si renunció o si simplemente te está ignorando. Y ese &quot;no saber&quot; puede hacer que tu modelo se vuelva loco.</p>
+<p>Parcero, hablemos de algo que todos hemos sufrido: abres tu CSV, corres tu modelo y… <strong>¡pum!</strong> <code>ValueError: Input X contains NaN</code>. Esa vaina te destroza el día. Los valores nulos son como ese compañero que nunca responde el Slack: no sabés si está ocupado, si renunció o si simplemente te está ignorando. Y ese &quot;no saber&quot; puede hacer que tu modelo se vuelva loco.</p>
 <p>Hoy vamos a resolver esto con <strong>pandas.fillna()</strong> y <strong>SimpleImputer</strong> de sklearn, pero no con tutoriales de juguete. Vamos con código production-ready que no te deje tirado cuando lleguen 10 millones de filas.</p>
 <hr>
 <h2>🔍 El Problema Real: Por Qué los Nulos Te Explotan Todo</h2>
@@ -274,7 +274,7 @@ class ImputationReport:
 <p><strong>Por qué esto te evita dolores de cabeza:</strong></p>
 <ul>
 <li>En producción, cuando algo falla a las 3 AM, el log te dice exactamente qué pasó</li>
-<li>El <code>@dataclass</code> con <code>__slots__</code> optimiza memoria (crítico con millones de filas)</li>
+<li>El <code>@dataclass</code> con <code>__slots__</code> ahorra memoria (aquí el ahorro es mínimo: hay un reporte por ejecución, no uno por fila)</li>
 <li>El reporte te permite hacer trazabilidad completa</li>
 </ul>
 <hr>
@@ -288,7 +288,7 @@ class PandasImputer:
     &quot;&quot;&quot;Wrapper robusto sobre pandas.fillna() con validaciones.
     
     Decisión de arquitectura: Separamos la lógica de pandas de sklearn
-    porque pandas es más rápido para operaciones in-place en DataFrames.
+    porque pandas trabaja directo sobre el DataFrame y conserva nombres y tipos.
     &quot;&quot;&quot;
     
     def __init__(
@@ -331,7 +331,7 @@ class PandasImputer:
         
         numeric_cols = df.select_dtypes(include=[np.number]).columns
         
-        if len(numeric_cols) == 0:
+        if len(numeric_cols) == 0 and self.strategy != &#39;mode&#39;:
             logger.warning(&quot;No se encontraron columnas numéricas para imputar&quot;)
             return self
         
@@ -341,10 +341,11 @@ class PandasImputer:
         elif self.strategy == &#39;median&#39;:
             self._fill_values = df[numeric_cols].median().to_dict()
         elif self.strategy == &#39;mode&#39;:
-            # Moda puede retornar múltiples valores, tomamos el primero
+            # Moda puede retornar múltiples valores, tomamos el primero.
+            # Va sobre TODAS las columnas: la moda es la estrategia de las categóricas.
             self._fill_values = {
                 col: df[col].mode()[0] if not df[col].mode().empty else 0
-                for col in numeric_cols
+                for col in df.columns
             }
         elif self.strategy == &#39;constant&#39;:
             self._fill_values = {col: self.fill_value for col in numeric_cols}
@@ -373,7 +374,8 @@ class PandasImputer:
         
         # Aplicamos estrategia según el caso
         if self.strategy in [&#39;ffill&#39;, &#39;bfill&#39;]:
-            df_copy.fillna(method=self.strategy, inplace=True)
+            # fillna(method=...) fue eliminado en pandas 3: usa ffill()/bfill()
+            df_copy = getattr(df_copy, self.strategy)()
         else:
             df_copy.fillna(value=self._fill_values, inplace=True)
         
@@ -540,12 +542,14 @@ class ProductionImputationPipeline:
             )
         
         # Pipeline para columnas numéricas
+        # El scaler va PRIMERO: KNN mide distancias y es sensible a escala.
+        # StandardScaler ignora los NaN al calcular μ y σ y los deja pasar.
         numeric_transformer = Pipeline(steps=[
+            (&#39;scaler&#39;, StandardScaler()),  # Bonus: escalado automático
             (&#39;imputer&#39;, AdvancedImputer(
                 strategy=self.numeric_strategy,
                 n_neighbors=self.n_neighbors
-            )),
-            (&#39;scaler&#39;, StandardScaler())  # Bonus: escalado automático
+            ))
         ])
         
         # Pipeline para columnas categóricas
@@ -589,7 +593,9 @@ class ProductionImputationPipeline:
             columns=output_cols,
             index=df.index
         )
-        
+        # Mezclar números y texto deja todo en dtype object: devolvemos las numéricas a float
+        result = result.astype({col: &#39;float64&#39; for col in self._numeric_cols})
+
         logger.info(f&quot;Transformación completada. Shape: {result.shape}&quot;)
         return result
     
@@ -659,7 +665,7 @@ def create_medical_dataset() -&gt; pd.DataFrame:
     df = pd.DataFrame(data)
     
     # Introducimos nulos con patrones realistas
-    # Presión arterial: 20% de nulos, más común en jóvenes
+    # Presión arterial: 30% de los menores de 30 años (≈5% del total), solo en jóvenes
     young_mask = df[&#39;age&#39;] &lt; 30
     bp_missing = np.random.choice(
         df[young_mask].index,
@@ -728,6 +734,8 @@ if __name__ == &quot;__main__&quot;:
     print(&quot;\n=== Comparación de Estadísticas ===&quot;)
     print(&quot;ANTES:&quot;)
     print(df[[&#39;blood_pressure&#39;, &#39;glucose&#39;]].describe())
+    # OJO: el pipeline incluye StandardScaler, así que DESPUÉS sale estandarizado
+    # (media ≈ 0, std ≈ 1) y no es comparable con ANTES. Para comparar, quita el scaler.
     print(&quot;\nDESPUÉS:&quot;)
     print(df_imputed[[&#39;blood_pressure&#39;, &#39;glucose&#39;]].describe())
 </code></pre>
@@ -794,10 +802,10 @@ imputer_config = {
 <pre><code class="language-python"># Si usás mean en cada columna por separado:
 # - Temperatura nula → rellenas con promedio de temperatura
 # - Humedad nula → rellenas con promedio de humedad
-# ❌ Problema: Perdiste la correlación. Ahora tenés temperatura alta con humedad alta (imposible).
+# ❌ Problema: Perdiste la correlación. Ahora una fila con humedad muy baja queda con temperatura promedio (combinación que casi nunca ocurre).
 
 # Con KNN:
-# - Buscas las 5 filas más parecidas (por timestamp, ubicación, etc.)
+# - Buscas las 5 filas más parecidas según las columnas que sí tienen dato (distancia euclidiana que ignora NaN)
 # - Imputás basándote en sus valores
 # ✅ Mantenés la correlación natural entre variables
 </code></pre>
@@ -835,7 +843,7 @@ df_imputed = imputer.fit_transform(df[[&#39;temperature&#39;, &#39;humidity&#39;
 <td>Outliers presentes (salarios, precios)</td>
 <td>Robusta ante extremos</td>
 <td>No captura forma real</td>
-<td>$O(n \log n)$</td>
+<td>$O(n)$ con selección (quickselect); $O(n \log n)$ si ordenas</td>
 </tr>
 <tr>
 <td><strong>Mode</strong></td>
@@ -880,7 +888,7 @@ df_imputed = imputer.fit_transform(df[[&#39;temperature&#39;, &#39;humidity&#39;
 <ul>
 <li>Maneja excepciones reales</li>
 <li>Genera reportes auditables</li>
-<li>Escala a millones de filas</li>
+<li>Escala a millones de filas (con mean, median o moda; KNN no, como vimos)</li>
 <li>Se integra con pipelines de sklearn</li>
 </ul>
 <p><strong>Hágale con confianza</strong>. Y si en tu empresa alguien te dice &quot;solo poné ceros&quot;, mostrales este artículo y explicales por qué esa vaina les puede costar un modelo que no sirve pa&#39; nada.</p>

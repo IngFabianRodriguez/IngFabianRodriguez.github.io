@@ -167,16 +167,16 @@ nav {
 <p>$$T(n) = O(\text{extract}) + O(\text{transform}) + O(\text{load})$$</p>
 <p>Donde:</p>
 <ul>
-<li><strong>Extract</strong>: $O(n)$ si lees secuencialmente, $O(n \log n)$ si filtras con índices</li>
+<li><strong>Extract</strong>: $O(n)$ si lees secuencialmente, $O(n \log n)$ si primero tienes que ordenar para construir un índice</li>
 <li><strong>Transform</strong>: Depende de la operación:<ul>
 <li><code>df.apply()</code>: $O(n \cdot f(m))$ donde $f$ es la función aplicada y $m$ es el ancho de la fila</li>
-<li><code>df.merge()</code>: $O(n \log n)$ con hash join, $O(n^2)$ en el peor caso</li>
+<li><code>df.merge()</code>: $O(n)$ en promedio con hash join (las llaves se factorizan en una tabla hash), $O(n^2)$ en el peor caso (llaves duplicadas que explotan en un producto cartesiano)</li>
 <li>Operaciones vectorizadas: $O(n)$ gracias a NumPy bajo el capó</li>
 </ul>
 </li>
 <li><strong>Load</strong>: $O(n)$ para escritura secuencial</li>
 </ul>
-<p><strong>La trampa</strong>: Usar <code>.iterrows()</code> o <code>.apply()</code> con lambdas pesadas lleva $T(n)$ a territorio $O(n^2)$ o peor. En producción con millones de filas, esa vaina <strong>explota</strong>.</p>
+<p><strong>La trampa</strong>: Usar <code>.iterrows()</code> o <code>.apply(axis=1)</code> con lambdas pesadas sigue siendo $O(n)$, pero con una constante enorme: es un bucle de Python fila por fila en vez de código compilado de NumPy. En producción con millones de filas, esa vaina <strong>explota</strong>.</p>
 <h3>Idempotencia y Funciones Puras</h3>
 <p>Un pipeline ETL debe ser <strong>idempotente</strong>:</p>
 <p>$$f(f(x)) = f(x)$$</p>
@@ -347,7 +347,9 @@ class CSVExtractor:
     Extractor para archivos CSV con chunking.
     
     Por qué chunking: Archivos de 10GB+ no caben en RAM.
-    Leemos en bloques de chunksize para streaming.
+    Leemos en bloques de chunksize para limitar el pico de memoria del parseo.
+    OJO: al final hacemos pd.concat de todos los chunks, así que el DataFrame
+    completo sí tiene que caber en RAM. Si no cabe, transforma y carga chunk a chunk.
     &quot;&quot;&quot;
     __slots__ = (&#39;filepath&#39;, &#39;chunksize&#39;, &#39;dtype_schema&#39;)
     
@@ -395,7 +397,7 @@ class SalesDataTransformer:
     Transformador especializado para datos de ventas.
     
     CRÍTICO: Todas las operaciones son vectorizadas (no .apply()).
-    Una sola llamada a .iterrows() y esto se va a O(n²).
+    Una sola llamada a .iterrows() y esto se vuelve órdenes de magnitud más lento.
     &quot;&quot;&quot;
     __slots__ = (&#39;_cached_exchange_rates&#39;,)
     
@@ -432,15 +434,13 @@ class SalesDataTransformer:
         
         logger.info(f&quot;Filas válidas: {len(df_clean):,} / {len(df):,}&quot;)
         
-        # 2. Normalizar monedas (operación vectorizada)
-        df_clean[&#39;price_usd&#39;] = df_clean.apply(
-            lambda row: row[&#39;price&#39;] * self._cached_exchange_rates.get(row[&#39;currency&#39;], 1.0),
-            axis=1
+        # 2. Normalizar monedas (operación vectorizada: .map() en vez de .apply())
+        # currency llega como category: .map() devuelve category y no se puede
+        # multiplicar, por eso el astype(&#39;float64&#39;). Moneda desconocida -&gt; tasa 1.0
+        df_clean[&#39;exchange_rate&#39;] = (
+            df_clean[&#39;currency&#39;].map(self._cached_exchange_rates).astype(&#39;float64&#39;).fillna(1.0)
         )
-        
-        # MEJOR: Usar .map() + .mul() para evitar .apply()
-        # df_clean[&#39;exchange_rate&#39;] = df_clean[&#39;currency&#39;].map(self._cached_exchange_rates)
-        # df_clean[&#39;price_usd&#39;] = df_clean[&#39;price&#39;] * df_clean[&#39;exchange_rate&#39;]
+        df_clean[&#39;price_usd&#39;] = df_clean[&#39;price&#39;] * df_clean[&#39;exchange_rate&#39;]
         
         # 3. Calcular revenue
         df_clean[&#39;revenue_usd&#39;] = df_clean[&#39;quantity&#39;] * df_clean[&#39;price_usd&#39;]
@@ -454,7 +454,7 @@ class SalesDataTransformer:
         agg_dict = {
             &#39;quantity&#39;: &#39;sum&#39;,
             &#39;revenue_usd&#39;: [&#39;sum&#39;, &#39;mean&#39;, &#39;std&#39;],
-            &#39;product_id&#39;: &#39;count&#39;
+            &#39;timestamp&#39;: &#39;count&#39;  # product_id es llave del groupby: no se puede agregar
         }
         df_agg = df_clean.groupby([&#39;product_id&#39;, &#39;year&#39;, &#39;month&#39;]).agg(agg_dict).reset_index()
         
@@ -469,9 +469,11 @@ class SalesDataTransformer:
 class PostgreSQLLoader:
     &quot;&quot;&quot;
     Loader a PostgreSQL con upsert (idempotente).
-    
+
     Por qué UPSERT: Si Airflow re-ejecuta este task, no duplicamos datos.
-    ON CONFLICT DO UPDATE garantiza idempotencia.
+    ON CONFLICT DO UPDATE garantiza idempotencia, pero exige un índice
+    único sobre unique_keys: lo creamos abajo. to_sql(if_exists=&#39;append&#39;)
+    por sí solo es un INSERT simple y duplicaría filas.
     &quot;&quot;&quot;
     __slots__ = (&#39;connection_string&#39;, &#39;table_name&#39;, &#39;unique_keys&#39;)
     
@@ -485,16 +487,28 @@ class PostgreSQLLoader:
         self.table_name = table_name
         self.unique_keys = unique_keys
     
+    def _upsert(self, table, conn, keys, data_iter):
+        &quot;&quot;&quot;Callable para to_sql(method=...): INSERT ... ON CONFLICT DO UPDATE.&quot;&quot;&quot;
+        from sqlalchemy.dialects.postgresql import insert
+
+        rows = [dict(zip(keys, row)) for row in data_iter]
+        stmt = insert(table.table).values(rows)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=self.unique_keys,
+            set_={c: stmt.excluded[c] for c in keys if c not in self.unique_keys}
+        )
+        conn.execute(stmt)
+
     @timing_decorator
     @retry_on_failure(max_attempts=3, delay=2.0)
     def load(self, df: pd.DataFrame) -&gt; bool:
         &quot;&quot;&quot;
         Carga con UPSERT usando to_sql + ON CONFLICT.
-        
-        Decisión: Usamos method=&#39;multi&#39; para batch inserts.
-        1000 filas por batch balancea memoria vs. round-trips a DB.
+
+        Decisión: to_sql con un method propio (_upsert) hace INSERT ... ON CONFLICT
+        por lotes. 1000 filas por batch balancea memoria vs. round-trips a DB.
         &quot;&quot;&quot;
-        from sqlalchemy import create_engine
+        from sqlalchemy import create_engine, text
         
         engine = create_engine(self.connection_string)
         
@@ -506,7 +520,15 @@ class PostgreSQLLoader:
                 if_exists=&#39;append&#39;, 
                 index=False
             )
-            
+
+            # ON CONFLICT necesita un índice único sobre las llaves
+            # (table_name y unique_keys vienen de configuración tuya, nunca de input externo)
+            with engine.begin() as conn:
+                conn.execute(text(
+                    f&quot;CREATE UNIQUE INDEX IF NOT EXISTS uq_{self.table_name} &quot;
+                    f&quot;ON {self.table_name} ({&#39;, &#39;.join(self.unique_keys)})&quot;
+                ))
+
             # Batch upsert
             logger.info(f&quot;Cargando {len(df):,} filas a {self.table_name}...&quot;)
             df.to_sql(
@@ -514,7 +536,7 @@ class PostgreSQLLoader:
                 engine,
                 if_exists=&#39;append&#39;,
                 index=False,
-                method=&#39;multi&#39;,
+                method=self._upsert,
                 chunksize=1000
             )
             
@@ -553,7 +575,8 @@ class ETLPipeline(Generic[T]):
         Ejecuta pipeline completo con error handling.
         
         Retorna True si todo fue exitoso, False si hubo errores.
-        Crítico: NO hacer raise para que Airflow pueda manejar retries.
+        Devuelve False en vez de lanzar; la task de Airflow es la que hace raise
+        al recibir False, y eso es lo que dispara los retries.
         &quot;&quot;&quot;
         try:
             # Extract
@@ -645,7 +668,7 @@ def create_airflow_dag():
     from datetime import datetime, timedelta
     
     default_args = {
-        &#39;owner&#39;: &#39;hector_fabian&#39;,
+        &#39;owner&#39;: &#39;data_team&#39;,
         &#39;depends_on_past&#39;: False,
         &#39;email&#39;: [&#39;alerts@company.com&#39;],
         &#39;email_on_failure&#39;: True,
@@ -659,7 +682,7 @@ def create_airflow_dag():
         &#39;sales_etl_pipeline&#39;,
         default_args=default_args,
         description=&#39;ETL Pipeline para datos de ventas&#39;,
-        schedule_interval=&#39;0 2 * * *&#39;,  # 2 AM diario
+        schedule=&#39;0 2 * * *&#39;,  # 2 AM diario
         start_date=datetime(2025, 1, 1),
         catchup=False,  # No backfill automático
         max_active_runs=1,  # Solo 1 ejecución a la vez
@@ -668,7 +691,7 @@ def create_airflow_dag():
     
     def run_etl_task(**context):
         &quot;&quot;&quot;Task function que ejecuta nuestro pipeline.&quot;&quot;&quot;
-        execution_date = context[&#39;execution_date&#39;]
+        execution_date = context[&#39;logical_date&#39;]
         logger.info(f&quot;Ejecutando ETL para fecha: {execution_date}&quot;)
         
         # Configurar pipeline
@@ -716,7 +739,6 @@ def create_airflow_dag():
     etl_task = PythonOperator(
         task_id=&#39;execute_etl&#39;,
         python_callable=run_etl_task,
-        provide_context=True,
         dag=dag
     )
     
@@ -768,15 +790,15 @@ if __name__ == &quot;__main__&quot;:
 <hr>
 <h2>Cómo Esto Te Salva de Quedar Embalado</h2>
 <h3>1. <strong>Chunking Automático</strong></h3>
-<p>Si tu CSV pesa 15GB, no explotamos la RAM. Leemos en bloques de 50k filas y procesamos secuencialmente.</p>
+<p>Si tu CSV pesa 15GB, leemos en bloques de 50k filas para que el parseo no dispare la memoria. Ojo: este extractor al final concatena todos los bloques, así que el DataFrame completo tiene que caber en RAM; si no cabe, transforma y carga bloque a bloque.</p>
 <h3>2. <strong>Retry con Backoff Exponencial</strong></h3>
 <p>La API se saturó? No hacemos 100 requests por segundo. Esperamos 1s, luego 2s, luego 4s. Así no nos banean.</p>
 <h3>3. <strong>Idempotencia por Diseño</strong></h3>
 <p>Airflow puede re-ejecutar este DAG 10 veces. El resultado es el <strong>mismo</strong>. UPSERT garantiza que no duplicamos datos.</p>
 <h3>4. <strong>Type Safety</strong></h3>
-<p><code>Generic[T, S]</code> + <code>Protocol</code> = el compilador te dice si estás pasando un <code>dict</code> donde esperabas un <code>DataFrame</code>. Cero sorpresas en runtime.</p>
+<p><code>Generic[T, S]</code> + <code>Protocol</code> = el type checker (mypy o pyright) te dice si estás pasando un <code>dict</code> donde esperabas un <code>DataFrame</code>. Python no valida tipos en runtime, así que corre el type checker en tu CI.</p>
 <h3>5. <strong>Métricas para Alertas</strong></h3>
-<p>Cada stage captura tiempo, memoria y errores. Si <code>transform</code> se pasa de 10 min, Airflow te alerta. Configuración en <code>execution_timeout</code>.</p>
+<p>Cada stage captura tiempo y memoria. Si la task se pasa de <code>execution_timeout</code> (2 h en el DAG), Airflow la mata y te llega el correo de falla; con las métricas que empujamos a XCom puedes alertar un stage lento antes de llegar a ese límite.</p>
 <hr>
 <h2>Conclusión: ETL No Es &quot;Copiar Archivos&quot;</h2>
 <p>Parcero, cuando llevas 10 años en esto, entiendes que ETL es <strong>ingeniería de sistemas distribuidos</strong>. No es un script de Python con un <code>for</code> loop. Es:</p>

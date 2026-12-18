@@ -124,8 +124,8 @@ nav {
   <article class="article-body">
 <h2>Introduccion: cuando la loss baja y el modelo no aprende nada</h2>
 <p>Hace un par de meses estaba revisando un pipeline de clasificacion de tickets de soporte que llevaba dos semanas entrenando. Loss bajando suave, accuracy en validacion subiendo 0.3% por epoch, todo "verde" en el dashboard. El equipo estaba contento. Hasta que lo pusimos en produccion y el modelo empezo a clasificar el 70% de los tickets urgentes como "spam". Dos semanas de GPU quemada para nada.</p>
-<p>Cuando abri las logs con calma, el problema estaba a la vista: el gradiente de la capa de embedding tenia norma 1e-6 desde el epoch 3, pero la loss global seguia bajando porque las capas densas aprendieron a compensar. Adam, con su learning rate adaptativo por parametro, <strong>te esconde estos problemas</strong> durante epochs enteros. Te normaliza cada parametro contra su propia historia de magnitudes, asi que un parametro que dejo de aprender hace 10 epochs recibe updates artificialmente grandes para "mantenerse al dia" con los que si estan aprendiendo. La loss global se ve sana. El modelo, no.</p>
-<p>Por eso este tema te muerde si no lo entiendes a fondo. Adam no es magia. Es Momentum + RMSProp + un truco de inicializacion que casi nadie revisa (el bias correction). Si no sabes que esta haciendo bajo el capo cuando llamas <code>torch.optim.Adam</code>, estas volando a ciegas. Y en produccion, "ciego" se traduce en semanas de compute quemado y modelos que funcionan en el notebook pero se comportan como un junior con第一天 de experiencia cuando les cambias el dataset.</p>
+<p>Cuando abri las logs con calma, el problema estaba a la vista: el gradiente de la capa de embedding tenia norma 1e-6 desde el epoch 3, pero la loss global seguia bajando porque las capas densas aprendieron a compensar. Adam, con su learning rate adaptativo por parametro, <strong>te esconde estos problemas</strong> durante epochs enteros. Te normaliza cada parametro contra su propia historia de magnitudes, asi que un parametro con gradientes diminutos igual recibe updates del orden de lr (el cociente m/raiz(v) casi no depende de la escala del gradiente): se sigue moviendo aunque casi no tenga señal, y esos pasos son ruido que la loss global no delata. La loss global se ve sana. El modelo, no.</p>
+<p>Por eso este tema te muerde si no lo entiendes a fondo. Adam no es magia. Es Momentum + RMSProp + un truco de inicializacion que casi nadie revisa (el bias correction). Si no sabes que esta haciendo bajo el capo cuando llamas <code>torch.optim.Adam</code>, estas volando a ciegas. Y en produccion, "ciego" se traduce en semanas de compute quemado y modelos que funcionan en el notebook pero se comportan como un junior con su primer dia de experiencia cuando les cambias el dataset.</p>
 <p>Este articulo es para que dejes de copiar <code>Adam(lr=1e-3)</code> y empieces a entender por que esos numeros son esos, cuando te estan salvando y cuando te estan jodiendo.</p>
 <h2>1. Que es Adam? (Y por que deberia importarte)</h2>
 <h3>1.1 La analogia cotidiana</h3>
@@ -156,7 +156,7 @@ $$v_t = \beta_2 \cdot v_{t-1} + (1 - \beta_2) \cdot g_t^2$$
 <p>donde $\beta_2 \in [0, 1)$ es el factor de decaimiento del segundo momento (default $0.999$). Aqui $g_t^2$ es el cuadrado elemento por elemento del gradiente. Esto captura la <strong>magnitud</strong> (no la direccion) de las fluctuaciones recientes.</p>
 <p><strong>Bias correction</strong> (el truco que casi nadie revisa):</p>
 $$\hat{m}_t = \frac{m_t}{1 - \beta_1^t}, \quad \hat{v}_t = \frac{v_t}{1 - \beta_2^t}$$
-<p>El denominador $1 - \beta_1^t$ tiende a $1$ cuando $t$ crece. En $t=1$ vale $1 - 0.9 = 0.1$, asi que $\hat{m}_1 = m_1 / 0.1 = 10 \cdot m_1$. Esto compensa el hecho de que empezamos en cero. Sin esta correccion, los primeros updates son <strong>artificialmente pequenos</strong> y el modelo arranca lento sin que te des cuenta.</p>
+<p>El denominador $1 - \beta_1^t$ tiende a $1$ cuando $t$ crece. En $t=1$ vale $1 - 0.9 = 0.1$, asi que $\hat{m}_1 = m_1 / 0.1 = 10 \cdot m_1$. Esto compensa el hecho de que empezamos en cero. Sin esta correccion, $m$ y $v$ arrancan sesgados hacia cero y, como $v$ se sesga mucho mas que $m$ (con los defaults, $1 - \beta_2^1 = 0.001$ contra $1 - \beta_1^1 = 0.1$), los primeros updates salen <strong>artificialmente grandes</strong>: en $t=1$ serian unas $3.16$ veces el learning rate, sin que te des cuenta.</p>
 <p><strong>Regla de actualizacion</strong>:</p>
 $$\theta_t = \theta_{t-1} - \alpha \cdot \frac{\hat{m}_t}{\sqrt{\hat{v}_t} + \epsilon}$$
 <p>donde $\alpha$ es el learning rate (default $1\text{e-}3$) y $\epsilon$ es una constante pequeña (default $1\text{e-}8$) que evita division por cero. Mira lo que esta pasando: $\hat{m}_t$ es la direccion promedio, $\sqrt{\hat{v}_t}$ es una estimacion de la desviacion estandar historica. La division $\hat{m}_t / \sqrt{\hat{v}_t}$ te da algo parecido a una <strong>direccion normalizada</strong> por su escala historica. Por eso Adam da pasos grandes en dimensiones estables y pequenos en dimensiones ruidosas.</p>
@@ -177,14 +177,14 @@ $$\theta_t = \theta_{t-1} - \alpha \cdot \frac{\hat{m}_t}{\sqrt{\hat{v}_t} + \ep
   <li><strong>En cada <code>step()</code></strong> se itera sobre cada grupo de parametros, y por cada parametro con <code>requires_grad=True</code>:</li>
 </ol>
 <ul>
-  <li>Lee $g_t$ desde <code>param.grad</code> (acceder a <code>.grad</code> aqui es <strong>lazy</strong> — si no hay gradiente, lo salta silenciosamente).</li>
-  <li>Si <code>weight_decay > 0</code>, aplica la regularizacion L2 desacoplada (no es la misma que poner el parametro en la loss; Adam la aplica antes del momento).</li>
+  <li>Lee $g_t$ desde <code>param.grad</code> (si <code>param.grad</code> es <code>None</code>, el parametro se salta silenciosamente).</li>
+  <li>Si <code>weight_decay > 0</code>, aplica la regularizacion L2 <strong>acoplada</strong>: suma <code>weight_decay * param</code> al gradiente antes de actualizar los momentos (no es el weight decay desacoplado de AdamW).</li>
   <li>Actualiza <code>exp_avg</code> y <code>exp_avg_sq</code> con las formulas de arriba.</li>
-  <li>Incrementa <code>step</code>, calcula los denominadores de bias correction, y aplica el update <strong>in-place</strong> sobre el parametro: <code>param.addcdiv_(exp_avg, denom, value=-lr)</code>.</li>
+  <li>Incrementa <code>step</code>, calcula los denominadores de bias correction, y aplica el update <strong>in-place</strong> sobre el parametro: <code>param.addcdiv_(exp_avg, denom, value=-step_size)</code>, con <code>step_size = lr / bias_correction1</code>.</li>
   <li>El <code>addcdiv_</code> es la operacion exacta de la formula $\theta_t = \theta_{t-1} - \alpha \cdot \hat{m}_t / (\sqrt{\hat{v}_t} + \epsilon)$, vectorizada en CUDA sin allocations intermedias.</li>
 </ul>
 <ol>
-  <li><strong>El epsilon se suma afuera de la raiz</strong>, no adentro. Esto importa: $\sqrt{v} + \epsilon$ evita que dimensiones con $v \approx 0$ exploten. Si lo metieras adentro como $\sqrt{v + \epsilon}$, estarias inflando artificialmente esas dimensiones y el update se volveria erratico.</li>
+  <li><strong>El epsilon se suma afuera de la raiz</strong>, no adentro. Esto importa: $\sqrt{v} + \epsilon$ evita dividir por cero en dimensiones con $v \approx 0$ y solo las afecta cuando $\sqrt{v}$ es comparable a $\epsilon$. Si lo metieras adentro como $\sqrt{v + \epsilon}$, el piso del denominador seria $\sqrt{\epsilon} = 10^{-4}$ (no $10^{-8}$) y apagarias el update de esas dimensiones.</li>
 </ol>
 <p>Lo que PyTorch <strong>no</strong> hace por vos: no monitorea si tu gradiente es saludable, no te avisa si $v_t$ colapsa a cero, no te dice cuando deberias cambiar a SGD. Eso es trabajo tuyo.</p>
 <h2>3. torch.optim.Adam: Uso Directo y Casos de Control Fino</h2>
@@ -363,7 +363,7 @@ class AdamHealthReport:
             return HealthStatus.DEAD_DIMENSION
         if self.exploding_dimension_ratio &gt; 0.05:
             return HealthStatus.EXPLODING
-        if self.max_abs_moment_ratio &gt; 1e3:
+        if self.max_abs_moment_ratio &gt; 3.1:  # tope teorico con betas por defecto: ~3.16
             return HealthStatus.SATURATING
         return HealthStatus.HEALTHY
 
@@ -385,7 +385,7 @@ def diagnose_adam(
     model: nn.Module,
     optimizer: torch.optim.Optimizer,
     dead_threshold: float = 1e-8,
-    explode_threshold: float = 1e3,
+    explode_threshold: float = 3.0,
 ) -&gt; AdamHealthReport:
     """Inspect the optimizer state to flag common pathologies.
 
@@ -394,8 +394,9 @@ def diagnose_adam(
     large factors (1/sqrt(v)) and the updates become noise.
 
     An 'exploding dimension' has an effective update signal (|m_hat|/sqrt(v_hat))
-    above explode_threshold, meaning Adam is fighting itself between momentum
-    and variance estimates.
+    above explode_threshold. With default betas that signal is bounded by
+    (1 - beta1) / sqrt(1 - beta2) ~= 3.16, so a value near 3 means a gradient
+    spike after a long quiet period: m reacts fast but v still remembers silence.
     """
     total_params = 0
     dead_count = 0
@@ -414,8 +415,9 @@ def diagnose_adam(
         exp_avg_sq = state["exp_avg_sq"]
         step = state["step"]
 
-        bias_correction1 = 1.0 - 0.9 ** step
-        bias_correction2 = 1.0 - 0.999 ** step
+        beta1, beta2 = optimizer.param_groups[0]["betas"]
+        bias_correction1 = 1.0 - beta1 ** step
+        bias_correction2 = 1.0 - beta2 ** step
 
         m_hat = exp_avg / bias_correction1
         v_hat = exp_avg_sq / bias_correction2
@@ -497,7 +499,7 @@ for epoch in range(200):
 
 # Al final, loss deberia estar cerca de 0.01 (la varianza del ruido)
 print(f"Final loss: {losses[-1]:.4f}")
-# En mi corrida: Final loss: 0.0101 (convergio al ruido)</code></pre>
+# En mi corrida: Final loss ~ 0.01 (convergio al ruido)</code></pre>
 <h3>5.3 Transfer learning con learning rates por grupo</h3>
 <pre><code class="language-python">import torch
 import torch.nn as nn
@@ -535,7 +537,7 @@ optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
 
 for step in range(2000):
     x = torch.randn(64, 10)
-    # Simulamos un data shift: en step 1000 la escala de y se duplica
+    # Simulamos un data shift: en step 1000 la escala de y se multiplica por 100
     scale = 1.0 if step &lt; 1000 else 100.0
     y = scale * torch.randn(64, 1)
     optimizer.zero_grad(set_to_none=True)
@@ -544,11 +546,12 @@ for step in range(2000):
     optimizer.step()
     if step % 200 == 0:
         print(f"step {step}: loss={loss.item():.4f}")</code></pre>
-<p><strong>Como detectarlo numericamente:</strong> monitorea <code>param.grad.norm()</code> por capa. Cuando explota de repente, normalmente la capa culpable tiene una norma de gradiente 10x o 100x mayor que el resto. Tambien, llama <code>diagnose_adam(model, optimizer)</code> y mira <code>exploding_dimension_ratio</code> — si pasa de 0.05, hay senales de update patologicas.</p>
+<p>Ojo: este script solo no llega a NaN (la loss salta a ~1e4 y Adam se va readaptando), pero reproduce el disparador: un cambio brusco de escala en el target que dispara los gradientes y ensucia $v_t$. Con un lr alto, fp16 o una capa sin normalizar, ese mismo salto termina en NaN.</p>
+<p><strong>Como detectarlo numericamente:</strong> monitorea <code>param.grad.norm()</code> por capa. Cuando explota de repente, normalmente la capa culpable tiene una norma de gradiente 10x o 100x mayor que el resto. Tambien, llama <code>diagnose_adam(model, optimizer)</code> y mira <code>exploding_dimension_ratio</code> — si pasa de 0.05, hay muchas dimensiones pegadas al tope de update (picos de gradiente tras mucho silencio).</p>
 <p><strong>Soluciones concretas:</strong></p>
 <ol>
   <li><strong>Baja el learning rate por un factor de 10</strong> (de $1\text{e-}3$ a $1\text{e-}4$). Adam es robusto a LR chico, fragil a LR grande. Verifica con un log: si la loss sigue NaN, no es LR.</li>
-  <li><strong>Agrega gradient clipping</strong>: <code>torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)</code>. Esto limita la magnitud del update sin importar que hizo el gradiente. Es un seguro, no una cura.</li>
+  <li><strong>Agrega gradient clipping</strong>: <code>torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)</code>. Esto limita la magnitud del gradiente que alimenta a $m_t$ y $v_t$, asi un pico no contamina los momentos (el paso de Adam ya esta acotado por ~lr; el riesgo es el estado). Es un seguro, no una cura.</li>
   <li><strong>Reduce $\beta_2$</strong> de $0.999$ a $0.99$ o $0.9$. El problema es que $v_t$ tiene "memoria" muy larga (decae en $\sim 1000$ steps), asi que gradientes anomalos grandes contaminan $v_t$ por mucho tiempo. Con $\beta_2$ mas bajo, $v_t$ se "olvida" mas rapido.</li>
   <li><strong>Sanitiza tu data pipeline</strong>: a veces el NaN viene de un sample corrupto (label mal asignada, feature NaN que se cuela). Activa <code>torch.autograd.detect_anomaly()</code> solo en debug para localizar.</li>
 </ol>
@@ -561,8 +564,14 @@ torch.manual_seed(0)
 model = nn.Sequential(nn.Linear(2, 64), nn.ReLU(), nn.Linear(64, 1))
 optimizer = torch.optim.Adam(model.parameters(), lr=1e-2)  # LR muy alto para este problema
 
-X_train = torch.randn(256, 2)
-y_train = (X_train[:, 0] + X_train[:, 1] &gt; 0).float().unsqueeze(1)
+def make_data(n):
+    X = torch.randn(n, 2)
+    # labels ruidosas: el ruido es lo que el modelo va a memorizar
+    y = ((X[:, 0] + X[:, 1] + torch.randn(n)) &gt; 0).float().unsqueeze(1)
+    return X, y
+
+X_train, y_train = make_data(256)
+X_test, y_test = make_data(256)
 
 for _ in range(500):
     optimizer.zero_grad(set_to_none=True)
@@ -570,13 +579,17 @@ for _ in range(500):
     loss.backward()
     optimizer.step()
 
-# Train loss: 0.001, test loss: 0.7 -&gt; sobreajuste brutal</code></pre>
-<p><strong>Como detectarlo:</strong> train loss baja, val loss se estanca o sube. Llama <code>diagnose_adam</code> y revisa <code>max_abs_moment_ratio</code> — valores arriba de $1\text{e}3$ indican que Adam esta dando updates enormes en algunas dimensiones, basicamente memorizando ruido.</p>
+with torch.no_grad():
+    test_loss = nn.BCEWithLogitsLoss()(model(X_test), y_test).item()
+print(f"train={loss.item():.3f} test={test_loss:.3f}")
+# Esperado: train loss claramente menor que test loss (el modelo memorizo ruido).
+# Los valores exactos dependen de la semilla y de la version de PyTorch.</code></pre>
+<p><strong>Como detectarlo:</strong> train loss baja, val loss se estanca o sube. Compara train y val en cada epoch. Ojo con <code>max_abs_moment_ratio</code>: con los betas por defecto no puede pasar de ~3.16 (el update de Adam esta acotado por ~lr), asi que no esperes ver $1\text{e}3$; sirve para ver cuantas dimensiones estan pegadas al tope de update, no para detectar sobreajuste por si solo.</p>
 <p><strong>Soluciones concretas:</strong></p>
 <ol>
   <li><strong>Cambia a AdamW con weight decay</strong>: <code>torch.optim.AdamW(..., weight_decay=1e-2)</code>. Adam clasico no regulariza bien porque el weight decay acoplado interactua raro con el learning rate adaptativo.</li>
   <li><strong>Baja el learning rate</strong>: Adam con LR alto en datasets chicos es un imn para overfitting. $1\text{e-}4$ o $1\text{e-}5$ suelen ser mejores puntos de partida.</li>
-  <li><strong>Agrega dropout o data augmentation</strong>: el modelo tiene capacidad de sobra. Cortal la antes de que aprenda el ruido.</li>
+  <li><strong>Agrega dropout o data augmentation</strong>: el modelo tiene capacidad de sobra. Cortala antes de que aprenda el ruido.</li>
   <li><strong>Considera SGD con momentum</strong>: para problemas donde la generalizacion es critica (vision pequena, tabular), SGD+momentum suele ganar a Adam. No es dogma, pero probalo cuando Adam te sobreajuste.</li>
 </ol>
 <h2>7. Optimizaciones de Produccion</h2>
@@ -609,14 +622,14 @@ start_epoch = ckpt["epoch"] + 1</code></pre>
   <li>Si inspeccionas <code>optimizer.state</code> en lugar de mirar solo la loss, detectas dimensiones muertas o explotadas antes de que se manifiesten en produccion.</li>
   <li>Si sabes que Adam oculta problemas en dimensiones individuales con la loss global mintiendo, no te creeste el dashboard y abris las log a tiempo.</li>
 </ul>
-<p>El codigo que mostre aca es el mismo que corre en pipelines de clasificacion y recomendacion que mantengo en produccion. Sin magie, sin truco.</p>
+<p>El codigo que mostre aca es el mismo que corre en pipelines de clasificacion y recomendacion que mantengo en produccion. Sin magia, sin truco.</p>
 <p>Mini-checklist de troubleshooting para revisar ya mismo:</p>
 <ul>
   <li>[ ] Mi loss baja pero ¿el <code>max_abs_moment_ratio</code> esta estable? Si no, tengo dimensiones problematicas que la loss global esconde.</li>
   <li>[ ] ¿Mi LR es razonable para el tamaño del batch? LR chico con batch chico, LR mas grande con batch grande.</li>
   <li>[ ] ¿Guardo <code>optimizer.state_dict()</code> en cada checkpoint o solo el modelo?</li>
 </ul>
-<p>Mañana seguimos con el siguiente optimizador. Al toque, parce.</p>
+<p>Mañana seguimos con los learning rate schedulers. Al toque, parce.</p>
   </article>
   <nav class="article-nav" aria-label="Navegacion entre articulos">
     <a class="nav-prev" href="/blog/dia-77365-momentum-rmsprop/">Anterior</a>
